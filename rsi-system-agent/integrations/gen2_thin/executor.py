@@ -158,6 +158,7 @@ class Pi:
     alt_worker_max_calls: int | None = None
     compaction_reserve_tokens: int | None = None
     compaction_keep_recent_tokens: int | None = None
+    context: dict | None = None
 
     def __post_init__(self):
         if (not self.model or self.api not in ENDPOINT or type(self.context_window) is not int
@@ -219,7 +220,7 @@ class Pi:
             usable = max(1024, self.context_window - reserve)
             keep_recent = min(20000, max(1024, usable // 4))
         return {
-            "enabled": True,
+            "enabled": (self.context or {}).get("auto_compact", True),
             "reserveTokens": int(reserve),
             "keepRecentTokens": int(keep_recent),
         }
@@ -342,7 +343,9 @@ class Pi:
         return profiles
 
     def argv(self, session, *, resume=False, session_file=None, prompt=None, session_dir="/work/.pi/sessions", tools=None):
-        cmd = ["pi", "--offline", "--no-mcp", "--no-extensions"]
+        cmd = (["pi"] if self.context is None else
+               [str(PI.parent / "node-v24.21.0/bin/node"), "/inputs/pi-extensions/director.mjs"])
+        cmd.extend(["--offline", "--no-mcp", "--no-extensions"])
         for ext_path in self.extensions:
             cmd.extend(("--extension", ext_path))
         if self.skills:

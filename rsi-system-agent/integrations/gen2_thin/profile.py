@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ._host import identifier
+from .context import normalize_context, normalize_memory
 from .box import IMAGE_PROFILES
 from .batch_llm import resolve_batch_llm
 from .deep_research import (
@@ -119,6 +120,7 @@ _REQUIRED_TOP_KEYS = frozenset({
     "post_run",
 })
 _OPTIONAL_TOP_KEYS = frozenset({
+    "context", "memory", "memory_bindings", "memory_tree_path",
     "profile_id",
     "run_id",
     "run_dir",
@@ -289,6 +291,7 @@ _SUBMISSION_KEYS = frozenset({
     "enable_platform",
 })
 _POST_RUN_KEYS = frozenset({
+    "save_assets",
     "auto_u_local",
     "update_tree_if_uncontested",
     "notify_on_complete",
@@ -1334,7 +1337,32 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "notify_on_complete": _require_bool(raw_pr.get("notify_on_complete", True), "post_run.notify_on_complete"),
     }
 
+    extra = {}
+    memory = normalize_memory(doc)
+    if memory is not None:
+        extra["memory"] = memory
+        bindings = doc.get("memory_bindings", [])
+        if not isinstance(bindings, list) or any(not isinstance(b, dict) for b in bindings) or (
+            [b.get("source_id") for b in bindings] != [s["source_id"] for s in memory["sources"]]
+        ):
+            raise ValueError("memory_bindings must match selected sources in order")
+        extra["memory_bindings"] = bindings
+        if "memory_tree_path" in doc:
+            extra["memory_tree_path"] = _require_str(doc["memory_tree_path"], "memory_tree_path")
+        if memory["sources"] and startpoint["mode"] == "greenfield":
+            purity_tag = startpoint["purity_tag"] = "custom_hybrid"
+    if "context" in doc:
+        extra["context"] = normalize_context(doc["context"])
+    if "save_assets" in raw_pr:
+        post_run["save_assets"] = _require_bool(raw_pr["save_assets"], "post_run.save_assets")
+        if post_run["save_assets"] and not post_run["auto_u_local"]:
+            raise ValueError("save_assets requires auto_u_local")
+    if (extra or "save_assets" in raw_pr) and not (
+        (line == "kaggle-live" and target_task == "kaggle" and target_mode == "live") or line == "darvin"
+    ):
+        raise ValueError("memory and context require a supported live target")
     return {
+        **extra,
         "schema_version": SCHEMA_VERSION,
         "line": line,
         "profile_id": _opt_str(doc.get("profile_id"), "profile_id"),
@@ -1377,7 +1405,7 @@ def redact_policy_for_output(obj: Any) -> Any:
         for k, v in obj.items():
             kl = str(k).lower()
             is_path_ref = kl.endswith(("_file", "_path", "_dir", "_var", "_url"))
-            if kl != "max_tokens_per_run" and not is_path_ref and any(tok in kl for tok in _SECRET_FIELD_SUBSTRINGS):
+            if kl != "max_tokens_per_run" and not (kl == "reset_context_tokens" and type(v) is int) and not is_path_ref and any(tok in kl for tok in _SECRET_FIELD_SUBSTRINGS):
                 cleaned[k] = "[REDACTED]"
             else:
                 cleaned[k] = redact_policy_for_output(v)

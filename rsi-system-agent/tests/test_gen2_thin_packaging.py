@@ -16,10 +16,10 @@ from scripts.build_gen2_thin_wheel import EXCLUDED_MODULES, build_release
 
 
 def test_gen2_thin_wheel_excludes_business_modules_and_passes_isolated_import(tmp_path):
-    out_dir = tmp_path / "release-v0.1.4"
+    out_dir = tmp_path / "release-v0.1.5"
     manifest = build_release(out_dir)
 
-    assert manifest["version"] == "0.1.4"
+    assert manifest["version"] == "0.1.5"
     assert manifest["purity_check"]["ok"] is True
     assert manifest["purity_check"]["leaks"] == []
     assert manifest["purity_check"]["loaded_count"] >= 24
@@ -36,6 +36,7 @@ def test_gen2_thin_wheel_excludes_business_modules_and_passes_isolated_import(tm
     for excluded in EXCLUDED_MODULES:
         assert f"gen2_thin/{excluded}" not in names
     assert "gen2_thin/pi_extensions/async-runtime.ts" in names
+    assert "gen2_thin/pi_extensions/director.mjs" in names
     assert "gen2_thin/pi_extensions/async-subagent.ts" in names
     assert "gen2_thin/pi_extensions/headless-compaction.ts" in names
     assert "gen2_thin/pi_extensions/output-truncation.ts" in names

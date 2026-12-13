@@ -47,7 +47,7 @@ from integrations.gen2_ops.kaggle_public_fetch import (
     resolve_kaggle_read_token_file,
 )
 from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
-from integrations.gen2_ops import workspace_restore
+from integrations.gen2_ops import launch_memory, workspace_restore
 from integrations.gen2_ops.public_asset import PublicAssetVerifier, automatic_rules
 from integrations.gen2_ops.research_tools import PaperSearch, WebFetch, WebSearch
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore, TOKEN_STORE
@@ -92,7 +92,9 @@ from integrations.gen2_thin.egress_gate import (
     parse_proxy_url,
 )
 from integrations.gen2_thin.eval_queue import EvalQueue
+from integrations.gen2_thin.context import context_command
 from integrations.gen2_thin.executor import (
+    PI_EXTENSIONS_DIR,
     DEFAULT_GOAL_TEXT,
     DEFAULT_RUNTIME_EXTENSIONS,
     ENDPOINT,
@@ -232,6 +234,12 @@ def _frozen_seed_is_isolated(state: dict) -> bool:
 def _validate_resume_type_c_ruler(state: dict, locked_score: float | None) -> None:
     seed = state["t0"]
     expected_seed_score = None if _frozen_seed_is_isolated(state) else locked_score
+    inherited = seed.get("inherited_delivery")
+    if inherited:
+        if (seed["identity"]["sha256"] != inherited["artifact_sha"] or
+                seed["identity"]["entry_sha256"] != inherited["entry_sha256"]):
+            raise ValueError("resume_t0_ruler_mismatch: inherited artifact changed")
+        expected_seed_score = inherited["dev_score"]
     if seed.get("dev_score") != expected_seed_score:
         raise ValueError(f"resume_t0_ruler_mismatch: seed T0 {seed.get('dev_score')} differs from expected {expected_seed_score}")
     for anchor in (state.get("evaluation_anchor"), seed.get("evaluation_anchor")):
@@ -932,6 +940,7 @@ def apply_profile_to_args(args, profile: dict):
             "(use darvin_gen2_runner.py for line='darvin')"
         )
     args._profile = profile
+    args._context = profile.get("context")
     target = profile["target"]
     sp = profile["startpoint"]
     res = profile["resources"]
@@ -974,8 +983,8 @@ def apply_profile_to_args(args, profile: dict):
     args._tree_enabled = bool(sp["tree_enabled"])
     args._tree_writeback_enabled = bool(sp["tree_writeback_enabled"]) and not bool(getattr(args, "no_tree_writeback", False))
     args.tree = Path(sp["tree_path"]) if (sp["tree_enabled"] and sp.get("tree_path")) else None
-    # A fresh Kaggle profile publishes only via the Board's per-run U-Local hook.
-    args.tree_writeback = args.tree if args._tree_writeback_enabled and (args.task != "kaggle" or args.resume) else None
+    # Explicit memory inputs stay read-only, including merged trees on resume.
+    args.tree_writeback = args.tree if args._tree_writeback_enabled and (args.task != "kaggle" or (args.resume and "memory" not in profile)) else None
     args.dev_brief = Path(sp["dev_brief_next_path"]) if sp.get("dev_brief_next_path") else None
 
     # Resources
@@ -1151,7 +1160,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         sp = dict(profile["startpoint"])
         sp["tree_writeback_enabled"] = bool(sp["tree_writeback_enabled"]) and not no_writeback_flag
         raw_tree_wb = sp.get("tree_path") if sp["tree_writeback_enabled"] else None
-        if args.task == "kaggle" and not getattr(args, "resume", False):
+        if args.task == "kaggle" and ("memory" in profile or not getattr(args, "resume", False)):
             raw_tree_wb = None
         effective_tree_writeback = (
             Path(raw_tree_wb).resolve()
@@ -1817,6 +1826,7 @@ def _resolve_kaggle_readonly_mounts(
     sp_ctrl: dict,
     *,
     frozen_policy_doc: dict | None = None,
+    explicit_memory=False,
 ) -> tuple[dict[str, str], list[str]]:
     """Resolve Kaggle readonly mounts with greenfield isolation + resume preservation."""
     source_map = dict(raw_readonly or {})
@@ -1832,7 +1842,7 @@ def _resolve_kaggle_readonly_mounts(
                 source_map,
                 public_data_allowlist=frozen_sp.get("public_data_allowlist"),
             )
-    if sp_ctrl.get("mode") in ("warm", "greenfield") and bool(sp_ctrl.get("isolate_cache", False)):
+    if sp_ctrl.get("mode") in ("warm", "greenfield") and (explicit_memory or sp_ctrl.get("isolate_cache")):
         return filter_greenfield_readonly(
             source_map,
             public_data_allowlist=sp_ctrl.get("public_data_allowlist"),
@@ -1994,6 +2004,7 @@ def setup(args, run, private, box, *, existing=None):
         task.readonly or {},
         controls_pre["startpoint"],
         frozen_policy_doc=frozen_policy_doc,
+        explicit_memory="memory" in (getattr(args, "_profile", None) or {}),
     )
     args._excluded_carryover_mounts = excluded_carryover
     args._effective_readonly_mounts = {k: str(Path(v).resolve()) for k, v in sorted(raw_readonly.items())}
@@ -2635,6 +2646,17 @@ def prepare_hybrid_budget_config(budget_config, subagent_route, *, alt_worker_ro
     return clean
 
 
+def _director(args, run):
+    if getattr(args, "_context", None) is None:
+        return None
+    if args.task != "kaggle" or args.mode != "live":
+        raise ValueError("Director requires Kaggle live")
+    src = (Path(run) / "public-extensions" if args.resume else PI_EXTENSIONS_DIR) / "director.mjs"
+    if not src.is_file():
+        raise ValueError("missing Pi SDK director.mjs")
+    return src
+
+
 def resolve_runtime_extensions():
     """Return built-in repo-local headless Pi runtime extensions (async-runtime, truncation, compaction)."""
     return tuple(str(Path(p)) for p in DEFAULT_RUNTIME_EXTENSIONS if Path(p).is_file())
@@ -2862,6 +2884,14 @@ def build_launch_policy(
             "submission": "KaggleBridge" if ctrl["submission"]["effective_enabled"] else "Disabled",
         },
     }
+    profile = getattr(args, "_profile", None) or {}
+    for key in ("memory", "memory_bindings", "memory_tree_path", "context"):
+        if key in profile:
+            policy[key] = profile[key]
+    if getattr(args, "_memory_summary", None):
+        policy["memory_summary"] = args._memory_summary
+        if getattr(args, "_memory_cli", None):
+            policy["memory_cli"] = args._memory_cli
     if getattr(args, "_gpu_borrow_exclude", None):
         policy["gpu_borrow_exclude"] = args._gpu_borrow_exclude
     if getattr(args, "_workspace_snapshot", None):
@@ -3005,7 +3035,7 @@ def reconcile_platform(run_id, args):
         publish_board(Path(state["run_path"]) / "BOARD_SUMMARY.json", summary)
         if args.tree_writeback and not _is_published_tree_next_path(args.tree_writeback):
             sp_pol = launch_policy.get("startpoint") if isinstance(launch_policy.get("startpoint"), dict) else {}
-            if sp_pol and sp_pol.get("tree_writeback_enabled") is False:
+            if "memory" in launch_policy or (sp_pol and sp_pol.get("tree_writeback_enabled") is False):
                 raise PermissionError("tree_writeback_forbidden_by_launch_policy")
             frozen_tree = sp_pol.get("tree_path") if isinstance(sp_pol, dict) else None
             if frozen_tree and Path(args.tree_writeback).resolve() != Path(frozen_tree).resolve():
@@ -3104,7 +3134,7 @@ def _build_pi(
 ):
     return Pi(
         model["model"], args.pi_api or "openai-responses", model["context_window"], model["max_output_tokens"],
-        resolved_vision, skills=skills, thinking=args.thinking,
+        resolved_vision, skills=skills, thinking=args.thinking, context=getattr(args, "_context", None),
         extra_models=extra_models, extensions=extensions,
         subagent_model=subagent_model, subagent_thinking=subagent_thinking,
         subagent_name=args.subagent_name,
@@ -3175,6 +3205,11 @@ def _run_impl(args, *, stop_event: Event):
         launch_started_at = time.time()
         config, mounts, source, entry, direction, ruler, research_end, submission_end, rules, budget_config, binding = setup(
             args, run, private, docker, existing=existing)
+        memory = _resolve_memory(args, binding)
+        if memory.champion:
+            source = memory.champion
+        if memory.handoff:
+            docker.cli_source = Path(memory.handoff["cli"])
         if existing:
             research_end, submission_end = existing["research_end"], existing["submission_end"]
             if _normalize_judge_config_for_resume(config) != _normalize_judge_config_for_resume(
@@ -3261,7 +3296,7 @@ def _run_impl(args, *, stop_event: Event):
         eff_default_skills_dir = resolve_effective_default_skills_dir(args, frozen_lp)
         eff_goal_path, eff_prior_art_dir = _skills_runtime_assets(eff_default_skills_dir)
         resolved_skills = resolve_skill_paths(
-            args.skill,
+            [*(args.skill or []), *memory.skills],
             default_skills_dir=eff_default_skills_dir,
             use_default_skills=not args.no_default_skills,
             include_public_research=public_research_allowed,
@@ -3305,8 +3340,12 @@ def _run_impl(args, *, stop_event: Event):
             seed_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=private))) if workspace else work
             seed = seed_work(source, seed_dir)
             write_object(private / "JUDGE.json", config)
-        ext_dir, extensions = stage_extensions(all_ext_sources, run)
-        ext_hashes = pi_extensions_sha256(all_ext_sources)
+        driver = _director(args, run)
+        staged = (*all_ext_sources, driver) if driver else all_ext_sources
+        ext_dir, extensions = stage_extensions(staged, run)
+        if driver:
+            extensions = extensions[:-1]
+        ext_hashes = pi_extensions_sha256(staged)
 
         policy = frozen_policy(
             args, private, resume=args.resume, resolved_vision=resolved_vision,
@@ -3333,6 +3372,8 @@ def _run_impl(args, *, stop_event: Event):
             mounts["/inputs/CANDIDATE_CONTRACT.md"] = contract_copy
             staged_brief = traffic.stage_dev_brief(Path(config["case"]), public, source_brief=args.dev_brief)
             has_dev_brief = staged_brief is not None
+        elif args.dev_brief and memory.summary and existing:
+            has_dev_brief = (public / "DEV_BRIEF.md").is_file()
         elif args.dev_brief:
             validated_brief = validate_dev_brief_next_path(args.dev_brief)
             if validated_brief and Path(validated_brief).is_file():
@@ -3353,14 +3394,20 @@ def _run_impl(args, *, stop_event: Event):
             subagent_route=subagent_route, alt_worker_route=alt_worker_route,
             extra_models=extra_models, skills=container_skills, extensions=extensions,
         )
+        if pi.context and pi.context["reset_context_tokens"] > pi.context_window:
+            raise ValueError("context.reset_context_tokens exceeds Director window")
         if args.auth_mode == "subscription" and pi.api != "openai-responses":
             raise ValueError("subscription routes only the Responses protocol")
-        has_tree = bool(sp_ctrl["tree_enabled"] and args.tree and Path(args.tree).is_file())
-        prior_notes = _prior_notes_dir(Path(args.tree) if has_tree else None)
+        has_tree = bool(sp_ctrl["tree_enabled"] and args.tree and
+                        (memory.summary and existing or Path(args.tree).is_file()))
+        prior_notes = None if memory.summary else _prior_notes_dir(Path(args.tree) if has_tree else None)
         if prior_notes is not None:
             (public / "prior-notes").mkdir(mode=0o755, exist_ok=True)
             mounts["/inputs/gen2/prior-notes"] = prior_notes
         mounts.update(_handoff_mounts(args, mounts))
+        if not existing:
+            _memory_mounts(memory, mounts, run, private, docker)
+        mounts.update(memory.frozen_mounts(run, resume=bool(existing)))
         has_assets = controls["asset_enabled"]
         has_gpu_borrow = bool(args.mode == "live" and not args.dry_run)
         gpu_borrow_mode = str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated")
@@ -3389,6 +3436,7 @@ def _run_impl(args, *, stop_event: Event):
             if has_tree:
                 shutil.copy2(args.tree, public / "TREE.md")
                 (public / "TREE.md").chmod(0o444)
+            memory.stage(public)
             pi.configure(
                 public,
                 render_run_opening(
@@ -3426,7 +3474,7 @@ def _run_impl(args, *, stop_event: Event):
                     type_c=binding.task.type_c if binding else None,
                     task_round_id=binding.task.round_id if binding else None,
                     restored=bool(workspace), started_at=launch_started_at,
-                ),
+                ) + memory.opening(),
                 write_gm_memo=write_gm_memo,
                 goal_text=goal_text,
                 rules_summary=rules,
@@ -3503,6 +3551,12 @@ def _run_impl(args, *, stop_event: Event):
         fb_manifest = _public_subagent_auth_fallback_summary(subagent_route)
         if fb_manifest is not None:
             manifest_doc["subagent_auth_fallback"] = fb_manifest
+        if memory.summary:
+            manifest_doc.update(memory=args._profile["memory"], memory_summary=memory.summary)
+        if memory.summary or driver or "save_assets" in policy["post_run"]:
+            manifest_doc["post_run"] = policy["post_run"]
+        if driver:
+            manifest_doc.update(context=args._context, can_context_reset=True)
         write_object(run / "RUN_MANIFEST.json", manifest_doc)
 
         host_ref = {"host": None}
@@ -3555,6 +3609,9 @@ def _run_impl(args, *, stop_event: Event):
                 artifact_role="clean_greenfield_seed" if isolated_clean_seed else "frozen_t0_baseline",
                 is_clean_greenfield_seed=isolated_clean_seed,
             )
+            if memory.champion:
+                launch_memory.bind_champion(t0, memory.summary["delivery"])
+                t0_verified_lb = t0["verified_lb"]
             if t0_verified_lb is not None:
                 t0["verified_lb"] = t0_verified_lb
             if evaluation_anchor is not None:
@@ -3574,6 +3631,8 @@ def _run_impl(args, *, stop_event: Event):
                                           competition_deadline_utc=comp_deadline_utc, host_snapshot=snapshot_meta))
         else:
             t0 = existing["t0"]
+            if t0.get("inherited_delivery") and t0["inherited_delivery"] != memory.summary.get("delivery"):
+                raise ValueError("inherited delivery differs from frozen policy")
             if evaluation_anchor is not None:
                 t0 = {**t0, "evaluation_anchor": evaluation_anchor, "is_clean_greenfield_seed": isolated_clean_seed}
             if t0.get("dev_score") is None and t0_dev_score is not None:
@@ -4085,7 +4144,9 @@ def preflight_only(args, *, clock=time.time) -> dict:
             task.readonly or {},
             sp_ctrl,
             frozen_policy_doc=frozen_doc,
+            explicit_memory="memory" in (profile or {}),
         )
+        args._excluded_carryover_mounts = excluded_carryover
         args._effective_readonly_mounts = {
             k: (str(Path(v).resolve()) if Path(v).exists() else str(v))
             for k, v in sorted(raw_readonly.items())
@@ -4140,17 +4201,31 @@ def preflight_only(args, *, clock=time.time) -> dict:
         if not args.subagent_gateway_env or not Path(args.subagent_gateway_env).is_file():
             errors.append(f"subagent_gateway_env not found: {args.subagent_gateway_env}")
 
+    memory = launch_memory.Memory()
+    if binding is not None:
+        try:
+            memory = _resolve_memory(args, binding)
+            warnings.extend(memory.summary.get("warnings", ()))
+            if memory.champion:
+                seed_artifact = "candidate" if memory.champion.is_dir() else memory.champion.name
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            errors.append(f"invalid launch memory: {exc}")
+    elif (profile or {}).get("memory") is not None:
+        errors.append("launch memory requires a validated task binding")
+
     # Validate TREE & DEV_BRIEF_NEXT paths (including Traffic built-in DEV_BRIEF.md parity with run())
     tree_path = None
     if sp_ctrl["tree_enabled"]:
         if not sp_ctrl.get("tree_path"):
             warnings.append("startpoint.tree_enabled=true but tree_path is unset")
+        elif is_resume and memory.summary:
+            tree_path = Path(args.run_dir) / "public-config/TREE.md"
         elif not Path(sp_ctrl["tree_path"]).is_file():
             errors.append(f"tree_path not found: {sp_ctrl['tree_path']}")
         else:
             tree_path = Path(sp_ctrl["tree_path"])
     has_tree = tree_path is not None
-    prior_notes = _prior_notes_dir(tree_path)
+    prior_notes = None if memory.summary else _prior_notes_dir(tree_path)
     has_dev_brief = False
     dev_brief_host_path: str | None = None
     if args.task == "traffic":
@@ -4158,6 +4233,9 @@ def preflight_only(args, *, clock=time.time) -> dict:
         if candidate_brief and Path(candidate_brief).is_file():
             has_dev_brief = True
             dev_brief_host_path = str(Path(candidate_brief).resolve())
+    elif is_resume and memory.summary and args.dev_brief:
+        has_dev_brief = True
+        dev_brief_host_path = str(Path(args.run_dir) / "public-config/DEV_BRIEF.md")
     elif sp_ctrl.get("dev_brief_next_path"):
         try:
             validated_brief = validate_dev_brief_next_path(sp_ctrl["dev_brief_next_path"])
@@ -4216,7 +4294,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
     eff_goal_path, eff_prior_art_dir = _skills_runtime_assets(eff_default_skills_dir)
     try:
         resolved_skills = resolve_skill_paths(
-            args.skill,
+            [*(args.skill or []), *memory.skills],
             default_skills_dir=eff_default_skills_dir,
             use_default_skills=not args.no_default_skills,
             include_public_research=public_research_allowed,
@@ -4324,6 +4402,17 @@ def preflight_only(args, *, clock=time.time) -> dict:
             "host_path": str(sk),
             "kind": "skill",
         })
+    driver = None
+    try:
+        driver = _director(args, args.run_dir)
+        if driver:
+            mounted_readonly.append(dict(container_path="/inputs/pi-extensions/director.mjs",
+                                         host_path=str(driver), kind="pi_director"))
+            window = model_doc.get("context_window") or (task.context_window if task else None)
+            if window and args._context["reset_context_tokens"] > window:
+                errors.append("context.reset_context_tokens exceeds Director window")
+    except (OSError, ValueError, TypeError) as exc:
+        errors.append(str(exc))
     for src, cpath in zip(all_ext_sources, ext_container_paths):
         mounted_readonly.append({
             "container_path": cpath,
@@ -4453,7 +4542,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
             type_c=task.type_c if task else None,
             task_round_id=task.round_id if task else None,
             restored=bool(getattr(args, "_workspace_snapshot", None)), started_at=now,
-        )
+        ) + memory.opening()
 
     if getattr(args, "_handoff", None):
         try:
@@ -4462,7 +4551,21 @@ def preflight_only(args, *, clock=time.time) -> dict:
                 mounted_readonly.append({"container_path": target, "host_path": str(source), "kind": "solver_handoff"})
         except ValueError as exc:
             errors.append(str(exc))
+    if memory.summary:
+        try:
+            extra = memory.frozen_mounts(Path(args.run_dir), resume=True) if is_resume else _memory_mounts(
+                memory, {m["container_path"]: Path(m["host_path"]) for m in mounted_readonly})
+            extra.update({"/inputs/gen2/" + rel: path for rel, path in memory.files.items()})
+            if memory.handoff:
+                extra["/usr/local/bin/rsi"] = memory.handoff["cli"]
+            mounted_readonly.extend(dict(container_path=k, host_path=str(v), kind="memory") for k, v in extra.items())
+        except (ValueError, OSError) as exc:
+            errors.append(str(exc))
+    for key in ("memory_bindings", "memory_tree_path", "memory_cli"):
+        resolved_policy.pop(key, None)
     return redact_policy_for_output({
+        "memory_summary": memory.summary,
+        "post_run_executor": "external_caller_not_scheduled_by_kaggle_runner",
         "ok": len(errors) == 0,
         "errors": errors,
         "warnings": warnings,
@@ -4473,6 +4576,8 @@ def preflight_only(args, *, clock=time.time) -> dict:
         "mounted_readonly_files": mounted_readonly,
         "opening_md_preview": opening_preview,
         "agent_cards_preview": agent_cards_preview,
+        "can_context_reset": bool(driver and not errors),
+        "context": getattr(args, "_context", None),
     })
 
 
@@ -4623,6 +4728,8 @@ def build_parser():
     parser.add_argument("--disable-dr", action="store_true",
                         help="Explicitly disable L3 Deep Research (use DisabledDRAdapter without touching /health)")
     parser.add_argument("--web-research-bin", type=Path, default=DEFAULT_WEB_RESEARCH_BIN)
+    parser.add_argument("--context-reset", choices=("request", "cancel", "status"))
+    parser.add_argument("--request-id")
     parser.add_argument("--note", nargs="+", metavar="RUN_DIR_OR_ID [TEXT]",
                         help="Append a live steering owner note to a running Gen 2 box without restart")
     parser.add_argument("--note-file", type=Path, default=None, help="Read owner note text from a UTF-8 file")
@@ -4727,7 +4834,44 @@ def build_parser():
     return parser
 
 
-def _load_solver_handoff(args):
+def _memory_handoff(args, item, u):
+    # Use the original pinned task-local inventory, even when only one part is exposed.
+    from copy import copy
+    request = copy(args)
+    request.solver_handoff = item["handoff_id"]
+    request.dev_brief = u / "DEV_BRIEF_NEXT.md"
+    request.tree = u / "TREE_NEXT.md" if item.get("tree_path") else None
+    request.skill = None
+    return _load_solver_handoff(request, registered=True)
+
+
+def _resolve_memory(args, binding):
+    if not (getattr(args, "_profile", None) or {}).get("memory"):
+        return launch_memory.Memory()
+    if args.solver_handoff or args.skill:
+        raise ValueError("explicit memory cannot also supply legacy handoff or skills")
+    if args.resume:
+        frozen = read_object(Path(args.state_root) / args.run_dir.name / "LAUNCH_POLICY.json", "launch policy")
+        memory = launch_memory.restore(args, frozen)
+    else:
+        memory = launch_memory.resolve(args, binding, _memory_handoff)
+    args._memory_summary = memory.summary
+    args._memory_cli = (memory.handoff or {}).get("cli")
+    return memory
+
+
+def _memory_mounts(memory, existing, run=None, private=None, docker=None):
+    extra = _validate_public_mount_paths({k.removeprefix("/inputs/"): str(v) for k, v in memory.mounts.items()},
+                                         run, private, box=docker)
+    for dest in list(extra):
+        if isinstance(existing, dict) and existing.get(dest) == extra[dest]:
+            del extra[dest]
+        elif any(Path(k).is_relative_to(dest) or Path(dest).is_relative_to(k) for k in existing):
+            raise ValueError("memory mount collision: " + dest)
+    return extra
+
+
+def _load_solver_handoff(args, *, registered=False):
     """Only task-local configuration may name extra read-only content and the optional CLI."""
     if not getattr(args, "solver_handoff", None):
         return None
@@ -4745,6 +4889,8 @@ def _load_solver_handoff(args):
                        ("task", "source_run", "tree_sha256", "brief_sha256",
                         "skills_dir", "skill", "public_dir", "mount_name", "cli", "note"))):
         raise ValueError("invalid_solver_handoff")
+    if registered:
+        args.skill = [Path(h["skill"])]
     if (td.name != h["task"] or args._startpoint_id != "task:" + td.name
             or args.dev_brief.name != "DEV_BRIEF_NEXT.md" or args.dev_brief.parent.name != "u-local"
             or args.dev_brief.parent.parent.name != h["source_run"]
@@ -4911,6 +5057,15 @@ def main():
     parser, args = parse_and_validate_args()
     os.umask(0o077)
     try:
+        if args.context_reset:
+            try:
+                if not args.run_dir or args.profile:
+                    raise ValueError("context action requires --run-dir without --profile")
+                print(json.dumps(context_command(args.context_reset, args.run_dir, args.state_root, args.request_id)))
+            except (OSError, ValueError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc) if isinstance(exc, ValueError) else "run unavailable"}))
+                raise SystemExit(1) from None
+            return
         if args.check_resume_ruler:
             try:
                 use_frozen_snapshot = check_resume_ruler(args.check_resume_ruler, args.state_root)

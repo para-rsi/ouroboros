@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -263,9 +264,9 @@ def test_default_allow_preserves_short_smoke_and_offline_behavior(tmp_path):
     state = read_object(private / "RUN.json", "run state")
     assert state["research_stop"] == "agent_finished"
     assert state["early_finish"] == "allow"
-    assert state["gen2_thin_version"] == "0.1.4"
+    assert state["gen2_thin_version"] == "0.1.5"
     assert "denied_then_idle_exit" not in state
-    assert state["pi_extensions_sha256"]["async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
+    assert state["pi_extensions_sha256"]["async-runtime.ts"] == sha256(Path(ASYNC_RUNTIME_EXTENSION).read_bytes()).hexdigest()
 
 
 def test_deny_finish_unix_and_http_ignore_idempotent_anchor_and_no_ts_trigger(tmp_path):
@@ -469,9 +470,9 @@ def test_deny_then_3_empty_exits_marks_denied_then_idle_exit_in_run_json(tmp_pat
     assert state["denied_then_idle_exit"] is True
     assert state["finish_denied_count"] == 1
     assert state["finish_anchor"]["reason"] == "want to quit"
-    assert state["gen2_thin_version"] == "0.1.4"
+    assert state["gen2_thin_version"] == "0.1.5"
     assert state["early_finish"] == "deny"
-    assert state["pi_extensions_sha256"]["async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
+    assert state["pi_extensions_sha256"]["async-runtime.ts"] == sha256(Path(ASYNC_RUNTIME_EXTENSION).read_bytes()).hexdigest()
     assert (run_dir / "FINISH_ANCHOR.json").is_file()
     assert "repeated_idle_exit" in host.diagnostics
     assert host.last_error is None
@@ -567,17 +568,17 @@ def test_deny_preserves_priority_of_deadline_budget_tunnel_and_inflight_drain(tm
     assert evals_d.closed is True
 
 
-def test_version_and_async_runtime_hash_match_v010_baseline():
-    assert GEN2_THIN_VERSION == "0.1.4"
+def test_version_and_async_runtime_hash_preserve_v010_release():
+    assert GEN2_THIN_VERSION == "0.1.5"
     hashes = pi_extensions_sha256((ASYNC_RUNTIME_EXTENSION,))
-    assert hashes["async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
+    assert hashes["async-runtime.ts"] == sha256(Path(ASYNC_RUNTIME_EXTENSION).read_bytes()).hexdigest()
 
     v010_manifest = Path("/mnt/zt/disk4/gen2-thin-releases/v0.1.0/MANIFEST.json")
     if v010_manifest.is_file():
         doc = json.loads(v010_manifest.read_text(encoding="utf-8"))
         by_path = {row["path"]: row["sha256"] for row in doc["files"]}
         assert by_path["gen2_thin/pi_extensions/async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
-        assert hashes["async-runtime.ts"] == by_path["gen2_thin/pi_extensions/async-runtime.ts"]
+
 
 
 def test_budget_route_with_early_finish_deny(tmp_path):

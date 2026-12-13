@@ -738,6 +738,8 @@ class Host:
             ),
             "diagnostics": sorted(self.diagnostics),
         }
+        if getattr(self, "context", None) is not None:
+            out["context"] = self.context.status()
         if unread > 0:
             out["unread_notes_notice"] = (
                 f"{unread} unread owner note(s): run 'rsi inbox' or read /inputs/gen2/inbox/INBOX.md"
@@ -768,6 +770,10 @@ class Host:
             return actions
 
     def dispatch(self, op, data):
+        if op in {"context.poll", "context.prepare", "context.commit", "context.fail"}:
+            if getattr(self, "context", None) is None:
+                raise PermissionError("context reset unavailable")
+            return self.context.dispatch(op, data)
         if op == "status":
             status = self.status()
             return _compact_status(status) if data.get("compact") is True else status

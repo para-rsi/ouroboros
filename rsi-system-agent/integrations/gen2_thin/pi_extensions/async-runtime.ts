@@ -43,6 +43,44 @@ interface BgJob {
 const KILL_GRACE_MS = 3000;
 const TERMINAL_EVAL_STATES = new Set(["scored", "error", "timeout", "cancelled"]);
 const TERMINAL_DR_STATES = new Set(["completed", "failed", "error", "cancelled"]);
+const DIRECTOR_BRIDGE_KEY = Symbol.for("gen2.director.bridge");
+
+interface DirectorBridge {
+	watchersSuppressed?: boolean;
+	shutdownSignaled?: boolean;
+	busyProbes?: Set<() => Record<string, unknown>>;
+	watcherControllers?: Set<{ pause: () => void; resume: () => void }>;
+	wakeupCallbacks?: Set<() => void>;
+	seenTerminalEvals?: Set<string>;
+	seenTerminalDrs?: Set<string>;
+	evalBaselineLoaded?: boolean;
+	drBaselineLoaded?: boolean;
+}
+
+function getDirectorBridge(): DirectorBridge | null {
+	const raw = (globalThis as Record<symbol, unknown>)[DIRECTOR_BRIDGE_KEY];
+	return raw && typeof raw === "object" ? (raw as DirectorBridge) : null;
+}
+
+function readDiskBgMeta(jobId: string): Record<string, unknown> | null {
+	const metaPath = path.join(resolveBgRoot(), jobId, "meta.json");
+	if (!fs.existsSync(metaPath)) return null;
+	try {
+		const parsed = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+		return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+	} catch {
+		return null;
+	}
+}
+
+function normalizePersistedBgMeta(diskMeta: Record<string, unknown>): Record<string, unknown> {
+	const wasRunning = diskMeta.status === "running";
+	return {
+		...diskMeta,
+		status: wasRunning ? "stopped" : diskMeta.status,
+		from_previous_session: true,
+	};
+}
 
 function resolveBgRoot(): string {
 	const preferred = process.env.GEN2_BG_JOBS_DIR || "/scratch/bg-jobs";
@@ -286,16 +324,18 @@ const BgStopParams = Type.Object({
 });
 
 export default function (pi: ExtensionAPI) {
+	const bridge = getDirectorBridge();
 	const bgJobs = new Map<string, BgJob>();
-	const seenTerminalEvals = new Set<string>();
-	const seenTerminalDrs = new Set<string>();
+	const seenTerminalEvals = bridge?.seenTerminalEvals ?? new Set<string>();
+	const seenTerminalDrs = bridge?.seenTerminalDrs ?? new Set<string>();
 	const deliveredNotes = loadDeliveredNotes();
 
-	let evalBaselineLoaded = false;
-	let drBaselineLoaded = false;
+	let evalBaselineLoaded = Boolean(bridge?.evalBaselineLoaded);
+	let drBaselineLoaded = Boolean(bridge?.drBaselineLoaded);
 	let shuttingDown = false;
 	let finishRequested = false;
 	let pollInFlight = false;
+	let watchersPaused = Boolean(bridge?.watchersSuppressed);
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 	let inboxWatcher: fs.FSWatcher | null = null;
 
@@ -315,7 +355,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const checkOwnerNotes = () => {
-		if (shuttingDown) return;
+		if (shuttingDown || watchersPaused || bridge?.watchersSuppressed) return;
 		const notesPath = getInboxNotesPath();
 		if (!fs.existsSync(notesPath)) return;
 		let raw: string;
@@ -364,7 +404,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const pollHostEvents = async () => {
-		if (shuttingDown || pollInFlight) return;
+		if (shuttingDown || pollInFlight || watchersPaused || bridge?.watchersSuppressed) return;
 		pollInFlight = true;
 		try {
 			checkOwnerNotes();
@@ -375,6 +415,7 @@ export default function (pi: ExtensionAPI) {
 			if (evalRes && Array.isArray(evalRes.evals)) {
 				if (!evalBaselineLoaded) {
 					evalBaselineLoaded = true;
+					if (bridge) bridge.evalBaselineLoaded = true;
 					if (!notifyExisting) {
 						for (const row of evalRes.evals) {
 							if (row?.id && TERMINAL_EVAL_STATES.has(String(row.state))) {
@@ -388,6 +429,9 @@ export default function (pi: ExtensionAPI) {
 					const state = String(row?.state ?? "");
 					if (!cid || !TERMINAL_EVAL_STATES.has(state) || seenTerminalEvals.has(cid)) {
 						continue;
+					}
+					if (shuttingDown || watchersPaused || bridge?.watchersSuppressed) {
+						break;
 					}
 					seenTerminalEvals.add(cid);
 					try {
@@ -411,6 +455,7 @@ export default function (pi: ExtensionAPI) {
 			if (drRes && Array.isArray(drRes.jobs)) {
 				if (!drBaselineLoaded) {
 					drBaselineLoaded = true;
+					if (bridge) bridge.drBaselineLoaded = true;
 					if (!notifyExisting) {
 						for (const row of drRes.jobs) {
 							const jid = String(row?.job_id ?? row?.id ?? "");
@@ -426,6 +471,9 @@ export default function (pi: ExtensionAPI) {
 					const st = String(row?.status ?? row?.state ?? "");
 					if (!jid || !TERMINAL_DR_STATES.has(st) || seenTerminalDrs.has(jid)) {
 						continue;
+					}
+					if (shuttingDown || watchersPaused || bridge?.watchersSuppressed) {
+						break;
 					}
 					seenTerminalDrs.add(jid);
 					try {
@@ -449,8 +497,23 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const stopWatchers = () => {
+		if (pollTimer) {
+			clearInterval(pollTimer);
+			pollTimer = null;
+		}
+		if (inboxWatcher) {
+			try {
+				inboxWatcher.close();
+			} catch {
+				// ignore
+			}
+			inboxWatcher = null;
+		}
+	};
+
 	const startWatchers = () => {
-		if (pollTimer || shuttingDown) return;
+		if (pollTimer || shuttingDown || watchersPaused || bridge?.watchersSuppressed) return;
 		const intervalMs = Math.max(150, Number(process.env.GEN2_EVENT_POLL_MS) || 2500);
 		void pollHostEvents();
 		pollTimer = setInterval(() => {
@@ -475,20 +538,37 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const busyProbe = () => ({
+		runningBgIds: Array.from(bgJobs.values())
+			.filter((j) => j.status === "running")
+			.map((j) => j.jobId),
+		finishRequested,
+	});
+	const watcherController = {
+		pause: () => {
+			watchersPaused = true;
+			stopWatchers();
+		},
+		resume: () => {
+			watchersPaused = false;
+			if (!shuttingDown) {
+				startWatchers();
+			}
+		},
+	};
+	bridge?.busyProbes?.add(busyProbe);
+	bridge?.watcherControllers?.add(watcherController);
+
+	const onProcessExit = () => {
+		cleanupAll(true);
+	};
+
 	const cleanupAll = (immediate = false) => {
 		shuttingDown = true;
-		if (pollTimer) {
-			clearInterval(pollTimer);
-			pollTimer = null;
-		}
-		if (inboxWatcher) {
-			try {
-				inboxWatcher.close();
-			} catch {
-				// ignore
-			}
-			inboxWatcher = null;
-		}
+		process.off("exit", onProcessExit);
+		bridge?.busyProbes?.delete(busyProbe);
+		bridge?.watcherControllers?.delete(watcherController);
+		stopWatchers();
 		for (const job of bgJobs.values()) {
 			if (job.timeoutTimer) {
 				clearTimeout(job.timeoutTimer);
@@ -505,6 +585,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", () => {
+		watchersPaused = Boolean(bridge?.watchersSuppressed);
 		startWatchers();
 	});
 
@@ -526,12 +607,17 @@ export default function (pi: ExtensionAPI) {
 		cleanupAll(false);
 	});
 
-	process.on("exit", () => {
-		cleanupAll(true);
-	});
+	process.on("exit", onProcessExit);
 
 	pi.on("agent_before_settle", async (_event, ctx: ExtensionContext) => {
-		if (shuttingDown || finishRequested || ctx.signal?.aborted || ctx.hasPendingMessages() || !hasRunningBg()) {
+		if (
+			shuttingDown ||
+			bridge?.shutdownSignaled ||
+			finishRequested ||
+			ctx.signal?.aborted ||
+			ctx.hasPendingMessages() ||
+			!hasRunningBg()
+		) {
 			return;
 		}
 		await new Promise<void>((resolve) => {
@@ -541,13 +627,22 @@ export default function (pi: ExtensionAPI) {
 				done = true;
 				clearInterval(poll);
 				unsubWake();
+				bridge?.wakeupCallbacks?.delete(finish);
 				ctx.signal?.removeEventListener("abort", finish);
 				resolve();
 			};
 			const unsubWake = pi.events.on("gen2:wakeup", () => finish());
+			bridge?.wakeupCallbacks?.add(finish);
 			ctx.signal?.addEventListener("abort", finish, { once: true });
 			const poll = setInterval(() => {
-				if (shuttingDown || finishRequested || ctx.signal?.aborted || ctx.hasPendingMessages() || !hasRunningBg()) {
+				if (
+					shuttingDown ||
+					bridge?.shutdownSignaled ||
+					finishRequested ||
+					ctx.signal?.aborted ||
+					ctx.hasPendingMessages() ||
+					!hasRunningBg()
+				) {
 					finish();
 				}
 			}, 250);
@@ -704,24 +799,54 @@ export default function (pi: ExtensionAPI) {
 			const tailLines = Math.max(1, Math.min(200, Math.floor(params.tail_lines ?? 40)));
 			if (params.job_id) {
 				const job = bgJobs.get(params.job_id);
-				if (!job) {
+				if (job) {
+					const payload = {
+						ok: true,
+						...serializeBgMeta(job),
+						output_tail: readTailText(job.logPath, tailLines, 8192),
+					};
 					return {
-						content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown bg job_id: ${params.job_id}` }) }],
-						details: { ok: false },
-						isError: true,
+						content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+						details: payload,
 					};
 				}
-				const payload = {
-					ok: true,
-					...serializeBgMeta(job),
-					output_tail: readTailText(job.logPath, tailLines, 8192),
-				};
+				const diskMeta = readDiskBgMeta(params.job_id);
+				if (diskMeta) {
+					const normalized = normalizePersistedBgMeta(diskMeta);
+					const logPath = typeof diskMeta.log_path === "string" ? diskMeta.log_path : "";
+					const payload = {
+						ok: true,
+						...normalized,
+						output_tail: logPath ? readTailText(logPath, tailLines, 8192) : "",
+					};
+					return {
+						content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+						details: payload,
+					};
+				}
 				return {
-					content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-					details: payload,
+					content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown bg job_id: ${params.job_id}` }) }],
+					details: { ok: false },
+					isError: true,
 				};
 			}
-			const jobsList = Array.from(bgJobs.values()).map((j) => serializeBgMeta(j));
+			const jobsList: Record<string, unknown>[] = [];
+			const seen = new Set<string>();
+			for (const j of bgJobs.values()) {
+				seen.add(j.jobId);
+				jobsList.push(serializeBgMeta(j));
+			}
+			const root = resolveBgRoot();
+			try {
+				for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+					if (!entry.isDirectory() || seen.has(entry.name)) continue;
+					const diskMeta = readDiskBgMeta(entry.name);
+					if (!diskMeta) continue;
+					jobsList.push(normalizePersistedBgMeta(diskMeta));
+				}
+			} catch {
+				// ignore read errors
+			}
 			const payload = { ok: true, count: jobsList.length, jobs: jobsList };
 			return {
 				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],

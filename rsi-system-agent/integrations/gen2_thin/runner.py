@@ -1,4 +1,4 @@
-"""Watch one persistent Pi session and seal from Host-owned receipts."""
+"""Watch one run across Pi sessions and seal from Host-owned receipts."""
 
 import base64
 from contextlib import suppress
@@ -22,6 +22,7 @@ from ._host import mask_sensitive_paths, read_object, write_object
 
 from .env_freeze import freeze_in_container, write_reproduce_shell
 from .executor import pi_extensions_sha256
+from .context import Context
 from .inbox import _read_notes_unlocked
 from .progress import (
     ProgressTracker, delivery_passed, delivery_with_platform_result, is_clean_greenfield_seed, sanitize_line,
@@ -142,7 +143,7 @@ def select(host, t0, task, *, top_k=1, veto_candidate_ids=None, t0_verified_lb=N
     max_slots = max(1, int(top_k))
     t0_raw = t0.get("dev_score") if isinstance(t0, dict) else None
     anchor = t0.get("evaluation_anchor") if isinstance(t0, dict) else None
-    if isinstance(anchor, dict):
+    if isinstance(anchor, dict) and not t0.get("inherited_delivery"):
         t0_raw = anchor.get("t0_dev_score")
     t0_dev_score = float(t0_raw) if (type(t0_raw) in (int, float) and isfinite(t0_raw)) else None
     t0_lb_raw = t0_verified_lb
@@ -345,6 +346,11 @@ class Runner:
                 getattr(pi, "extensions", ()),
                 staged_dir=Path(host.run) / "public-extensions",
             )
+        self.context = None
+        if getattr(pi, "context", None) is not None:
+            if not host.external_tools_allowed:
+                raise ValueError("context reset requires live Host")
+            self.context = host.context = Context(self, pi.context)
         self.progress = ProgressTracker(host.run, host.private, started_at=self.started_at, direction=host.direction)
         self.host.active_workload_check = lambda: self.docker.active_jobs(self.host.container)
         if getattr(host, "gpu_runner", None) is not None and hasattr(host.gpu_runner, "configure_runtime"):
@@ -522,6 +528,8 @@ class Runner:
                 raise RuntimeError("previous container state is unknown")
 
     def _find_session_file(self) -> str | None:
+        if getattr(self, "context", None) is not None:
+            return self.context.current_file()
         sessions_dir = self.host.run / "work/.pi/sessions"
         if not sessions_dir.is_dir():
             return None
@@ -784,6 +792,13 @@ class Runner:
         seconds = int(self.host.deadline - time.time())
         if seconds <= 0:
             raise _LoopAbort("research_deadline")
+        if self.context is not None:
+            # A platform wake or crash must never reopen a superseded session.
+            self.context.recover()
+            session_file = self.context.current_file()
+            resume = bool(session_file)
+            if not resume and self.state["context_generation"]:
+                prompt = self.context.handoff()
         command = ["/usr/bin/timeout", "--kill-after=5s", f"{seconds}s",
                    *self.pi.argv(self.state["session_id"], resume=resume, session_file=session_file, prompt=prompt)]
         create_kwargs = dict(

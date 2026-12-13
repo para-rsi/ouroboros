@@ -24,6 +24,7 @@ package-dir = {gen2_harness = "integrations/gen2_harness"}
 [tool.setuptools.package-data]
 gen2_harness = ["README.md", "namespace.sh", "extensions/*.mjs"]
 "integrations.gen2_ops" = ["README.md"]
+"integrations.gen2_thin" = ["pi_extensions/*.ts", "pi_extensions/*.mjs"]
 
 [tool.uv.sources]
 rsi-skills = { path = "rsi-skills", editable = true }

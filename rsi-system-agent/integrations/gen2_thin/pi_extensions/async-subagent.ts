@@ -81,6 +81,18 @@ const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6;
 const RECENT_SUBAGENTS = 6;
 const STATUS_PREVIEW_CHARS = 400;
 const KILL_GRACE_MS = 3000;
+const DIRECTOR_BRIDGE_KEY = Symbol.for("gen2.director.bridge");
+
+interface DirectorBridge {
+	shutdownSignaled?: boolean;
+	busyProbes?: Set<() => Record<string, unknown>>;
+	wakeupCallbacks?: Set<() => void>;
+}
+
+function getDirectorBridge(): DirectorBridge | null {
+	const raw = (globalThis as Record<symbol, unknown>)[DIRECTOR_BRIDGE_KEY];
+	return raw && typeof raw === "object" ? (raw as DirectorBridge) : null;
+}
 const STALE_AFTER_RESTART_MSG =
 	"Subagent job_id no longer active after session restart; start a fresh subagent_start if needed";
 const PERMANENT_NON_RETRYABLE_RE =
@@ -223,11 +235,17 @@ function discoverProfiles(cwd: string): Map<string, AgentProfile> {
 }
 
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
+	const envPiBin = (process.env.GEN2_PI_CLI_BIN || "").trim();
+	if (envPiBin && fs.existsSync(envPiBin)) {
+		return { command: envPiBin, args };
+	}
 	const currentScript = process.argv[1];
 	const isBunVirtual =
 		currentScript !== undefined &&
 		(currentScript.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(currentScript));
-	if (currentScript && !isBunVirtual && fs.existsSync(currentScript)) {
+	const base = currentScript ? path.basename(currentScript) : "";
+	const isPiCliScript = base === "cli.js" || base === "pi";
+	if (currentScript && !isBunVirtual && isPiCliScript && fs.existsSync(currentScript)) {
 		return { command: process.execPath, args: [currentScript, ...args] };
 	}
 	const piBin = "/mnt/zt/disk4/runtimes/pi-1.8.0/bin/pi";
@@ -508,11 +526,12 @@ const StopParams = Type.Object({
 });
 
 export default function (pi: ExtensionAPI) {
+	const bridge = getDirectorBridge();
 	const jobs = new Map<string, SubagentJob>();
 	let shuttingDown = false;
 	let finishRequested = false;
 
-	pi.events.on("gen2:finish_requested", () => {
+	const unsubFinishEvent = pi.events.on("gen2:finish_requested", () => {
 		finishRequested = true;
 	});
 
@@ -525,6 +544,20 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const hasRunningJobs = () => getRunningJobs().length > 0;
+
+	const busyProbe = () => ({
+		runningSubagentIds: Array.from(jobs.values())
+			.filter((j) => j.status === "running")
+			.map((j) => j.jobId),
+		slotHeldSubagentIds: Array.from(jobs.values())
+			.filter((j) => j.slotHeld)
+			.map((j) => j.jobId),
+		terminatingSubagentIds: Array.from(jobs.values())
+			.filter((j) => j.terminating)
+			.map((j) => j.jobId),
+		finishRequested,
+	});
+	bridge?.busyProbes?.add(busyProbe);
 
 	const checkConcurrencyLimit = () => {
 		const maxConcurrent = resolveMaxConcurrentSubagents();
@@ -792,8 +825,15 @@ export default function (pi: ExtensionAPI) {
 		});
 	};
 
+	const onProcessExit = () => {
+		cleanupAll(true);
+	};
+
 	const cleanupAll = (immediate = false) => {
 		shuttingDown = true;
+		process.off("exit", onProcessExit);
+		unsubFinishEvent();
+		bridge?.busyProbes?.delete(busyProbe);
 		for (const job of jobs.values()) {
 			if (job.timeoutTimer) {
 				clearTimeout(job.timeoutTimer);
@@ -815,14 +855,19 @@ export default function (pi: ExtensionAPI) {
 		cleanupAll(false);
 	});
 
-	process.on("exit", () => {
-		cleanupAll(true);
-	});
+	process.on("exit", onProcessExit);
 
 	// In headless print/json mode, keep the session alive if the parent pauses while
 	// background subagents are actively running, waking immediately on completion/event.
 	pi.on("agent_before_settle", async (_event, ctx: ExtensionContext) => {
-		if (shuttingDown || finishRequested || ctx.signal?.aborted || ctx.hasPendingMessages() || !hasRunningJobs()) {
+		if (
+			shuttingDown ||
+			bridge?.shutdownSignaled ||
+			finishRequested ||
+			ctx.signal?.aborted ||
+			ctx.hasPendingMessages() ||
+			!hasRunningJobs()
+		) {
 			return;
 		}
 		await new Promise<void>((resolve) => {
@@ -833,14 +878,23 @@ export default function (pi: ExtensionAPI) {
 				clearInterval(poll);
 				unsubWake();
 				unsubFinish();
+				bridge?.wakeupCallbacks?.delete(finish);
 				ctx.signal?.removeEventListener("abort", finish);
 				resolve();
 			};
 			const unsubWake = pi.events.on("gen2:wakeup", () => finish());
 			const unsubFinish = pi.events.on("gen2:finish_requested", () => finish());
+			bridge?.wakeupCallbacks?.add(finish);
 			ctx.signal?.addEventListener("abort", finish, { once: true });
 			const poll = setInterval(() => {
-				if (shuttingDown || finishRequested || ctx.signal?.aborted || ctx.hasPendingMessages() || !hasRunningJobs()) {
+				if (
+					shuttingDown ||
+					bridge?.shutdownSignaled ||
+					finishRequested ||
+					ctx.signal?.aborted ||
+					ctx.hasPendingMessages() ||
+					!hasRunningJobs()
+				) {
 					finish();
 				}
 			}, 250);

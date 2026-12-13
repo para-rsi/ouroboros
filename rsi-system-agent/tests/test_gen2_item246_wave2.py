@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -104,7 +105,12 @@ PI = Path("/mnt/zt/disk4/runtimes/pi-1.8.0")
 @pytest.mark.skipif(not NODE.is_file() or not (PI / "node_modules/jiti").is_dir(), reason="Pi runtime unavailable")
 def test_subagent_compact_status_keeps_admission_and_details(tmp_path):
     fixture = Path(__file__).with_name("fixtures") / "wave2_subagent_status.cjs"
-    env = {**os.environ, "GEN2_MAX_CONCURRENT_SUBAGENTS": "3"}
+    # The SDK entrypoint must never be reused as a child CLI. Explicitly
+    # select this test's simulated child instead of falling through to real Pi.
+    mock_pi = tmp_path / "mock-pi"
+    mock_pi.write_text(f'#!/bin/sh\nexec {shlex.join([str(NODE), str(fixture)])} "$@"\n')
+    mock_pi.chmod(0o700)
+    env = {**os.environ, "GEN2_MAX_CONCURRENT_SUBAGENTS": "3", "GEN2_PI_CLI_BIN": str(mock_pi)}
     child = subprocess.run([
         str(NODE), str(fixture), str(REPO / "integrations/gen2_thin/pi_extensions/async-subagent.ts"),
         str(tmp_path), str(PI), "check",

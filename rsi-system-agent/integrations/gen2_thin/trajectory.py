@@ -64,11 +64,31 @@ def _copy_sanitized_jsonl(source: Path, dest: Path) -> int:
     return count
 
 
-def _collect_pi_sessions(work_dir: Path, dest: Path) -> int:
+def _collect_pi_sessions(work_dir: Path, dest: Path, context=None) -> int:
     sessions_root = work_dir / ".pi/sessions"
     files = sorted(sessions_root.rglob("*.jsonl")) if sessions_root.is_dir() else []
     count = 0
+    index = []
     with dest.open("w", encoding="utf-8") as dst:
+        if context:
+            for gen in context["generations"]:
+                sid = gen["session_id"]
+                matches = [p for p in files if not p.is_symlink() and
+                           (p.stem == sid or p.stem.endswith("_" + sid))]
+                row = dict(generation=gen["generation"], session_id=sid,
+                           start_line=count + 1, line_count=0, missing=len(matches) != 1)
+                index.append(row)
+                if row["missing"]:
+                    continue
+                with matches[0].open(encoding="utf-8", errors="replace") as src:
+                    for line in src:
+                        dst.write(_redact_multiline(line).rstrip("\n") + "\n")
+                        row["line_count"] += 1
+                        count += 1
+                row["missing"] = not row["line_count"]
+            write_object(dest.with_name("session-index.json"),
+                         dict(run_id=context["run_id"], generations=index))
+            return count
         for session_file in files:
             if session_file.is_symlink() or not session_file.is_file():
                 continue
@@ -273,7 +293,9 @@ def assemble_trajectory(
     if board:
         write_object(traj_dir / "BOARD_SUMMARY.json", board)
 
-    session_lines = _collect_pi_sessions(run_dir / "work", traj_dir / "pi-session.jsonl")
+    context_path = private_dir / "CONTEXT.json"
+    context = read_object(context_path, "context") if context_path.is_file() else None
+    session_lines = _collect_pi_sessions(run_dir / "work", traj_dir / "pi-session.jsonl", context)
     pi_event_lines = _copy_sanitized_jsonl(private_dir / "pi.log", traj_dir / "pi-events.jsonl")
 
     live_log_src = run_dir / "LIVE_PROGRESS.log"

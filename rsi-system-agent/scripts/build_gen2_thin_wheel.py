@@ -93,7 +93,7 @@ def collect_pure_files(src_dir: Path = GEN2_THIN_SRC) -> list[tuple[str, Path]]:
         rel = path.relative_to(src_dir)
         if len(rel.parts) == 1 and rel.name in EXCLUDED_MODULES:
             continue
-        if rel.suffix not in {".py", ".ts"}:
+        if rel.suffix not in {".py", ".ts", ".mjs"}:
             continue
         if path.is_symlink():
             raise ValueError(f"Symlink forbidden inside pure gen2_thin package: {path}")
