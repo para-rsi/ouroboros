@@ -1,5 +1,5 @@
-import { renderDualRulerChart, renderLocalScoreChart, renderPublicScoreChart } from "./charts.js?v=20261209a";
-import { renderRunAiSummaryCard } from "./gen2_ui.js?v=20261210a";
+import { renderDualRulerChart, renderLocalScoreChart, renderPublicScoreChart } from "./charts.js?v=20261213-336-337";
+import { renderRunAiSummaryCard } from "./gen2_ui.js?v=20261213-336-337";
 import {
   compColor,
   escapeHtml,
@@ -21,7 +21,7 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js?v=20261209a";
+} from "./format.js?v=20261213-336-337";
 
 const DT_MID_STEPS = [
   { key: "queued", label: "校验" },

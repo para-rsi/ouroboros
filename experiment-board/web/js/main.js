@@ -1,3 +1,4 @@
+import { bindExperimentNavigation, refreshExperiments, restoreExperimentOrigin } from "./experiments.js?v=20261213-336-337";
 import {
   clearOperatorToken,
   deleteLauncherTemplate,
@@ -34,19 +35,19 @@ import {
   setOperatorToken,
   submitHarvest,
   verifyLauncherAuth,
-} from "./api.js?v=20261210a";
-import { patchStrategySelection, renderCompare, renderQuota, renderStrategy } from "./compare.js?v=20261209a";
-import { renderDetail, renderLogBox } from "./detail.js?v=20261210a";
-import { renderEvolution } from "./evolution.js?v=20261209a";
+} from "./api.js?v=20261213-336-337";
+import { patchStrategySelection, renderCompare, renderQuota, renderStrategy } from "./compare.js?v=20261213-336-337";
+import { renderDetail, renderLogBox } from "./detail.js?v=20261213-336-337";
+import { renderEvolution } from "./evolution.js?v=20261213-336-337";
 import {
   buildUnifiedPool,
   loadFocusState,
   renderFocusDrawer,
   resolveActiveFocus,
   saveFocusState,
-} from "./focus.js?v=20261209a";
-import { escapeHtml, shortComp } from "./format.js?v=20261209a";
-import { renderBundleDrawer, renderNotesDrawer } from "./gen2_ui.js?v=20261210a";
+} from "./focus.js?v=20261213-336-337";
+import { escapeHtml, shortComp } from "./format.js?v=20261213-336-337";
+import { renderBundleDrawer, renderNotesDrawer } from "./gen2_ui.js?v=20261213-336-337";
 import {
   applyLauncherPrefill,
   buildPreflightPayload,
@@ -54,13 +55,16 @@ import {
   ensureLauncherSelection,
   renderLauncher,
   syncServerViewsToState,
-} from "./launcher.js?v=20261209a";
-import { renderMleBench } from "./mlebench.js?v=20261209a";
+} from "./launcher.js?v=20261213-336-337";
+import { renderMleBench } from "./mlebench.js?v=20261213-336-337";
 import {
   patchOverviewSummaryContent,
   patchOverviewSummaryToggle,
   renderOverview,
-} from "./overview.js?v=20261210a";
+} from "./overview.js?v=20261213-336-337";
+
+// Save the experiment view before the main hashchange handler replaces it.
+bindExperimentNavigation();
 
 const REFRESH_INTERVAL_SEC = 30;
 
@@ -1343,6 +1347,9 @@ function initTheme() {
 
 function parseRoute() {
   const hash = window.location.hash || "#/";
+  if (hash === "#/experiments" || hash.startsWith("#/experiments?")) {
+    return { view: "experiments", runId: hash };
+  }
   if (hash.startsWith("#/run/")) {
     const rid = decodeURIComponent(hash.slice("#/run/".length));
     if (rid) return { view: "detail", runId: rid };
@@ -1376,6 +1383,7 @@ function parseRoute() {
 }
 
 function updateNav(route) {
+  document.getElementById("tab-experiments").classList.toggle("active", route.view === "experiments");
   tabOverview.classList.toggle("active", route.view === "overview");
   if (tabStrategy) tabStrategy.classList.toggle("active", route.view === "strategy");
   if (tabQuota) tabQuota.classList.toggle("active", route.view === "quota");
@@ -2616,7 +2624,10 @@ async function refreshNow(userInitiated = false) {
   updateNav(route);
 
   try {
-    if (route.view === "overview") {
+    if (route.view === "experiments") {
+      stopSummaryPoll();
+      await refreshExperiments(appEl, route.runId, () => mySeq === routeFetchSeq);
+    } else if (route.view === "overview") {
       const ov = await getOverview(uiState.window);
       if (mySeq !== routeFetchSeq) return;
       uiState.lastOverview = ov;
@@ -2624,7 +2635,7 @@ async function refreshNow(userInitiated = false) {
       renderOverviewFromCache();
       if (getGeneratingOpenSlugs().length) scheduleSummaryPoll();
       if (hasActiveHarvestJobs()) scheduleHarvestPoll();
-      if (routeChanged) window.scrollTo(0, 0);
+      if (routeChanged) restoreExperimentOrigin();
     } else if (route.view === "detail") {
       stopSummaryPoll();
       const [detail, ov] = await Promise.all([
@@ -2751,7 +2762,7 @@ async function refreshNow(userInitiated = false) {
       if (mustRender || (!st.drawerOpen && !st.noteModal && !st.stopModal && !st.mainAckModal)) {
         renderLauncherFromCache();
       }
-      if (routeChanged) window.scrollTo(0, 0);
+      if (routeChanged) restoreExperimentOrigin();
     }
     lastFetchAt = Date.now();
   } catch (err) {

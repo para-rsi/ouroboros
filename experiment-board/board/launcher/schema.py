@@ -97,6 +97,7 @@ _CARRYOVER_MOUNT_TOKENS = (
     "prev-round",
     "archive",
     "checkpoint",
+    "warm", "resume", "solution", "baseline",
 )
 
 # Task-level timeouts aligned with the Gen 2 launch profiles.
@@ -469,12 +470,16 @@ def build_param_schema() -> List[Dict[str, Any]]:
             'startpoint.dev_brief_next_path', 'essential', '选择历史运行的只读宿主机权威结算单（DEV_BRIEF_NEXT.md）。', '附加交接事实，不覆盖任务包 DEV_BRIEF.md。', options=[],
         ),
         _param(
-            'tree_enabled', '带入赛题长期经验树', 'task_start', 'boolean', True, ['kaggle', 'darvin'],
+            'tree_source_id', '单独选择历史树', 'task_start', 'select', 'none', ['kaggle', 'darvin'],
+            'startpoint.tree_path', 'essential', '选择结算单时只允许同轮经验树。', options=[],
+        ),
+        _param(
+            'tree_enabled', '带入赛题长期经验树', 'task_start', 'boolean', False, ['kaggle', 'darvin'],
             'startpoint.tree_enabled', 'essential', '开局给 Agent 看这道题跨多轮积累的经验总表（TREE.md）；从零重跑默认关闭。', options=[],
         ),
         _param(
             'tree_writeback_enabled', '完赛后更新经验树（供下轮用）', 'task_start', 'boolean', True, ['kaggle', 'darvin'],
-            'startpoint.tree_writeback_enabled', 'standard', '跑完后把本轮新经验写成 TREE_NEXT.md 留给下一轮（不改写旧文件）；同赛题并行时自动关闭防冲突。', options=[],
+            'startpoint.tree_writeback_enabled', 'standard', '跑完后把本轮新经验写成 TREE_NEXT.md 留给下一轮（不改写旧文件）。仅写入本轮 u-local，需开启完赛复盘。', options=[],
         ),
         _param(
             'isolate_cache', '屏蔽历史参考目录与旧缓存', 'task_start', 'boolean', False, ['kaggle', 'darvin'],
@@ -613,7 +618,7 @@ def build_param_schema() -> List[Dict[str, Any]]:
         ),
         _param(
             'subagent_model', '副手模型', 'model_routing', 'select', 'phanrouter-PR-O-6.2-sol', ['kaggle', 'darvin'],
-            '--subagent-model', 'standard', '异步子代理使用的模型 ID。', options=[{'value': 'gpt-6.2-astra', 'label': 'gpt-6.2-astra (主控推荐)'}, {'value': 'phanrouter-PR-O-6.2-sol', 'label': 'phanrouter-PR-O-6.2-sol (Gateway Sol)'}, {'value': 'gpt-6.2-sol', 'label': 'gpt-6.2-sol'}, {'value': 'phanrouter-deepseek-v4.1-flash-1017', 'label': 'phanrouter-deepseek-v4.1-flash-1017 (轻量副手)'}, {'value': 'deepseek-v4-1-flash-261017', 'label': 'deepseek-v4-1-flash-261017'}],
+            '--subagent-model', 'essential', '异步子代理使用的模型 ID。', options=[{'value': 'gpt-6.2-astra', 'label': 'gpt-6.2-astra (主控推荐)'}, {'value': 'phanrouter-PR-O-6.2-sol', 'label': 'phanrouter-PR-O-6.2-sol (Gateway Sol)'}, {'value': 'gpt-6.2-sol', 'label': 'gpt-6.2-sol'}, {'value': 'phanrouter-deepseek-v4.1-flash-1017', 'label': 'phanrouter-deepseek-v4.1-flash-1017 (轻量副手)'}, {'value': 'deepseek-v4-1-flash-261017', 'label': 'deepseek-v4-1-flash-261017'}],
         ),
         _param(
             'subagent_upstream', '副手上游路由', 'model_routing', 'select', 'gateway', ['kaggle'],
@@ -640,7 +645,7 @@ def build_param_schema() -> List[Dict[str, Any]]:
             '--vision / --no-vision', 'advanced', '控制 Pi 是否启用图像输入能力；Darvin 运行器无 --no-vision，视觉模型自动开启。', options=[{'value': 'auto', 'label': 'auto (按契约/模型自动)'}, {'value': 'on', 'label': 'on (强制开启)'}, {'value': 'off', 'label': 'off (强制关闭，仅 Kaggle 支持)'}],
         ),
         _param(
-            'enable_platform', '开启 Kaggle 线上提交', 'tools_compliance', 'boolean', True, ['kaggle'],
+            'enable_platform', '开启 Kaggle 线上提交', 'tools_compliance', 'boolean', False, ['kaggle'],
             'submission.enabled', 'essential', '开启后按所选账号列表顺序自动切号提交（测试小号优先；勾选主号 zhitaoz 必须走强二次确认）。', options=[],
         ),
         _param(
@@ -688,11 +693,11 @@ def build_param_schema() -> List[Dict[str, Any]]:
         ),
         _param(
             'fetch_enabled', '宿主机网页抓读 (rsi fetch)', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
-            'network_research.fetch.enabled', 'standard', '开启宿主机代理只读网页/PDF 正文抓读（强制逐跳私网/回环/本机 IP SSRF fail-closed）。', options=[],
+            'network_research.fetch.enabled', 'essential', '开启宿主机代理只读网页/PDF 正文抓读（强制逐跳私网/回环/本机 IP SSRF fail-closed）。', options=[],
         ),
         _param(
             'paper_enabled', '宿主机论文检索 (rsi paper)', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
-            'network_research.paper.enabled', 'standard', '开启宿主机代理学术论文与前向引文检索（arXiv + OpenAlex）。', options=[],
+            'network_research.paper.enabled', 'essential', '开启宿主机代理学术论文与前向引文检索（arXiv + OpenAlex）。', options=[],
         ),
         _param(
             'l2_egress_enabled', 'L2 容器受控出网代理', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
@@ -901,6 +906,8 @@ def _compute_inactive_param_keys(
     inactive: set[str] = set()
     line = target["line"]
     rk = target["runner_kind"]
+    if not resolved.get("tree_enabled") or resolved.get("dev_brief_id") != "none":
+        inactive.add("tree_source_id")
     if resolved.get("start_mode") != "resume":
         inactive.add("resume_run_id")
     if resolved.get("gpu_borrow_mode") == "cpu_dynamic_borrow":
@@ -919,8 +926,7 @@ def _compute_inactive_param_keys(
         if line == "kaggle" and resolved.get("quota_policy") != "fallback_gateway":
             inactive.add("gateway_profile")
         if line == "darvin":
-            if rk != "darvin_word_delivery_gen2" or not resolved.get("subagent_enabled"):
-                inactive.add("gateway_profile")
+            inactive.add("gateway_profile")
             if resolved.get("model") != astra63.MODEL:
                 inactive.add("max_cost_usd")
     elif line == "kaggle":

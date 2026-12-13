@@ -210,7 +210,7 @@ def test_s1_s2_g5_warm_start_tree_next_round1_auth_sealed_and_bad_timestamp(tmp_
 
     read_tree_paths.clear()
     pf_warm, err_w, code_w = mgr.preflight(
-        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"worker": "gpu03", "gpu_indices": "5"}},
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"worker": "gpu03", "gpu_indices": "5", "tree_enabled": True, "tree_source_id": "gen2-ntl-sealed-new"}},
         machines=fx["machines"], cockpit_available=True,
     )
     assert code_w == 200 and err_w is None and pf_warm is not None
@@ -322,7 +322,7 @@ def test_s3_strict_identity_ruler_selected_startpoint_and_hook_prior_isolation(t
     # Selecting the matching startpoint (`fixed_split.json`) DOES bind `valid_latest_tree`
     match_sp = next(sp for sp in ntl_t["startpoints"] if latest_cp.parent.name in sp["id"] and sp["startpoint_kind"] == "history_carryover")
     pf_new, err_new, code_new = mgr.preflight(
-        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"startpoint_id": match_sp["id"], "worker": "gpu03", "gpu_indices": "5"}},
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"startpoint_id": match_sp["id"], "tree_enabled": True, "tree_source_id": valid_latest_tree.parents[1].name, "worker": "gpu03", "gpu_indices": "5"}},
         machines=fx["machines"], cockpit_available=True,
     )
     assert code_new == 200 and err_new is None and pf_new is not None

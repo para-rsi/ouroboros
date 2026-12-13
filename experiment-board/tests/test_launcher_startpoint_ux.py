@@ -130,7 +130,7 @@ const kaggleTarget = {{
   defaults: {{
     start_mode: "warm",
     startpoint_id: "task:enveda-v3",
-    resume_run_id: "gen2-enveda-1",
+    resume_run_id: "",
     dev_brief_id: "none",
     tree_enabled: true,
     tree_writeback_enabled: true,
@@ -279,10 +279,10 @@ assert.ok(gfPayload.visible_keys.includes("tree_writeback_enabled"));
 assert.ok(gfPayload.visible_keys.includes("isolate_cache"));
 assert.ok(!gfPayload.visible_keys.includes("resume_run_id"));
 
-// 3. Resume mode: auto-selects first resumable run, freezes startpoint/tree/isolate, includes resume_run_id in visible_keys
+// 3. Resume mode: requires an explicit resumable run, freezes startpoint/tree/isolate, includes resume_run_id in visible_keys
 st.overrides.startpoint_id = "task:enveda-v3";
 assert.equal(applyStartModePreset(st, kaggleTarget, "resume"), true);
-assert.equal(st.overrides.resume_run_id, "gen2-enveda-1");
+assert.equal(st.overrides.resume_run_id, undefined);
 assert.equal(st.overrides.startpoint_id, undefined);
 const resHtml = renderStartpointPanel(st, kaggleTarget);
 assert.match(resHtml, /data-ln-input="resume_run_id"/);
@@ -301,7 +301,7 @@ assert.equal(st.overrides.tree_enabled, false);
 assert.equal(st.values.tree_writeback_enabled, true);
 assert.equal(st.overrides.tree_writeback_enabled, undefined);
 
-// 5. Darvin target without published tree disables tree_enabled checkbox, and turning tree_enabled off syncs writeback off
+// 5. Darvin target without published tree disables tree_enabled checkbox, and turning tree_enabled off preserves publication
 st.line = "darvin";
 st.targetId = "darvin:ppt322";
 st.values = {{ ...darvinNoTreeTarget.defaults }};
@@ -312,7 +312,7 @@ assert.match(darHtml, /data-ln-input="tree_enabled"[^>]*disabled/);
 listeners.change({{
   target: new FakeElement({{ "data-ln-input": "tree_enabled", "data-ln-type": "boolean" }}, {{ checked: false }}),
 }});
-assert.equal(st.values.tree_writeback_enabled, false);
+assert.equal(st.values.tree_writeback_enabled, true);
 
 console.log("FRONTEND_STARTPOINT_UX_TESTS_OK");
 """

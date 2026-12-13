@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from board.cache import BoardStateStore
+from board.experiments import ExperimentIndex
 from board.config import BoardConfig, is_loopback_host, load_operator_token
 
 _EXTRA_MIME = {
@@ -40,6 +41,7 @@ class ExperimentBoardHTTPServer(ThreadingHTTPServer):
         web_dir: Path,
     ) -> None:
         self.store = store
+        self.experiments = ExperimentIndex()
         self.web_dir = web_dir.resolve()
         raw_host = str(server_address[0] if server_address else "")
         clean_host = raw_host.strip("[]")
@@ -282,6 +284,11 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, store.get_health(), head_only=head_only)
             return
 
+        if path in ("/api/experiments", "/api/experiments/detail"):
+            code, payload = self.server.experiments.query(store.config, path.endswith("/detail"), query)
+            self._send_json(code, payload, head_only=head_only)
+            return
+
         if path == "/api/overview":
             window = (query.get("window") or ["7d"])[0]
             sum_comp = (query.get("summary_comp") or [""])[0].strip()
@@ -395,6 +402,8 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             startpoint_id = (query.get("startpoint_id") or [""])[0].strip() or None
             default_skills = self._parse_opt_bool_query((query.get("default_skills") or [""])[0])
             tree_enabled = self._parse_opt_bool_query((query.get("tree_enabled") or [""])[0])
+            tree_source_id = (query.get("tree_source_id") or [""])[0].strip() or None
+            isolate_cache = self._parse_opt_bool_query((query.get("isolate_cache") or [""])[0])
             dev_brief_id = (query.get("dev_brief_id") or [""])[0].strip() or None
             data, err = store.get_launcher_bundle(
                 target_id=target_id,
@@ -402,6 +411,8 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
                 default_skills=default_skills,
                 tree_enabled=tree_enabled,
                 dev_brief_id=dev_brief_id,
+                tree_source_id=tree_source_id,
+                isolate_cache=isolate_cache,
             )
             if err:
                 self._send_bundle_error(err, head_only=head_only)
@@ -418,6 +429,8 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             startpoint_id = (query.get("startpoint_id") or [""])[0].strip() or None
             default_skills = self._parse_opt_bool_query((query.get("default_skills") or [""])[0])
             tree_enabled = self._parse_opt_bool_query((query.get("tree_enabled") or [""])[0])
+            tree_source_id = (query.get("tree_source_id") or [""])[0].strip() or None
+            isolate_cache = self._parse_opt_bool_query((query.get("isolate_cache") or [""])[0])
             dev_brief_id = (query.get("dev_brief_id") or [""])[0].strip() or None
             data, err = store.get_launcher_bundle_file(
                 target_id=target_id,
@@ -427,6 +440,8 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
                 default_skills=default_skills,
                 tree_enabled=tree_enabled,
                 dev_brief_id=dev_brief_id,
+                tree_source_id=tree_source_id,
+                isolate_cache=isolate_cache,
             )
             if err:
                 self._send_bundle_error(err, head_only=head_only)

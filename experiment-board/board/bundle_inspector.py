@@ -664,6 +664,8 @@ def _resolve_launcher_sections(
     default_skills: Optional[bool] = None,
     tree_enabled: Optional[bool] = None,
     dev_brief_id: Optional[str] = None,
+    tree_source_id: Optional[str] = None,
+    isolate_cache: Optional[bool] = None,
 ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Tuple[Path, Sequence[Path], Optional[Set[str]]]], Optional[str]]:
     tid = (target_id or "").strip()
     if not tid:
@@ -678,17 +680,38 @@ def _resolve_launcher_sections(
     defaults = target.get("defaults") or {}
     sp_id = (startpoint_id or "").strip() or str(defaults.get("startpoint_id") or "")
     sp = next((s for s in startpoints if s.get("id") == sp_id), None)
-    if sp is None and startpoints:
-        sp = startpoints[0]
+    if sp_id and sp is None:
+        return None, [], {}, "invalid_startpoint_id"
 
     eff_default_skills = _coerce_opt_bool(default_skills, bool(defaults.get("default_skills", True)))
-    eff_tree_enabled = _coerce_opt_bool(tree_enabled, bool(defaults.get("tree_enabled", True)))
+    eff_tree_enabled = _coerce_opt_bool(tree_enabled, bool(defaults.get("tree_enabled", False)))
+    isolated = _coerce_opt_bool(isolate_cache, bool(defaults.get("isolate_cache", False)))
     eff_brief_id = (dev_brief_id or "").strip() or str(defaults.get("dev_brief_id") or "none")
 
     sections: List[Dict[str, Any]] = []
     root_map: Dict[str, Tuple[Path, Sequence[Path], Optional[Set[str]]]] = {}
 
-    # 1. Default methodology skills pack (rsi-skills-2.0.0)
+    brief_obj = next((b for b in target.get("briefs", ()) if b["id"] == eff_brief_id), None)
+    if eff_brief_id != "none" and not brief_obj:
+        return None, [], {}, "invalid_dev_brief_id"
+    handoff = (brief_obj or {}).get("handoff")
+    if handoff:
+        if "task:" + handoff["task"] != sp_id:
+            return None, [], {}, "incompatible_solver_handoff"
+        for section, folder in (("handoff", Path(handoff["public_dir"])), ("handoff_skill", Path(handoff["skill"]))):
+            items, truncated = _scan_dir_items(folder, max_depth=2, summary_dirs=False)
+            pins = handoff.get("pins") or {}
+            items = [it for it in items if str(folder / it["rel_path"]) in pins]
+            sections.append({"id": section, "label": folder.name, "category": "research", "enabled": True,
+                             "summary": f"{len(items)} 项只读材料", "truncated": truncated, "items": items})
+            root_map[section] = (folder, [folder], {it["rel_path"] for it in items})
+
+    # When no operator override exists, follow each runner's frozen default.
+    if default_skills_dir == Path("/mnt/zt/disk4/runtimes/rsi-skills-2.0.0"):
+        version = "2.0.2" if target["line"] == "kaggle" else "2.0.1"
+        default_skills_dir = default_skills_dir.parent / f"rsi-skills-{version}" / "skills"
+
+    # 1. Default methodology skills pack
     if eff_default_skills:
         if default_skills_dir.is_dir():
             sk_items, sk_trunc = _scan_dir_items(default_skills_dir, max_depth=4, summary_dirs=False)
@@ -731,10 +754,16 @@ def _resolve_launcher_sections(
 
     # 2. Competition knowledge tree (TREE.md)
     raw_tree = target.get("tree_path")
+    if brief_obj:
+        tree_source_id = brief_obj["source_label"].split("/")[0]
+    if tree_source_id and tree_source_id != "none":
+        tree = target.get("trees", {}).get(tree_source_id, {})
+        raw_tree = tree.get("path") if not tree.get("startpoint_ids") or sp_id in tree["startpoint_ids"] else None
     tree_path = Path(str(raw_tree)) if raw_tree else None
     if eff_tree_enabled and tree_path is not None and tree_path.is_file():
         tree_root = tree_path.parent
-        tr_items, tr_trunc = _scan_dir_items(tree_root, max_depth=3, summary_dirs=False)
+        entry = _make_file_entry(tree_root, tree_path)
+        tr_items, tr_trunc = ([entry] if entry else []), False
         sections.append(
             {
                 "id": "tree",
@@ -746,7 +775,7 @@ def _resolve_launcher_sections(
                 "items": tr_items,
             }
         )
-        root_map["tree"] = (tree_root, [tree_root], None)
+        root_map["tree"] = (tree_root, [tree_root], {tree_path.name})
     else:
         sections.append(
             {
@@ -761,9 +790,6 @@ def _resolve_launcher_sections(
         )
 
     # 3. Outer-loop U-Local DEV_BRIEF_NEXT.md
-    brief_obj = None
-    if eff_brief_id and eff_brief_id != "none":
-        brief_obj = next((b for b in (target.get("briefs") or ()) if b.get("id") == eff_brief_id), None)
     if brief_obj is not None and brief_obj.get("path"):
         bp = Path(str(brief_obj["path"]))
         if bp.is_file():
@@ -875,12 +901,12 @@ def _resolve_launcher_sections(
     if isinstance(contract_doc, dict) and isinstance(contract_doc.get("readonly"), dict):
         allowlist = (
             set(str(x) for x in (sp.get("public_data_allowlist") or ()))
-            if (sp and sp.get("kind") == "kaggle_clean_seed")
+            if (isolated and sp and sp.get("kind") == "kaggle_clean_seed")
             else None
         )
         for mount_key, raw_path in sorted(contract_doc["readonly"].items()):
             mkey = str(mount_key).strip()
-            if not mkey or (allowlist is not None and mkey not in allowlist):
+            if not mkey or (allowlist is not None and mkey not in allowlist) or (isolated and mkey in (sp or {}).get("carryover_mounts", ())):
                 continue
             mpath = Path(str(raw_path))
             sec_id = f"ro:{mkey}"
@@ -944,6 +970,8 @@ def inspect_launcher_bundle(
     default_skills: Optional[bool] = None,
     tree_enabled: Optional[bool] = None,
     dev_brief_id: Optional[str] = None,
+    tree_source_id: Optional[str] = None,
+    isolate_cache: Optional[bool] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     target, sections, _root_map, err = _resolve_launcher_sections(
         launcher_mgr,
@@ -954,10 +982,14 @@ def inspect_launcher_bundle(
         default_skills=default_skills,
         tree_enabled=tree_enabled,
         dev_brief_id=dev_brief_id,
+        tree_source_id=tree_source_id,
+        isolate_cache=isolate_cache,
     )
     if err or target is None:
         return None, err
 
+    if "skills" in _root_map:
+        default_skills_dir = _root_map["skills"][0]
     skills_detected: List[str] = []
     skills_sec = next((s for s in sections if s.get("id") == "skills" and s.get("enabled")), None)
     if skills_sec is not None and default_skills_dir.is_dir():
@@ -1004,6 +1036,8 @@ def read_launcher_bundle_file(
     default_skills: Optional[bool] = None,
     tree_enabled: Optional[bool] = None,
     dev_brief_id: Optional[str] = None,
+    tree_source_id: Optional[str] = None,
+    isolate_cache: Optional[bool] = None,
     max_bytes: int = MAX_BUNDLE_FILE_BYTES,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     _target, _sections, root_map, err = _resolve_launcher_sections(
@@ -1015,6 +1049,8 @@ def read_launcher_bundle_file(
         default_skills=default_skills,
         tree_enabled=tree_enabled,
         dev_brief_id=dev_brief_id,
+        tree_source_id=tree_source_id,
+        isolate_cache=isolate_cache,
     )
     if err:
         return None, err

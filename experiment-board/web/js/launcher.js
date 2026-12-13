@@ -1,4 +1,5 @@
-import { escapeHtml, fmtDuration, fmtRelativeAgo, fmtScore, shortComp } from "./format.js?v=20261209a";
+import { experimentLink } from "./experiments.js?v=20261213-336-337";
+import { escapeHtml, fmtDuration, fmtRelativeAgo, fmtScore, shortComp } from "./format.js?v=20261213-336-337";
 
 const VIEWS_STORAGE_KEY = "rsi-board-launcher-views-v2";
 
@@ -7,6 +8,7 @@ export const STARTPOINT_PANEL_KEYS = new Set([
   "startpoint_id",
   "resume_run_id",
   "dev_brief_id",
+  "tree_source_id",
   "tree_enabled",
   "tree_writeback_enabled",
   "isolate_cache",
@@ -198,7 +200,7 @@ function getSelectedResumableRun(st, target) {
         ? st.values.resume_run_id
         : target.defaults && target.defaults.resume_run_id) || ""
   ).trim();
-  return resRuns.find((r) => r && r.run_id === rid) || resRuns[0] || null;
+  return resRuns.find((r) => r && r.run_id === rid) || null;
 }
 
 function syncResumeGpuBorrowValues(st, target) {
@@ -462,15 +464,31 @@ function getParamOptions(st, param, target) {
     }
     return baseOpts;
   }
+  if (target.line === "darvin" && ["dr_default_provider", "dr_allowed_providers"].includes(param.key))
+    return (param.options || []).filter(o => o.value !== "gemini_chat");
+  if (param.key === "subagent_model") {
+    const primary = getEffectiveValue(st, target, {key: "model"});
+    const allowed = target.line === "kaggle" ? getSelectedStartpoint(st, target)?.allowed_models
+      : primary === "gpt-6.3-astra" ? ["phanrouter-deepseek-v4.1-flash-1017", "phanrouter-PR-O-6.2-sol"] : null;
+    return (param.options || []).map(o => {
+      const why = allowed?.length && !allowed.includes(o.value) ? "契约未授权"
+        : o.value === primary && (target.line === "darvin" || getEffectiveValue(st, target, {key:"subagent_upstream"}) === "gateway")
+          ? "独立网关不能与主控同名" : "";
+      return why ? {...o, disabled: true, label: o.label + " · " + why} : o;
+    });
+  }
   if (param.key === "model") {
     const eligible = getSelectedStartpoint(st, target)?.astra63 &&
       getEffectiveStartMode(st, target) !== "resume" &&
       getEffectiveValue(st, target, { key: "quota_policy", default: "pause" }) === "pause" &&
       getEffectiveValue(st, target, { key: "auth_mode", default: "gateway" }) === "subscription";
-    const options = (param.options || []).filter(o => o.value !== "gpt-6.3-astra" || eligible);
-    if (!eligible && getEffectiveValue(st, target, param) === "gpt-6.3-astra") {
-      options.push({value: "gpt-6.3-astra", label: "gpt-6.3-astra (当前配置不可选)", disabled: true});
-    }
+    const options = (param.options || []).map(o => o.value !== "gpt-6.3-astra" || eligible ? o : {
+      ...o, label:"gpt-6.3-astra · 需已绑定的订阅新轮和 pause 策略", disabled:true
+    });
+    const sp = getSelectedStartpoint(st, target);
+    if (target.line === "kaggle" && sp?.model) return options.map(o =>
+      o.value === sp.model || o.value === "gpt-6.3-astra" ? o :
+        {...o, disabled: true, label: o.label + " · 无对应主控计价契约"});
     return options;
   }
   if (param.key === "startpoint_id") {
@@ -630,7 +648,7 @@ export function applyStartModePreset(st, target, nextMode) {
     }
     if (sup.has("isolate_cache")) {
       delete st.overrides.isolate_cache;
-      st.values.isolate_cache = false;
+      st.values.isolate_cache = Boolean(target.defaults?.isolate_cache);
     }
     delete st.overrides.start_mode;
     st.values.start_mode = "warm";
@@ -649,7 +667,7 @@ export function applyStartModePreset(st, target, nextMode) {
       const chosenRes =
         curRes && resRuns.some((r) => r.run_id === curRes)
           ? curRes
-          : (resRuns.length > 0 ? resRuns[0].run_id : curRes);
+          : "";
       if (chosenRes) {
         st.overrides.resume_run_id = chosenRes;
         st.values.resume_run_id = chosenRes;
@@ -657,6 +675,8 @@ export function applyStartModePreset(st, target, nextMode) {
     }
     syncResumeGpuBorrowValues(st, target);
   }
+  delete st.overrides.tree_source_id;
+  if (sup.has("tree_source_id")) st.values.tree_source_id = "none";
   if (sup.has("dev_brief_id")) {
     delete st.overrides.dev_brief_id;
     st.values.dev_brief_id = nextMode === "warm" ? (target.defaults?.dev_brief_id || "none") : "none";
@@ -779,9 +799,8 @@ function getDefaultValue(st, target, param) {
   }
   const sp = getSelectedStartpoint(st, target);
   if (target && target.line === "kaggle" && sp) {
-    if (param.key === "subagent_model" && sp.contract_subagent &&
-        getEffectiveStartMode(st, target) !== "resume" &&
-        getEffectiveValue(st, target, {key: "model"}) === "gpt-6.3-astra") return sp.contract_subagent;
+    if (param.key === "model" && sp.model) return sp.model;
+    if (param.key === "subagent_model" && sp.contract_subagent) return sp.contract_subagent;
     if (param.key === "auth_mode" && sp.auth_mode) return sp.auth_mode;
     if (param.key === "min_free_gib" && typeof sp.min_free_gib === "number") return sp.min_free_gib;
     if (sp.platform_submissions_disabled) {
@@ -915,22 +934,19 @@ export function applyGpuBorrowMode(st, target, nextMode) {
   return true;
 }
 
-function selectedHandoff(st, target) {
-  if (target?.line !== "kaggle" || getEffectiveStartMode(st, target) !== "warm") return null;
-  const id = getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" });
-  return (target.dev_briefs || []).find(b => b.id === id && b.id.startsWith("handoff:"));
-}
-
 function getEffectiveValue(st, target, param) {
-  if (["tree_writeback_enabled", "isolate_cache"].includes(param.key) && selectedHandoff(st, target))
-    return param.key === "isolate_cache";
   const sp = getSelectedStartpoint(st, target);
-  const caps = (target && target.capabilities) || {};
-  if (param.key === "subagent_model" && sp?.contract_subagent &&
-      !Object.prototype.hasOwnProperty.call(st.overrides || {}, param.key) &&
-      getEffectiveStartMode(st, target) !== "resume" &&
-      getEffectiveValue(st, target, {key: "model"}) === "gpt-6.3-astra") {
-    return sp.contract_subagent;
+  const caps = target?.capabilities || {};
+  if (param.key === "tree_writeback_enabled" && !getEffectiveValue(st, target, {key:"post_run_auto_u_local", default:true}))
+    return false;
+  if (target?.line === "kaggle" && sp && getEffectiveStartMode(st, target) !== "resume") {
+    if (["asset_auto_enabled", "asset_allow_remote_fetch"].includes(param.key)) {
+      const policy = getEffectiveValue(st, target, {key:"asset_policy", default:"auto"});
+      if (!policy || (policy === "auto" && !sp.asset_policy_available)) return false;
+      if (param.key === "asset_allow_remote_fetch" && !getEffectiveValue(st, target, {key:"asset_auto_enabled", default:true})) return false;
+    }
+    if (["l1_search_enabled", "search_profile"].includes(param.key) && Array.isArray(sp.online_tools) && !sp.online_tools.includes("web_search"))
+      return param.key === "search_profile" ? "none" : false;
   }
   const platformBanned = Boolean(sp?.platform_submissions_disabled ?? caps.platform_submissions_disabled);
   if (platformBanned) {
@@ -1047,6 +1063,7 @@ function isParamLocked(st, target, param) {
       return { locked: true, reason: why };
     }
   }
+  if (target.line === "darvin" && param.key === "dr_allow_follow_up") return {locked:true, reason:"v0.1.4 不支持网页追问"};
   if (param.key.startsWith("dr_")) {
     if (!getEffectiveValue(st, target, { key: "enable_dr", default: true })) {
       return { locked: true, reason: "L3 已关闭" };
@@ -1068,7 +1085,7 @@ function isParamLocked(st, target, param) {
       !getEffectiveValue(st, target, { key: "batch_llm_enabled", default: false })) {
     return { locked: true, reason: "批量推理已关闭" };
   }
-  if (param.key === "search_profile" && target && target.line === "kaggle") {
+  if (["l1_search_enabled", "search_profile"].includes(param.key) && target && target.line === "kaggle") {
     const sp = getSelectedStartpoint(st, target);
     const allowed = Array.isArray(sp && sp.online_tools)
       ? sp.online_tools.includes("web_search")
@@ -1116,6 +1133,10 @@ export function buildPreflightPayload(st) {
       "warm"
   );
   const paramByKey = new Map(getSupportedSchema(st, target).map((p) => [p.key, p]));
+  // Keep saved choices in the form while omitting credentials and permissions that cannot be active.
+  for (const k of Object.keys(cleanOverrides)) {
+    if (paramByKey.has(k)) cleanOverrides[k] = getEffectiveValue(st, target, paramByKey.get(k));
+  }
   const cleanValues = {};
   if (st.mode === "manual") {
     for (const [k, v] of Object.entries(st.values || {})) {
@@ -1129,7 +1150,7 @@ export function buildPreflightPayload(st) {
           }
         }
       }
-      cleanValues[k] = k === "subagent_model" && paramByKey.has(k)
+      cleanValues[k] = paramByKey.has(k)
         ? getEffectiveValue(st, target, paramByKey.get(k)) : v;
     }
   }
@@ -1503,13 +1524,11 @@ function renderParamField(st, target, param) {
     "start_mode", "gpu_borrow_mode", "gpu_borrow_allow_idle_serving", "gpu_borrow_max_concurrent_jobs",
     "judge_preset", "l1_search_enabled", "l2_egress_enabled", "enable_dr", "dr_default_provider",
     "dr_allow_follow_up", "alt_worker_enabled", "enable_platform", "post_run_auto_u_local", "post_run_notify",
-    "asset_auto_enabled", "asset_allow_remote_fetch", "batch_llm_enabled",
+    "asset_auto_enabled", "asset_allow_remote_fetch", "batch_llm_enabled", "subagent_enabled", "subagent_model",
+    "model", "auth_mode", "fetch_enabled", "paper_enabled", "default_skills", "disable_test_account_final",
   ].includes(param.key);
   const editable = st.mode === "manual" || st.unlockedInDefault.has(param.key) || overridden || directlyEditable;
   const opts = getParamOptions(st, param, target);
-  const wordWorkerGateway = param.key === "gateway_profile" && target.runner_kind === "darvin_word_delivery_gen2" &&
-    getEffectiveValue(st, target, {key: "model"}) === "gpt-6.3-astra";
-
   let controlHtml = "";
   if (lockInfo.locked) {
     controlHtml = `
@@ -1536,7 +1555,7 @@ function renderParamField(st, target, param) {
     controlHtml = `
       <div class="ln-acct-picker mono">
         <div class="ln-acct-status-row">
-          <span class="t-dim">${subOn ? (selected.length ? `已选顺序：${escapeHtml(selected.join(" → "))}` : "未选账号，本轮不会提交") : "当前线上提交已关闭（勾选账号自动开启）"}</span>
+          <span class="t-dim">${subOn ? (selected.length ? `已选顺序：${escapeHtml(selected.join(" → "))}` : "请先选择获准账号") : "已关闭，预选账号不会开启提交"}</span>
         </div>
         <div class="ln-acct-list">
           ${pool
@@ -1548,11 +1567,15 @@ function renderParamField(st, target, param) {
               const remTxt = `今日剩 ${a.remaining_today ?? "?"}/${a.daily_limit ?? 5}`;
               const infTxt = a.inflight_count > 0 ? ` · 排队 ${a.inflight_count}` : "";
               const activeTxt = a.active_runs?.length ? ` · 在跑 ${a.active_runs.length} 轮` : "";
-              const taskTxt = a.in_task_accounts_file ? "" : " · 未在任务 accounts.json";
+              const sp = getSelectedStartpoint(st, target);
+              const provisioned = sp?.account_allowlist?.includes(name);
+              const poolAllowed = sp?.test_pool && !isMain && getEffectiveStartMode(st, target) !== "resume";
+              const blocked = a.enabled === false || a.status === "ineligible" || (sp?.account_allowlist?.length && !provisioned && !poolAllowed);
+              const taskTxt = blocked ? " · 账号或起点未授权" : provisioned ? " · 契约账号" : " · 测试池";
               return `
                 <div class="ln-acct-row ${isMain ? "is-main-acct" : ""} ${checked ? "is-checked" : ""}">
                   <label class="ln-acct-check">
-                    <input type="checkbox" data-ln-toggle-acct="${escapeHtml(name)}" ${checked ? "checked" : ""} ${a.enabled === false && !checked ? "disabled" : ""} />
+                    <input type="checkbox" data-ln-toggle-acct="${escapeHtml(name)}" ${checked ? "checked" : ""} ${blocked && !checked ? "disabled" : ""} />
                     <strong>${escapeHtml(name)}</strong>
                     ${isMain ? `<span class="ln-badge is-crit">主号 · 强二次确认</span>` : `<span class="ln-badge is-def">测试号 (${escapeHtml(a.alias || name)})</span>`}
                     <span class="ln-acct-quota">${escapeHtml(remTxt)}${escapeHtml(infTxt)}${escapeHtml(activeTxt)}${escapeHtml(taskTxt)}</span>
@@ -1645,7 +1668,7 @@ function renderParamField(st, target, param) {
     <div class="ln-field ${overridden ? "is-overridden" : ""}">
       <div class="ln-field-head">
         <label class="ln-field-lbl">
-          <span>${escapeHtml(wordWorkerGateway ? "副手网关 Profile" : param.label)}</span>
+          <span>${escapeHtml(param.label)}</span>
           <code class="ln-cli mono">${escapeHtml(param.cli_flag || "")}</code>
         </label>
         <div class="ln-field-badges mono">
@@ -1718,13 +1741,16 @@ function renderStartpointMemoryGrid(st, target, curMode) {
   const sup = new Set(target.supported_params || []);
   const caps = target.capabilities || {};
   const cards = [];
+  const brief = target.dev_briefs?.find(b => b.id === getEffectiveValue(st, target, {key:"dev_brief_id"}));
+  const sourceId = getEffectiveValue(st, target, {key:"tree_source_id"});
+  const autoU = getEffectiveValue(st, target, {key:"post_run_auto_u_local", default:true});
 
   if (sup.has("tree_enabled") || sup.has("tree_writeback_enabled")) {
     const treeAvailable = target.tree_available !== false || Boolean(caps.tree_locked);
-    const treeOn = treeAvailable && Boolean(getEffectiveValue(st, target, { key: "tree_enabled", type: "boolean", default: true }));
+    const treeOn = Boolean(getEffectiveValue(st, target, { key: "tree_enabled", type: "boolean", default: true }));
     const wbOn = Boolean(getEffectiveValue(st, target, { key: "tree_writeback_enabled", type: "boolean", default: true }));
-    const treeLocked = Boolean(caps.tree_locked || !treeAvailable);
-    const treeNote = caps.tree_locked
+    const treeLocked = Boolean(caps.tree_locked || (!treeAvailable && !treeOn));
+    const treeNote = brief && !brief.has_tree ? "同轮没有核准的经验树，请关闭读树或更换材料" : caps.tree_locked
       ? "本赛题强制带入长期经验树"
       : !treeAvailable
         ? "本赛题暂无已发布经验树（首轮完赛后自动产出）"
@@ -1745,14 +1771,18 @@ function renderStartpointMemoryGrid(st, target, curMode) {
               </label>`
             : ""
         }
+        ${!brief && target.tree_sources?.length ? `<select class="ln-select mono" data-ln-input="tree_source_id" data-ln-type="select">
+          <option value="none">${target.line === "darvin" && target.runner_kind === "darvin_ppt322_gen2" ? "契约树" : "请选择历史轮次"}</option>
+          ${target.tree_sources.map(t => `<option value="${escapeHtml(t.id)}" ${sourceId === t.id ? "selected" : ""}>${escapeHtml(t.label)}</option>`).join("")}
+        </select>` : ""}
         <div class="ln-sp-mem-hint">${escapeHtml(treeNote)}</div>
         ${
           sup.has("tree_writeback_enabled")
             ? `<label class="ln-check-wrap mono ln-sp-subcheck">
-                <input type="checkbox" data-ln-input="tree_writeback_enabled" data-ln-type="boolean" ${selectedHandoff(st, target) ? "disabled" : ""} ${wbOn ? "checked" : ""} />
+                <input type="checkbox" data-ln-input="tree_writeback_enabled" data-ln-type="boolean" ${autoU ? "" : "disabled"} ${wbOn ? "checked" : ""} />
                 <span>完赛后更新经验树（供下轮用）</span>
               </label>
-              <div class="ln-sp-mem-hint">不覆盖旧文件；同赛题并行时自动关闭防冲突</div>`
+              <div class="ln-sp-mem-hint">仅发布到本轮 u-local，不改源。需要开启完赛自动复盘。</div>`
             : ""
         }
       </div>`);
@@ -1761,23 +1791,26 @@ function renderStartpointMemoryGrid(st, target, curMode) {
   if (sup.has("dev_brief_id")) {
     const briefs = Array.isArray(target.dev_briefs) ? target.dev_briefs : [];
     const curBrief = String(getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" }) || "none");
-    const opts = [{ value: "none", label: "不带入" }, ...briefs.map((b) => ({ value: b.id, label: b.label }))];
+    const opts = [{ value: "none", label: "不带入" }, ...briefs.map(b => {
+      const blocked = b.task_id && (curMode !== "warm" || getSelectedStartpoint(st, target)?.id !== b.task_id);
+      return {value:b.id, disabled:blocked, label:b.label + (blocked ? " · 需要 " + b.task_id : "")};
+    })];
     const hasMatch = opts.some((o) => String(o.value) === curBrief);
     cards.push(`
       <div class="ln-sp-mem-card">
         <div class="ln-sp-mem-head">
-          <strong>上轮宿主机结算单</strong>
+          <strong>历史结算单或交接包</strong>
           <span class="ln-badge is-def mono">${briefs.length ? `可选 ${briefs.length} 份` : "暂无"}</span>
         </div>
         <select class="ln-select mono" data-ln-input="dev_brief_id" data-ln-type="select">
           ${opts
             .map(
-              (o) => `<option value="${escapeHtml(o.value)}" ${String(o.value) === curBrief ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+              (o) => `<option value="${escapeHtml(o.value)}" ${o.disabled ? "disabled" : ""} ${String(o.value) === curBrief ? "selected" : ""}>${escapeHtml(o.label)}</option>`
             )
             .join("")}
           ${!hasMatch && curBrief && curBrief !== "none" ? `<option value="${escapeHtml(curBrief)}" selected>${escapeHtml(curBrief)}</option>` : ""}
         </select>
-        <div class="ln-sp-mem-hint">${selectedHandoff(st, target) ? "所选交接包固定同轮经验树和结算单，关闭树回写、自动复盘与通知。" : "所选结算单以只读快照挂载，可供并行轮次共用。"}</div>
+        <div class="ln-sp-mem-hint">${brief ? escapeHtml(brief.source_label + (brief.mount ? " · /inputs/" + brief.mount + " · " + brief.skill : "")) : "不自动读取历史。"} 读树开启时仅使用同轮树。</div>
       </div>`);
   }
 
@@ -1790,13 +1823,13 @@ function renderStartpointMemoryGrid(st, target, curMode) {
           ${curMode === "greenfield" && !isoOn ? `<span class="ln-badge is-warn mono">未隔离</span>` : ""}
         </div>
         <label class="ln-check-wrap mono">
-          <input type="checkbox" data-ln-input="isolate_cache" data-ln-type="boolean" ${selectedHandoff(st, target) ? "disabled" : ""} ${isoOn ? "checked" : ""} />
+          <input type="checkbox" data-ln-input="isolate_cache" data-ln-type="boolean" ${isoOn ? "checked" : ""} />
           <span>屏蔽历史目录与旧缓存</span>
         </label>
         <div class="ln-sp-mem-hint">${
-          selectedHandoff(st, target) ? "使用独立工作区，保留原只读历史并增加可选查询。" : curMode === "greenfield"
+          target.line === "darvin" ? "当前运行器无共享缓存挂载，仅记录隔离设置。" : curMode === "greenfield"
             ? "从零重跑默认开启，会自动藏掉 history / handoff 等历史参考目录并隔离旧缓存。"
-            : "默认关闭；开启后隐藏契约里的 history / handoff 等参考目录，也不复用旧缓存。"
+            : "开启后隐藏契约中的 history / prior 等参考目录。显式选择的交接包单独加载。"
         }</div>
       </div>`);
   }
@@ -1829,8 +1862,10 @@ function renderStartpointPreview(st, target, curMode, sp) {
   const spMetric = (sp && sp.metric) || target.metric || "";
   const spScore = sp && typeof sp.t0_dev_score === "number" ? fmtScore(sp.t0_dev_score) : null;
   const spSplit = sp && sp.fixed_split ? String(sp.fixed_split) : "";
-  const roMounts = Array.isArray(sp && sp.readonly_mounts) ? sp.readonly_mounts : [];
-  const strippedMounts = Array.isArray(sp && sp.stripped_carryover_mounts) ? sp.stripped_carryover_mounts : [];
+  const allMounts = [...(sp?.readonly_mounts || []), ...(sp?.stripped_carryover_mounts || [])];
+  const strippedMounts = getEffectiveValue(st, target, {key:"isolate_cache"})
+    ? [...(sp?.carryover_mounts || []), ...(sp?.stripped_carryover_mounts || [])] : [];
+  const roMounts = allMounts.filter(k => !strippedMounts.includes(k));
 
   const sup = new Set(target.supported_params || []);
   const caps = target.capabilities || {};
@@ -1843,6 +1878,8 @@ function renderStartpointPreview(st, target, curMode, sp) {
   const isClean = Boolean(sp && sp.startpoint_kind === "clean_skeleton");
 
   const memParts = [];
+  if (sp?.snapshot) memParts.push("快照仅复制到本轮工作区，禁止平台提交");
+  if (target.line === "darvin") memParts.push("v0.1.4 仅可查资产目录，不支持自动准入、批量推理、Gemini Chat 和追问。平台提交需另行审批。");
   if (sup.has("tree_enabled") || sup.has("tree_writeback_enabled")) {
     const wbTxt = sup.has("tree_writeback_enabled") ? `（完赛${wbOn ? "更新" : "不更新"}）` : "";
     const treeTxt = treeOn
@@ -1876,7 +1913,7 @@ function renderStartpointPreview(st, target, curMode, sp) {
                 <span class="ln-sp-pv-k">只读目录：</span>
                 <span class="ln-sp-chips">
                   ${roMounts.map((m) => `<span class="ln-sp-chip">${escapeHtml(m)}</span>`).join("")}
-                  ${strippedMounts.map((m) => `<span class="ln-sp-chip is-stripped" title="从零重跑已自动剥离此历史目录">已剥离 ${escapeHtml(m)}</span>`).join("")}
+                  ${strippedMounts.map((m) => `<span class="ln-sp-chip is-stripped" title="已按隔离设置剥离此目录">已剥离 ${escapeHtml(m)}</span>`).join("")}
                 </span>
               </div>`
             : ""
@@ -1898,8 +1935,16 @@ function renderStartpointPreview(st, target, curMode, sp) {
 
 export function renderStartpointPanel(st, target) {
   if (!target) return "";
-  const handoff = selectedHandoff(st, target);
-  if (handoff) target = { ...target, tree_source_label: handoff.source_label.replace(/DEV_BRIEF_NEXT\.md$/, "TREE_NEXT.md") };
+  const currentSp = getSelectedStartpoint(st, target)?.id;
+  const treeSources = (target.tree_sources || []).filter(t => !t.startpoint_ids || t.startpoint_ids.includes(currentSp));
+  const briefs = (target.dev_briefs || []).map(b => ({...b, has_tree: treeSources.some(t => t.id === b.source_label?.split("/")[0])}));
+  if (target.tree_sources) target = {...target, tree_sources:treeSources, dev_briefs:briefs,
+    tree_available: Boolean(target.tree_source_label || treeSources.length)};
+  const selected = target.dev_briefs?.find(b => b.id === getEffectiveValue(st, target, {key:"dev_brief_id"}));
+  const tree = target.tree_sources?.find(t => t.id === getEffectiveValue(st, target, {key:"tree_source_id"}));
+  if (selected || tree) target = {...target, tree_source_label: selected
+    ? (selected.has_tree ? selected.source_label.replace("DEV_BRIEF_NEXT.md", "TREE_NEXT.md") : "同轮无已核准树")
+    : tree.label};
   const curMode = getEffectiveStartMode(st, target);
   const sp = getSelectedStartpoint(st, target);
   const sup = new Set(target.supported_params || []);
@@ -1919,6 +1964,7 @@ export function renderStartpointPanel(st, target) {
             <label class="ln-field-lbl"><span>要接续的历史运行</span><code class="ln-cli mono">startpoint.resume_run_dir</code></label>
           </div>
           <select class="ln-select mono" data-ln-input="resume_run_id" data-ln-type="select">
+            ${resRuns.length ? '<option value="">请选择原运行</option>' : ""}
             ${
               resRuns.length
                 ? resRuns
@@ -1935,7 +1981,7 @@ export function renderStartpointPanel(st, target) {
           <strong>原配置已冻结锁定：</strong>续跑时会自动沿用所选 Run 的初始代码包、长期经验树与缓存隔离设置，不可中途改写（防止策略漂移）。
         </div>
         ${
-          sup.has("dev_brief_id") && briefs.length
+          target.line === "darvin" && sup.has("dev_brief_id") && briefs.length
             ? `<div class="ln-sp-row">
                 <div class="ln-sp-row-head">
                   <label class="ln-field-lbl"><span>补充单场复盘笔记（可选）</span><code class="ln-cli mono">startpoint.dev_brief_next_path</code></label>
@@ -1989,7 +2035,7 @@ export function renderStartpointPanel(st, target) {
                 <div class="ln-sp-row-head">
                   <label class="ln-field-lbl"><span>初始代码与规则包</span><code class="ln-cli mono">startpoint.startpoint_id</code></label>
                   <div class="ln-field-badges mono">
-                    ${spOverridden ? `<span class="ln-badge is-override">已手动调整</span><button type="button" class="ln-link-btn mono" data-ln-reset="startpoint_id">恢复默认</button>` : `<span class="ln-badge is-def">默认最新</span>`}
+                    ${spOverridden ? `<span class="ln-badge is-override">已手动调整</span><button type="button" class="ln-link-btn mono" data-ln-reset="startpoint_id">恢复默认</button>` : `<span class="ln-badge is-def">默认起点</span>`}
                   </div>
                 </div>
                 <select class="ln-select mono" data-ln-input="startpoint_id" data-ln-type="select">
@@ -2006,7 +2052,7 @@ export function renderStartpointPanel(st, target) {
 
   const invalidSeedBanner =
     curMode !== "resume" && sp && sp.has_valid_seed === false
-      ? `<div class="ln-err-banner mono" style="margin-bottom:8px;">当前起点缺少已验证的离线文件，暂不可发车（请先补齐起点文件或切换赛题）。</div>`
+      ? `<div class="ln-err-banner mono" style="margin-bottom:8px;">当前起点缺少有效基线或锁定分数不匹配，请切换起点。</div>`
       : "";
 
   return `
@@ -2161,6 +2207,17 @@ function renderPreflightSection(st) {
   const diffParams = Array.isArray(pf.diff_from_default) ? pf.diff_from_default : [];
   const mountedFiles = Array.isArray(pf.mounted_readonly_files) ? pf.mounted_readonly_files : [];
   const openingPreview = typeof pf.opening_md_preview === "string" ? pf.opening_md_preview : "";
+  const policy = pf.resolved_policy || {};
+  const net = policy.network_research || {};
+  const platform = policy.platform_policy || {};
+  const grants = [
+    ["主控", policy.model || pf.launch_profile_preview?.model_routing?.model], ["副手", policy.subagent_model], ["顾问", policy.alt_worker?.enabled && policy.alt_worker.model],
+    ["MID", platform.mid_allowed && platform.account_order?.join(" → ")], ["FINAL", platform.final_allowed],
+    ["批量", policy.batch_llm?.enabled], ["自动资产", policy.asset_policy?.automatic],
+    ["远取", policy.asset_policy?.allow_remote_fetch], ["读树", policy.startpoint?.tree_path],
+    ["发布本轮树", pf.post_run?.update_tree_if_uncontested], ["复盘", pf.post_run?.auto_u_local], ["通知", pf.post_run?.notify_on_complete],
+    ...Object.entries(net).map(([k,v]) => [k, v?.effective_enabled ?? v?.enabled]),
+  ].map(([k,v]) => k + " " + (v === true ? "开" : v || "关")).join(" · ");
   const includesMain = Boolean(pf.includes_main_account);
   const requiresMainAck = Boolean(pf.requires_main_account_ack);
   const nonMainFailCnt = (pf.checks || []).filter(
@@ -2189,6 +2246,8 @@ function renderPreflightSection(st) {
             ${renderPurityBadge(pf.purity_tag)}
             <span class="ln-badge is-def mono">${escapeHtml(pf.preflight_mode === "host_profile" ? "Host --preflight-only" : "Wrapper 契约校验")}</span>
           </h3>
+          <div class="ln-sub mono">${failCnt ? "预检未通过，以下配置未获准。 " : "Host 预检权限 · "}${pf.resolved_policy ? escapeHtml(grants) : "Host 未返回有效权限，请检查阻断项"}</div>
+          <div class="ln-sub mono">拟加载材料 · ${escapeHtml(mountedFiles.map(m => m.container_path).join(" · ") || "无")}</div>
           <div class="ln-sub mono">
             计划 ID <code>${escapeHtml(pf.plan_id || "")}</code> · 指纹 <code>${escapeHtml(pf.plan_hash || "")}</code> · 停止语义 <strong>${escapeHtml(pf.stop_mode_label || "")}</strong>（<code>${escapeHtml(pf.stop_signal || "")}</code>）
           </div>
@@ -2238,7 +2297,7 @@ function renderPreflightSection(st) {
 
       <div class="ln-pf-subblock">
         <div class="ln-pf-subhead mono">
-          <strong>已挂载只读文件清单（mounted_readonly_files · 共 ${escapeHtml(String(mountedFiles.length))} 项）</strong>
+          <strong>拟挂载只读文件清单（mounted_readonly_files · 共 ${escapeHtml(String(mountedFiles.length))} 项）</strong>
           <span style="display:inline-flex;gap:8px;flex-wrap:wrap;">
             <button type="button" class="ln-mini-btn mono" data-ln-inspect-bundle="1">在线浏览内容</button>
             <button type="button" class="ln-mini-btn mono" id="btn-ln-toggle-mounts">${st.mountedFilesOpen ? "收起清单" : "展开清单"}</button>
@@ -2381,6 +2440,7 @@ function renderConsoleSection(st, nowEpoch) {
                           <div class="ln-run-top">
                             <span class="g2-phase mono ${isLive ? "is-live" : r.effective_status === "crashed" ? "is-crit" : ""}">${isLive ? '<i class="live-mini-dot"></i>' : ""}${escapeHtml(r.phase)}</span>
                             <strong class="mono">${escapeHtml(r.run_id)}</strong>
+                            ${experimentLink(r, r.line)}
                             <span class="ln-badge is-def mono">${escapeHtml(r.line || "")}</span>
                             ${r.managed ? `<span class="ln-badge is-ok mono">面板托管</span>` : `<span class="ln-badge is-def mono">外部启动</span>`}
                             ${r.worker ? `<span class="mono t-dim">${escapeHtml(r.worker)}</span>` : ""}
@@ -3067,6 +3127,8 @@ function bindDelegatedLauncherEvents(container) {
           startpoint_id: startpointId,
           default_skills: defaultSkills,
           tree_enabled: treeEnabled,
+          tree_source_id: getEffectiveValue(st, target, {key:"tree_source_id"}),
+          isolate_cache: getEffectiveValue(st, target, {key:"isolate_cache"}),
           dev_brief_id: devBriefId,
         });
       }
@@ -3283,9 +3345,6 @@ function bindDelegatedLauncherEvents(container) {
       const cur = Array.isArray(curRaw) ? [...curRaw] : [];
       if (t.checked) {
         if (!cur.includes(acct)) cur.push(acct);
-        st.overrides.enable_platform = true;
-        st.values.enable_platform = true;
-        st.unlockedInDefault.add("enable_platform");
       } else {
         const idx = cur.indexOf(acct);
         if (idx !== -1) cur.splice(idx, 1);
@@ -3354,7 +3413,7 @@ function bindDelegatedLauncherEvents(container) {
       const defVal = param ? getDefaultValue(st, target, param) : undefined;
       const keepExplicitResumeVal =
         key === "gpu_borrow_max_concurrent_jobs" && getEffectiveStartMode(st, target) === "resume";
-      if (!keepExplicitResumeVal && param && normCompareVal(val, param) === normCompareVal(defVal, param)) {
+      if (!keepExplicitResumeVal && param && param.type !== "boolean" && !["subagent_model", "model"].includes(key) && normCompareVal(val, param) === normCompareVal(defVal, param)) {
         delete st.overrides[key];
       } else {
         st.overrides[key] = val;
@@ -3371,10 +3430,9 @@ function bindDelegatedLauncherEvents(container) {
         delete st.overrides.quota_limit;
         st.values.quota_limit = 0;
       }
-      // Keep dependent compute/contract/startpoint fields consistent
-      if (key === "tree_enabled" && val === false && target.line !== "kaggle" && (target.supported_params || []).includes("tree_writeback_enabled")) {
-        st.overrides.tree_writeback_enabled = false;
-        st.values.tree_writeback_enabled = false;
+      if (key === "dev_brief_id" && val !== "none") {
+        delete st.overrides.tree_source_id;
+        st.values.tree_source_id = "none";
       }
       if (key === "gpu_enabled" && val === false) {
         st.overrides.gpu_indices = "";
@@ -3391,12 +3449,24 @@ function bindDelegatedLauncherEvents(container) {
         // Re-sync contract-locked defaults when switching contract startpoint
         const sp = getSelectedStartpoint(st, target);
         if (sp) {
+          const source = getEffectiveValue(st, target, {key:"tree_source_id"});
+          if (source && source !== "none" && !target.tree_sources?.some(t => t.id === source && t.startpoint_ids?.includes(sp.id))) {
+            st.overrides.tree_source_id = st.values.tree_source_id = "none";
+            st.toast = {kind:"warn", text:"原经验树不适用于当前评测口径，请重新选择。"};
+          }
+          const selectedBrief = target.dev_briefs?.find(b => b.id === getEffectiveValue(st, target, {key:"dev_brief_id"}));
+          if (selectedBrief?.task_id && selectedBrief.task_id !== sp.id) {
+            st.overrides.dev_brief_id = st.values.dev_brief_id = "none";
+            st.toast = {kind:"warn", text:"已移除仅适用于原起点的交接包，请重新选择材料。"};
+          }
+          for (const k of ["model", "subagent_model", "l1_search_enabled", "search_profile"]) {
+            if (!(k in st.overrides)) st.values[k] = getDefaultValue(st, target, {key:k});
+          }
           if (sp.auth_mode) {
             delete st.overrides.auth_mode;
             st.values.auth_mode = sp.auth_mode;
           }
-          if (typeof sp.min_free_gib === "number" && !isCpuDynamicBorrowActive(st, target)) {
-            delete st.overrides.min_free_gib;
+          if (typeof sp.min_free_gib === "number" && !isCpuDynamicBorrowActive(st, target) && !("min_free_gib" in st.overrides)) {
             st.values.min_free_gib = sp.min_free_gib;
           }
         }

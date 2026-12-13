@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -351,15 +352,23 @@ print(json.dumps({"ok": True, "output_dir": str(out_dir)}))
     assert ev["status"] == "completed"
     assert ev["u_local"]["status"] == "ok"
     assert ev["u_local"]["engine"] == "trajectory_ops_scheme_a"
-    assert ev["u_local"]["prior_u_local_dir"] == str((prior_run / "u-local").resolve())
+    assert ev["u_local"]["prior_u_local_dir"] is None
 
     pub_brief = run_dir / "u-local" / "DEV_BRIEF_NEXT.md"
     assert pub_brief.is_file()
-    assert f"prior={(prior_run / 'u-local').resolve()}" in pub_brief.read_text(encoding="utf-8")
+    assert "prior=None" in pub_brief.read_text(encoding="utf-8")
     assert (run_dir / "DEV_BRIEF_NEXT.md").is_file()
     # Legacy TREE.md must NOT be double-written; handoff metadata recorded instead
     assert tree_file.read_text(encoding="utf-8") == orig_tree
-    assert (meta_dir / "tree_next_handoff.json").is_file()
+    receipt = json.loads((meta_dir / "tree_next_handoff.json").read_text())
+    assert receipt["tree_next_sha256"] == hashlib.sha256((run_dir / "u-local/TREE_NEXT.md").read_bytes()).hexdigest()
+
+    selected = prior_run / "u-local/TREE_NEXT.md"
+    selected.write_text("# Prior")
+    hook_file.write_text(hook_src.replace(str(tree_file), str(selected)))
+    subprocess.run([sys.executable, "-B", str(hook_file)], env=env_ok, check=True)
+    assert f"prior={selected.parent.resolve()}" in pub_brief.read_text()
+    assert selected.read_text() == "# Prior"
 
     # On failure, MUST NOT publish or reuse a stale DEV_BRIEF_NEXT.md
     (run_dir / "DEV_BRIEF_NEXT.md").write_text("# STALE SHOULD BE REMOVED\n", encoding="utf-8")

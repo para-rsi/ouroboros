@@ -411,6 +411,9 @@ def verify_published_tree_next_candidate(
                 return None
             for pk in ("competition", "target_slug", "target_id"):
                 pv = _normalize_target_identity(pmeta.get(pk), line_low)
+                if (line_low == "darvin" and pk == "target_id" and pmeta.get(pk)
+                        and pmeta[pk] == (expected_ruler or {}).get("target_id")):
+                    continue  # A manifest target ID can differ from its canonical slug.
                 if pv is not None and pv != comp_low:
                     return None
 
@@ -457,7 +460,12 @@ def verify_published_tree_next_candidate(
         raw_bytes = resolved.read_bytes()
         if not raw_bytes.strip():
             return None
-        if agent_gate is not None and hashlib.sha256(raw_bytes).hexdigest() != agent_gate.get("tree_sha256"):
+        digest = hashlib.sha256(raw_bytes).hexdigest() if line_low == "darvin" or agent_gate else None
+        if line_low == "darvin" and (
+            not handoff_p or (_read_json_safe(handoff_p) or {}).get("tree_next_sha256") != digest
+        ):
+            return None
+        if agent_gate is not None and digest != agent_gate.get("tree_sha256"):
             return None
 
         fp_paths: List[Path] = [resolved, run_json_p, judge_json_p, urep_p]
@@ -501,7 +509,7 @@ def verify_published_tree_next_candidate(
                 pass
 
 
-def discover_latest_published_tree_next(
+def discover_published_trees(
     *,
     competition: str,
     comp_tokens: Sequence[str] = (),
@@ -510,12 +518,13 @@ def discover_latest_published_tree_next(
     gen2_runs: Sequence[Dict[str, Any]] = (),
     line: str = "kaggle",
     expected_metric: Optional[str] = None,
+    expected_target_id: Optional[str] = None,
     expected_competition_type: Optional[str] = None,
     expected_fixed_split: Optional[str] = None,
     expected_contract_doc: Optional[Dict[str, Any]] = None,
     agent_only: bool = False,
-) -> Optional[Dict[str, Any]]:
-    """Discover the single latest verified published `u-local/TREE_NEXT.md` for warm start.
+) -> List[Dict[str, Any]]:
+    """List eligible published trees without selecting one.
 
     Filters strictly by exact line, canonical competition ID, sealed producer `RUN.json` (`phase=="sealed"` &
     `writer_exited_at`), `U_REPORT.json` (`lane=="live"`), same-run publication authorization, and authoritative
@@ -528,6 +537,7 @@ def discover_latest_published_tree_next(
         expected_ruler = {
             "competition": (competition or "").strip().lower(),
             "metric": str(expected_metric or "").strip().lower(),
+            "target_id": expected_target_id,
             "competition_type": str(expected_competition_type or "").strip().lower(),
             "fixed_split": str(expected_fixed_split or "").strip(),
         }
@@ -556,8 +566,7 @@ def discover_latest_published_tree_next(
         if resolved is not None:
             unique_paths[str(resolved)] = resolved
 
-    best_entry: Optional[Dict[str, Any]] = None
-    best_rank: Tuple[float, float] = (-1.0, -1.0)
+    entries = []
     for fp in unique_paths.values():
         entry = verify_published_tree_next_candidate(
             fp=fp,
@@ -569,11 +578,12 @@ def discover_latest_published_tree_next(
         )
         if entry is None or (agent_only and not entry["agent_tree_verified"]):
             continue
-        rank = (float(entry["published_at"]), float(entry["mtime"]))
-        if rank > best_rank:
-            best_rank = rank
-            best_entry = entry
-    return best_entry
+        entries.append(entry)
+    return sorted(entries, key=lambda e: (e["published_at"], e["mtime"]), reverse=True)
+
+
+def discover_latest_published_tree_next(**kwargs) -> Optional[Dict[str, Any]]:
+    return next(iter(discover_published_trees(**kwargs)), None)
 
 
 def resolve_effective_kaggle_tree_path(
@@ -638,7 +648,7 @@ def resolve_kaggle_tree_for_preflight(
         "validation_spec": None,
         "error": None,
     }
-    if not tree_enabled and not (start_mode == "warm" and not tree_enabled_explicit):
+    if not tree_enabled:
         if start_mode == "resume" and resume_target is not None and resume_target.get("frozen_tree_missing"):
             out["error"] = "续跑目标原冻结策略启用了经验树，但轮内冻结副本 public-config/TREE.md 缺失（fail-closed 阻断，禁止借用外部可变树）。"
         return out
@@ -666,25 +676,6 @@ def resolve_kaggle_tree_for_preflight(
 
     # Non-resume (warm / greenfield): discover/verify strictly against the selected startpoint's contract ruler!
     expected_ruler = extract_kaggle_ruler_spec(contract_doc) if isinstance(contract_doc, dict) and contract_doc else None
-    entry = discover_latest_published_tree_next(
-        competition=competition,
-        output_root=kaggle_output_root,
-        gen2_state_dir=gen2_state_dir,
-        gen2_runs=gen2_runs,
-        line="kaggle",
-        expected_contract_doc=contract_doc,
-    )
-    if entry is not None:
-        out["tree_enabled"] = True
-        out["path"] = entry["path"]
-        out["fingerprinted_paths"] = list(entry.get("fingerprinted_paths") or [entry["path"]])
-        out["validation_spec"] = entry.get("validation_spec")
-        return out
-
-    if start_mode == "warm" and not tree_enabled_explicit:
-        out["tree_enabled"] = False
-        return out
-
     # If caller explicitly attached a tree path that is NOT an eligible published TREE_NEXT.md, do not silently pass it through!
     if target_tree_path:
         cand = resolve_effective_kaggle_tree_path(
@@ -708,6 +699,7 @@ def resolve_kaggle_tree_for_preflight(
                 out["fingerprinted_paths"] = list(checked.get("fingerprinted_paths") or [checked["path"]])
                 out["validation_spec"] = checked.get("validation_spec")
                 return out
+    out["error"] = "请选择同赛题、同评测口径且已获发布许可的历史树。"
     return out
 
 
@@ -797,6 +789,7 @@ Never alters main process exit status, never blocks cleanup, and NEVER triggers 
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -842,70 +835,6 @@ def _append_alert(alerts_path: Path, event: dict) -> None:
             fcntl.flock(lfd, fcntl.LOCK_UN)
     finally:
         os.close(lfd)
-
-
-def _norm_target_id(raw, expected_line: str):
-    s = str(raw or "").strip().lower()
-    if not s:
-        return None
-    if ":" in s:
-        pref, rest = s.split(":", 1)
-        return "__FOREIGN__" if pref != expected_line else (rest.strip() or None)
-    return s
-
-
-def _find_latest_prior_u_local(output_root: Path, current_run_dir: Path, current_run_id: str, line: str, target_slug: str, state_root: Path) -> Path | None:
-    if not output_root.is_dir():
-        return None
-    cur_res = current_run_dir.resolve()
-    line_low = str(line or "").strip().lower()
-    slug_low = str(target_slug or "").strip().lower()
-    if not line_low or not slug_low:
-        return None
-    candidates = []
-    for rep in output_root.glob("*/u-local/U_REPORT.json"):
-        try:
-            if rep.is_symlink() or rep.parent.is_symlink() or rep.parent.parent.is_symlink():
-                continue
-            cand_dir = rep.parent.resolve()
-            cand_run = rep.parent.parent.resolve()
-            if cand_run == cur_res or cand_run.name == current_run_id:
-                continue
-            doc = json.loads(rep.read_text(encoding="utf-8"))
-            if not isinstance(doc, dict) or doc.get("lane") != "live" or doc.get("status") not in ("ok", "degraded"):
-                continue
-            if str(doc.get("run_id") or "").strip() != cand_run.name:
-                continue
-            rjp = state_root / cand_run.name / "RUN.json"
-            jjp = state_root / cand_run.name / "JUDGE.json"
-            if not rjp.is_file() or rjp.is_symlink() or not jjp.is_file() or jjp.is_symlink():
-                continue
-            rdoc = json.loads(rjp.read_text(encoding="utf-8"))
-            jdoc = json.loads(jjp.read_text(encoding="utf-8"))
-            if not isinstance(rdoc, dict) or str(rdoc.get("phase") or "").strip().lower() != "sealed" or not bool(rdoc.get("writer_exited_at")):
-                continue
-            if not isinstance(jdoc, dict) or str(jdoc.get("task") or "").strip().lower() != line_low:
-                continue
-            j_comp = str(((jdoc.get("kaggle") or {{}}).get("competition") if line_low == "kaggle" else (jdoc.get("darvin") or {{}}).get("slug")) or "").strip().lower()
-            if not j_comp or j_comp != slug_low:
-                continue
-            u_task = str(doc.get("task") or "").strip().lower()
-            if u_task and u_task != line_low and u_task != slug_low:
-                continue
-            pmp = cand_dir / "PUBLISH_META.json"
-            if pmp.is_file() and not pmp.is_symlink():
-                pdoc = json.loads(pmp.read_text(encoding="utf-8"))
-                if not isinstance(pdoc, dict):
-                    continue
-                if str(pdoc.get("line") or "").strip().lower() not in ("", line_low):
-                    continue
-                if any(_norm_target_id(pdoc.get(k), line_low) not in (None, slug_low) for k in ("competition", "target_slug", "target_id")):
-                    continue
-            candidates.append((rep.stat().st_mtime, cand_dir))
-        except Exception:
-            continue
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    return candidates[0][1] if candidates else None
 
 
 def _pick_py311_interpreter(preferred: str) -> str:
@@ -968,9 +897,10 @@ def main() -> int:
                                 pass
 
                 output_root = Path(CFG["output_root"])
-                prior_dir = _find_latest_prior_u_local(
-                    output_root, run_dir, str(CFG["run_id"]), str(CFG.get("line") or ""), str(CFG.get("target_slug") or ""), Path(CFG["state_root"]),
-                )
+                source = Path(CFG["tree_path"]) if CFG.get("tree_path") else None
+                prior_dir = (source.parent if source and source.name == "TREE_NEXT.md"
+                             and source.parent.name == "u-local" and source.is_relative_to(output_root.resolve())
+                             and source.parent.parent != run_dir else None)
                 tech_mode = os.environ.get("TRAJECTORY_OPS_TECH_MEMORY_MODE", "").strip() or CFG["tech_memory_mode"]
                 cmd = [
                     str(py_bin), "-B", "-m", "trajectory_ops.cli", "u-local",
@@ -1037,8 +967,9 @@ def main() -> int:
                                 tree_present and agent_requested and summary.get("mode_effective") == "agent"
                                 and agent_gate.get("ok") is True
                             )
-                            pub_auth = agent_verified or (
-                                not agent_requested and bool(CFG.get("update_tree_if_uncontested") and CFG.get("tree_writeback_reserved"))
+                            pub_auth = bool(
+                                tree_present and CFG.get("update_tree_if_uncontested") and CFG.get("tree_writeback_reserved")
+                                and (not agent_requested or agent_verified)
                             )
                             pub_meta = {{
                                 "schema": "u-local-publish-meta-v1", "run_id": CFG["run_id"], "line": CFG["line"],
@@ -1090,6 +1021,8 @@ def main() -> int:
                                     "note": "Scheme A preserves legacy TREE.md read-only and stages verified TREE_NEXT.md for next warm start.",
                                     "recorded_at": round(time.time(), 3),
                                 }}
+                                if CFG["line"] == "darvin":
+                                    handoff["tree_next_sha256"] = hashlib.sha256(tree_next.read_bytes()).hexdigest()
                                 _atomic_write(meta_dir / "tree_next_handoff.json", handoff)
                                 u_local_info["tree_apply_status"] = "tree_next_staged_readonly"
                         else:

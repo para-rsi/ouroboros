@@ -7,7 +7,6 @@ import json
 import os
 import re
 from board.launcher import astra63
-from board.tree_handoff import extract_kaggle_ruler_spec, verify_published_tree_next_candidate
 import shlex
 import uuid
 from datetime import datetime, timezone
@@ -15,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from board.launcher.host import LauncherHostMixin, _host_pf_error
-from board.launcher.hooks import populate_resume_original_tree_path, resolve_effective_kaggle_tree_path, resolve_kaggle_tree_for_preflight
+from board.launcher.hooks import populate_resume_original_tree_path, resolve_kaggle_tree_for_preflight
 from board.launcher.schema import (
     _ACTIVE_PHASES,
     _ALLOWED_PREFLIGHT_KEYS,
@@ -29,10 +28,7 @@ from board.launcher.schema import (
     _PARAM_SCHEMA_LIST,
     _PLAN_TTL_SECONDS,
     _PROFILE_SCHEMA_VERSION,
-    _RULES_WRITE_BAN_PATTERNS,
-    _compute_gen2_artifact_hash,
     _compute_inactive_param_keys,
-    _compute_purity_tag,
     _contract_forbids_platform_submission,
     _normalize_dr_provider,
     _parse_domain_list,
@@ -179,6 +175,16 @@ class LauncherPreflightMixin(LauncherHostMixin):
             asset_lp = lp.get("asset_policy")
             if isinstance(asset_lp, dict):
                 locks["asset_policy"] = str(asset_lp.get("asset_policy_path") or "")
+                locks["asset_auto_enabled"] = bool(asset_lp.get("automatic"))
+                locks["asset_allow_remote_fetch"] = bool(asset_lp.get("allow_remote_fetch"))
+            batch = lp.get("batch_llm")
+            if isinstance(batch, dict):
+                locks["batch_llm_enabled"] = bool(batch.get("enabled"))
+                if batch.get("enabled"):
+                    for source, key in (("model", "model"), ("endpoint_url", "endpoint"),
+                                        ("max_requests_per_run", "max_requests"), ("max_cost_usd", "max_cost_usd")):
+                        if source in batch:
+                            locks["batch_llm_" + key] = batch[source]
             locks["disable_test_account_final"] = sub_lp.get("allow_test_account_final") is False
         if "effective_enabled" in sub_lp:
             locks["enable_platform"] = bool(sub_lp["effective_enabled"])
@@ -216,6 +222,9 @@ class LauncherPreflightMixin(LauncherHostMixin):
         nr_lp = lp.get("network_research") or lp.get("network")
         nr_lp = nr_lp if isinstance(nr_lp, dict) else None
         if nr_lp is not None:
+            for channel in ("fetch", "paper"):
+                if isinstance(nr_lp.get(channel), dict):
+                    locks[channel + "_enabled"] = bool(nr_lp[channel].get("enabled"))
             l1_lp = nr_lp.get("l1_search") if isinstance(nr_lp.get("l1_search"), dict) else {}
             if "enabled" in l1_lp:
                 locks["l1_search_enabled"] = bool(l1_lp["enabled"])
@@ -274,6 +283,11 @@ class LauncherPreflightMixin(LauncherHostMixin):
             # Pre-v0.1.2 legacy policy had no structured l3_dr: lock DR off so legacy Host never defaults dr_max=10/auto
             locks["enable_dr"], locks["dr_max_per_run"] = False, 0
 
+        post = lp.get("post_run")
+        if isinstance(post, dict):
+            for source, key in (("auto_u_local", "post_run_auto_u_local"), ("notify_on_complete", "post_run_notify")):
+                if source in post:
+                    locks[key] = bool(post[source])
         alt_lp = lp.get("alt_worker") if isinstance(lp.get("alt_worker"), dict) else None
         if alt_lp is not None:
             locks["alt_worker_enabled"] = bool(alt_lp.get("enabled", False))
@@ -432,10 +446,39 @@ class LauncherPreflightMixin(LauncherHostMixin):
         if sp_id not in sp_by_id:
             return None, f"invalid_startpoint_id:{sp_id}", 400
         startpoint = sp_by_id[sp_id]
+        brief_by_id = {b["id"]: b for b in target.get("briefs", ())}
+        bid = str(resolved_map.get("dev_brief_id") or "none")
+        brief_obj = brief_by_id.get(bid)
+        if line == "kaggle" and start_mode == "resume" and bid != "none":
+            return None, "resume_uses_frozen_history: 原地续跑沿用冻结材料", 400
+        if bid != "none" and not brief_obj:
+            return None, f"invalid_dev_brief_id:{bid}", 400
+        if start_mode != "resume" and resolved_map.get("tree_enabled"):
+            tree_id = str(resolved_map.get("tree_source_id") or "none")
+            if brief_obj:
+                same_run = brief_obj["source_label"].split("/")[0]
+                if tree_id not in ("none", same_run):
+                    return None, "tree_source_mismatch: 结算单和经验树必须来自同一轮", 400
+                tree_id = same_run
+            if tree_id != "none":
+                selected_tree = target.get("trees", {}).get(tree_id)
+                if not selected_tree:
+                    return None, "selected_run_has_no_verified_tree: 所选轮次无已核准的经验树", 400
+                target = {**target, "tree_path": selected_tree["path"], "tree_next_meta": selected_tree}
+            elif not target.get("tree_path"):
+                return None, "explicit_tree_source_required: 请指定历史轮次", 400
+        if line == "kaggle" and start_mode != "resume":
+            for field, source in (("model", "model"), ("subagent_model", "contract_subagent")):
+                if field not in explicit_keys and not (mode == "manual" and field in raw_values) and startpoint.get(source):
+                    resolved_map[field] = startpoint[source]
         if resolved_map.get("asset_policy") == "auto":
             explicit_keys.discard("asset_policy")
             # A resume must use its original policy, even if the task has since acquired a default.
             resolved_map["asset_policy"] = (startpoint.get("asset_policy_path") or "") if start_mode != "resume" else ""
+        if line == "kaggle" and not resolved_map.get("asset_policy") and start_mode != "resume":
+            if raw_overrides.get("asset_auto_enabled") is True or raw_overrides.get("asset_allow_remote_fetch") is True:
+                return None, "asset_policy_required: 此起点缺少资产许可策略", 400
+            resolved_map.update(asset_auto_enabled=False, asset_allow_remote_fetch=False)
         if resolved_map.get("asset_policy"):
             asset_path = Path(resolved_map["asset_policy"])
             if asset_path.is_file():
@@ -488,12 +531,6 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 and resolved_map.get("model") != astra63.MODEL):
             return None, "word_subscription_model_not_declared", 400
         if resolved_map.get("model") == astra63.MODEL:
-            if line == "darvin" and resolved_map.get("subagent_enabled"):
-                if (resolved_map.get("subagent_model") != target["defaults"].get("subagent_model")
-                        or resolved_map.get("subagent_thinking") not in ("low", "medium", "high")):
-                    return None, "astra63_subagent_not_in_manifest", 400
-                if target["runner_kind"] == "darvin_word_delivery_gen2":
-                    resolved_map["subagent_gateway_profile"] = resolved_map.get("gateway_profile")
             if line == "darvin" and not astra63.subscription_target(target):
                 return None, "astra63_subscription_unavailable", 400
             if resolved_map.get("auth_mode") != "subscription" or resolved_map.get("quota_policy", "pause") != "pause":
@@ -541,12 +578,9 @@ class LauncherPreflightMixin(LauncherHostMixin):
                         if len(idx_list) != gpus_req:
                             return None, f"gpu_count_indices_mismatch:gpus={gpus_req},indices={len(idx_list)}", 400
 
-        # Darvin PPT wrapper forces TREE; reject tree_enabled=False when locked
-        if caps.get("tree_locked") and resolved_map.get("tree_enabled") is False:
-            return None, "darvin_tree_cannot_be_disabled", 400
-
-        # Keep tree_writeback_enabled consistent on non-Kaggle; Kaggle Scheme A allows Round-1 publication without prior tree (S1)
-        if line != "kaggle" and resolved_map.get("tree_enabled") is False and "tree_writeback_enabled" in resolved_map:
+        if start_mode != "resume" and resolved_map.get("tree_writeback_enabled") and not resolved_map.get("post_run_auto_u_local"):
+            if "tree_writeback_enabled" in explicit_keys:
+                return None, "tree_publication_requires_auto_u_local: 发布本轮经验树需要开启完赛复盘", 400
             resolved_map["tree_writeback_enabled"] = False
 
         if line == "kaggle" and start_mode == "resume" and resume_target:
@@ -609,9 +643,6 @@ class LauncherPreflightMixin(LauncherHostMixin):
                     if not ec_p:
                         return None, "astra63_binding_missing_or_conflicting", 400
                     ec_doc = _read_json_safe(ec_p)
-                    if (resolved_map.get("subagent_enabled") and "subagent_model" not in explicit_keys
-                            and not (mode == "manual" and "subagent_model" in raw_values)):
-                        resolved_map["subagent_model"] = ec_doc["model_budget"].get("subagent_model")
                 if resolved_map.get("subagent_enabled") and (
                     resolved_map.get("subagent_model") not in ec_doc["model_budget"]["allowed_models"]
                     or resolved_map.get("subagent_model") == astra63.MODEL
@@ -621,45 +652,26 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 if start_mode != "warm" or "startpoint_id" not in explicit_keys:
                     return None, "workspace_snapshot_requires_explicit_warm_task", 400
             ep_doc = (_read_json_safe(ep_p) if ep_p else None) or {}
-            bid = str(resolved_map.get("dev_brief_id") or "")
+            kt_res = resolve_kaggle_tree_for_preflight(
+                start_mode=start_mode, tree_enabled=bool(resolved_map.get("tree_enabled")),
+                tree_enabled_explicit=("tree_enabled" in explicit_keys),
+                competition=str(ec_doc.get("competition") or target["slug"]), contract_doc=ec_doc,
+                resume_target=resume_target, target_tree_path=target.get("tree_path"),
+                kaggle_output_root=self.kaggle_output_root, kaggle_memory_dir=self.kaggle_memory_dir,
+                gen2_state_dir=self.gen2_state_dir, gen2_runs=gen2_runs,
+            )
             if bid.startswith("handoff:"):
-                option = next((b for b in target["briefs"] if b["id"] == bid), None)
-                if not option or "handoff" not in option:
+                if not brief_obj or "handoff" not in brief_obj:
                     return None, "unknown_solver_handoff", 400
-                h = option["handoff"]
-                if (start_mode != "warm" or sp_id != "task:" + h["task"]
-                        or not resolved_map.get("tree_enabled") or not resolved_map.get("default_skills")
-                        or resolved_map.get("model") != h.get("model")
-                        or resolved_map.get("worker") != "gpu16" or resolved_map.get("image_profile") != "full"):
-                    return None, "incompatible_solver_handoff", 400
-                if (resolved_map.get("thinking") != "high" or resolved_map.get("auth_mode") != "subscription"
-                        or resolved_map.get("quota_policy") != "pause" or any(resolved_map.get(k) for k in
-                        ("enable_platform", "subagent_enabled", "alt_worker_enabled", "batch_llm_enabled"))):
-                    return None, "solver_handoff_requires_isolated_route", 400
-                brief = Path(option["path"])
-                published = verify_published_tree_next_candidate(
-                    fp=brief.with_name("TREE_NEXT.md"), output_root=self.kaggle_output_root,
-                    gen2_state_dir=self.gen2_state_dir, competition=target["slug"], line="kaggle",
-                    expected_ruler=extract_kaggle_ruler_spec(ec_doc))
-                if (not published or published["run_id"] != h["source_run"]
+                h = brief_obj["handoff"]
+                if start_mode != "warm" or sp_id != "task:" + h["task"]:
+                    return None, "incompatible_solver_handoff: 资料包需要 warm 起点 " + h["task"], 400
+                brief = Path(brief_obj["path"])
+                if (brief.parent.parent.name != h["source_run"]
                         or hashlib.sha256(brief.read_bytes()).hexdigest() != h.get("brief_sha256")
-                        or hashlib.sha256(published["path"].read_bytes()).hexdigest() != h.get("tree_sha256")):
+                        or (kt_res.get("path") and hashlib.sha256(kt_res["path"].read_bytes()).hexdigest() != h.get("tree_sha256"))):
                     return None, "solver_handoff_source_changed", 400
-                kt_res = {**published, "tree_enabled": True, "fingerprinted_paths":
-                          [*published["fingerprinted_paths"], option["config_file"]]}
-                resolved_map.update(tree_writeback_enabled=False, isolate_cache=True,
-                                    post_run_auto_u_local=False, post_run_notify=False)
-            else:
-                kt_res = resolve_kaggle_tree_for_preflight(
-                    start_mode=start_mode, tree_enabled=bool(resolved_map.get("tree_enabled", False)),
-                    tree_enabled_explicit=("tree_enabled" in explicit_keys),
-                    competition=str(ec_doc.get("competition") or target["slug"]), contract_doc=ec_doc,
-                    resume_target=resume_target, target_tree_path=target.get("tree_path"),
-                    kaggle_output_root=self.kaggle_output_root, kaggle_memory_dir=self.kaggle_memory_dir,
-                    gen2_state_dir=self.gen2_state_dir, gen2_runs=gen2_runs,
-                )
-            if start_mode == "warm" and "tree_enabled" not in explicit_keys:
-                resolved_map["tree_enabled"] = bool(kt_res.get("tree_enabled", False))
+                kt_res["fingerprinted_paths"].append(brief_obj["config_file"])
             eff_kaggle_contract = {"task_name": eff_task_name, "contract_p": ec_p, "plat_p": ep_p, "rules_p": er_p, "contract_doc": ec_doc, "plat_doc": ep_doc, "tree_res": kt_res}
             sp_online_tools = [
                 str(x) for x in (ec_doc.get("online_tools") if ec_doc else (startpoint.get("online_tools") or ()))
@@ -671,37 +683,14 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 if "search_profile" in resolved_map and "search_profile" not in explicit_keys:
                     resolved_map["search_profile"] = "none"
 
+        if line == "darvin" and (resolved_map.get("dr_allow_follow_up") or "gemini_chat" in resolved_map.get("dr_allowed_providers", [])):
+            return None, "Darvin v0.1.4 不支持 gemini_chat 或网页追问", 400
         if "dr_allowed_providers" in resolved_map:
             allowed_providers = resolved_map["dr_allowed_providers"]
             if not allowed_providers:
                 return None, "dr_allowed_providers_requires_at_least_one", 400
             if resolved_map["dr_default_provider"] not in allowed_providers:
                 return None, "dr_default_provider_not_in_allowed_providers", 400
-
-        # When L1/L2/L3 are all disabled and fetch/paper were not explicitly overridden, default fetch/paper off too
-        l3_eff_on = bool(resolved_map.get("enable_dr", False)) and (
-            resolved_map.get("dr_max_per_run") is None or int(resolved_map.get("dr_max_per_run") or 0) > 0
-        )
-        if (
-            not bool(resolved_map.get("l1_search_enabled", False))
-            and not bool(resolved_map.get("l2_egress_enabled", False))
-            and not l3_eff_on
-        ):
-            if "fetch_enabled" in resolved_map and "fetch_enabled" not in explicit_keys:
-                resolved_map["fetch_enabled"] = False
-            if "paper_enabled" in resolved_map and "paper_enabled" not in explicit_keys:
-                resolved_map["paper_enabled"] = False
-
-        # Validate DEV_BRIEF_NEXT whitelist (never contract DEV_BRIEF.md)
-        brief_by_id = {b["id"]: b for b in target.get("briefs", ())}
-        brief_obj: Optional[Dict[str, Any]] = None
-        if "dev_brief_id" in resolved_map:
-            bid = str(resolved_map.get("dev_brief_id") or "none").strip() or "none"
-            resolved_map["dev_brief_id"] = bid
-            if bid != "none":
-                if bid not in brief_by_id:
-                    return None, f"invalid_dev_brief_id:{bid}", 400
-                brief_obj = brief_by_id[bid]
 
         for prof_key in ("gateway_profile", "subagent_gateway_profile", "search_profile"):
             if prof_key in resolved_map:
@@ -744,14 +733,14 @@ class LauncherPreflightMixin(LauncherHostMixin):
         else:
             sub_enabled, sub_accounts, includes_main_account, main_ack = False, [], False, False
 
-        # Detect parallel active runs on the same competition + automatic TREE.md anti-dual-write downgrade
+        # New runs publish under their own run_dir. Only legacy resumes can share a write target.
         active_same_runs = target.get("active_same_runs")
         if active_same_runs is None:
             active_same_runs = self._find_active_same_competition_runs(target, gen2_runs=gen2_runs, sd_states=reg["sd_states"])
         tree_holders = [r["run_id"] for r in active_same_runs if r.get("holds_tree_writeback")]
         tree_writeback_auto_downgraded = False
         tree_writeback_downgrade_reason: Optional[str] = None
-        if tree_holders and resolved_map.get("tree_writeback_enabled"):
+        if start_mode == "resume" and tree_holders and resolved_map.get("tree_writeback_enabled"):
             resolved_map["tree_writeback_enabled"] = False
             tree_writeback_auto_downgraded = True
             tree_writeback_downgrade_reason = (
@@ -982,7 +971,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
         if line == "kaggle":
             eff_defaults["auth_mode"] = startpoint.get("auth_mode") or eff_defaults.get("auth_mode")
             eff_defaults["model"] = startpoint.get("model") or eff_defaults.get("model")
-            if resolved_map.get("model") == astra63.MODEL and startpoint.get("contract_subagent"):
+            if startpoint.get("contract_subagent"):
                 eff_defaults["subagent_model"] = startpoint["contract_subagent"]
             if is_cpu_dynamic_borrow:
                 b_def = _borrow_default_min_free_gib()
@@ -1071,10 +1060,10 @@ class LauncherPreflightMixin(LauncherHostMixin):
             },
         }
 
-        tree_src = launch_profile["startpoint"].get("tree_path") if line == "kaggle" else (launch_profile["startpoint"].get("tree_path") or (resume_target.get("original_tree_path") if (start_mode == "resume" and resume_target) else None) or target.get("tree_path"))
+        tree_src = launch_profile["startpoint"].get("tree_path")
         resolved_tree_path_norm = str(Path(str(tree_src)).resolve()) if tree_src else None
         tree_writeback_reserved = bool(launch_profile["startpoint"].get("tree_writeback_enabled"))
-        tree_source_check = (eff_kaggle_contract.get("tree_res") or {}).get("validation_spec") if line == "kaggle" else None
+        tree_source_check = (eff_kaggle_contract.get("tree_res") or {}).get("validation_spec") if line == "kaggle" else (target.get("tree_next_meta") or {}).get("validation_spec")
         snap_dir_exec: Optional[str] = None
         snap_script_exec: Optional[str] = None
         if line == "kaggle" and start_mode == "resume" and resume_target is not None and resume_target.get("snapshot_script"):
@@ -1134,10 +1123,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
         else:
             raw_tree = resume_target.get("original_tree_path") if (start_mode == "resume" and resume_target is not None and resume_target.get("original_tree_path")) else target.get("tree_path")
             tree_path_str = str(Path(str(raw_tree)).resolve()) if (tree_enabled and raw_tree and Path(str(raw_tree)).is_file()) else None
-            tree_writeback_enabled = bool(tree_enabled and resolved.get("tree_writeback_enabled", False) and not tree_writeback_auto_downgraded)
-            published = target.get("tree_next_meta")
-            if published and tree_path_str == str(published["path"]):
-                tree_writeback_enabled = False
+            tree_writeback_enabled = bool(resolved.get("tree_writeback_enabled", False) and not tree_writeback_auto_downgraded)
 
         brief_next_str: Optional[str] = None
         if brief_obj is not None and Path(brief_obj["path"]).name == "DEV_BRIEF_NEXT.md":
@@ -1250,7 +1236,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
         # Timing & budget block
         sub_enabled_flag = bool(resolved.get("subagent_enabled", False))
         sub_upstream = str(resolved.get("subagent_upstream") or ("gateway" if line == "kaggle" else "inherit"))
-        if line == "darvin" and resolved.get("model") == astra63.MODEL and sub_enabled_flag:
+        if line == "darvin" and sub_enabled_flag:
             sub_upstream = "gateway"
         timing_budget_block: Dict[str, Any] = {
             "seconds": int(resolved.get("seconds") or 3600),
@@ -1397,19 +1383,19 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "timing_budget": timing_budget_block, "model_routing": model_routing_block,
             "network_research": network_research_block, "network": network_research_block,
             "submission": submission_block, "post_run": post_run_block,
-            "batch_llm": {
-                "enabled": bool(resolved.get("batch_llm_enabled")),
-                "endpoint_url": resolved["batch_llm_endpoint"], "model": resolved["batch_llm_model"], "api_key_file": "",
-                "max_requests_per_run": int(resolved["batch_llm_max_requests"]), "max_tokens_per_run": 2000000,
-                "max_cost_usd": float(resolved["batch_llm_max_cost_usd"]), "max_concurrency": 4, "timeout_sec": 120,
-            },
         }
         if alt_worker_block is not None:
             profile_doc["alt_worker"] = alt_worker_block
         if line == "kaggle":
+            profile_doc["batch_llm"] = {
+                "enabled": bool(resolved.get("batch_llm_enabled")),
+                "endpoint_url": resolved["batch_llm_endpoint"], "model": resolved["batch_llm_model"], "api_key_file": "",
+                "max_requests_per_run": int(resolved["batch_llm_max_requests"]), "max_tokens_per_run": 2000000,
+                "max_cost_usd": float(resolved["batch_llm_max_cost_usd"]), "max_concurrency": 4, "timeout_sec": 120,
+            }
             profile_doc["asset_controls"] = {
-                "automatic_enabled": bool(resolved["asset_auto_enabled"]),
-                "allow_remote_fetch": bool(resolved["asset_allow_remote_fetch"]),
+                "automatic_enabled": bool(resolved.get("asset_policy") and resolved["asset_auto_enabled"]),
+                "allow_remote_fetch": bool(resolved.get("asset_policy") and resolved["asset_auto_enabled"] and resolved["asset_allow_remote_fetch"]),
             }
             if resolved.get("asset_policy"):
                 profile_doc["asset_policy"] = resolved["asset_policy"]
@@ -1698,6 +1684,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
 
             # Main account (`zhitaoz`) explicit ack gate (fail-closed)
             sub_accts = [str(a).strip().lower() for a in (resolved.get("submission_accounts") or ()) if str(a).strip()]
+            if resolved.get("enable_platform") and not sub_accts:
+                _add_check(checks, "submission_accounts_required", "提交账号", "fail", "请至少选择一个获准账号或关闭平台提交。")
             touches_main = _KAGGLE_MAIN_ACCOUNT in sub_accts
             main_ack = bool(resolved.get("allow_main_account_explicit_ack", False))
             if resolved.get("enable_platform") and touches_main and not main_ack:
@@ -1712,6 +1700,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
             contract_model = str(contract_doc.get("model") or "").strip()
             mb_doc = contract_doc.get("model_budget") if isinstance(contract_doc.get("model_budget"), dict) else {}
             allowed_models = [str(m).strip() for m in (mb_doc.get("allowed_models") or ()) if isinstance(m, str) and str(m).strip()]
+            if resolved.get("subagent_enabled") and allowed_models and resolved.get("subagent_model") not in allowed_models:
+                _add_check(checks, "contract_subagent", "副手模型许可", "fail", f"契约许可模型为 {allowed_models}")
             if req_model and ((contract_model and req_model != contract_model) or (allowed_models and req_model not in allowed_models)):
                 _add_check(checks, "contract_model_parity", "契约模型与白名单一致性", "fail", f"所选主控模型 ({req_model}) 不符合冻结契约要求（contract.model={contract_model or '?'}，allowed_models={allowed_models or '[]'}，fail-closed）。")
 
@@ -1813,7 +1803,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
             pdir = Path(str(resume_target["private_dir"]))
             track_fp(pdir / "RUN.json")
             track_fp(pdir / "LAUNCH_POLICY.json")
-        tree_p = target.get("tree_path")
+        tree_p = target.get("tree_path") if resolved.get("tree_enabled") else None
         if tree_p and Path(tree_p).is_file():
             track_fp(Path(tree_p))
         for fp in (target.get("tree_next_meta") or {}).get("fingerprinted_paths", ()):

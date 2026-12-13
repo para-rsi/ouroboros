@@ -1,4 +1,5 @@
-import { renderArcGauge, renderSparkline } from "./charts.js?v=20261209a";
+import { experimentLink } from "./experiments.js?v=20261213-336-337";
+import { renderArcGauge, renderSparkline } from "./charts.js?v=20261213-336-337";
 import {
   compColor,
   compMonogram,
@@ -29,13 +30,13 @@ import {
   shortComp,
   shortVer,
   statusDot,
-} from "./format.js?v=20261209a";
+} from "./format.js?v=20261213-336-337";
 import {
   renderDarvinLineView,
   renderDeliveryGuardStrip,
   renderGen2RunsSection,
   renderRsiResearchLineView,
-} from "./gen2_ui.js?v=20261210a";
+} from "./gen2_ui.js?v=20261213-336-337";
 
 const ACTIVE_SET = new Set(["running", "closeout", "crashed"]);
 
@@ -275,6 +276,7 @@ function renderActiveSubRow(run, nowEpoch, showComp = false) {
         <div class="rs-info">
           <div class="rs-title">
             <span>${escapeHtml(run.name)}</span>
+            ${experimentLink(run,run.is_mlebench ? "bench" : "kaggle")}
             ${showComp ? `<span class="comp-dot" style="background:${escapeHtml(accent)}" aria-hidden="true"></span>` : ""}
             ${profileTag}
             ${run.u_enabled ? `<span class="u-mark">U+</span>` : ""}
@@ -2949,6 +2951,7 @@ export function renderOverview(container, data, uiState, handlers) {
                 <div class="lr-title">
                   <span class="comp-dot" style="background:${escapeHtml(c)}" aria-hidden="true"></span>
                   <span>${escapeHtml(r.name)}</span>
+                  ${experimentLink(r,r.is_mlebench ? "bench" : "kaggle")}
                 </div>
                 <div class="lr-meta mono">${escapeHtml(metaBits)}</div>
               </div>
@@ -3207,7 +3210,8 @@ export function renderOverview(container, data, uiState, handlers) {
   if (!changed) return;
 
   container.querySelectorAll("[data-run-id]").forEach((el) => {
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (event) => {
+      if (event.target.closest(".xp-link")) return;
       const rid = el.getAttribute("data-run-id");
       if (rid) handlers.openRun(rid);
     });

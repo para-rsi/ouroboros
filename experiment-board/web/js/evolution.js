@@ -10,8 +10,8 @@ import {
   renderMarkdownSafe,
   renderRankPctBadge,
   shortComp,
-} from "./format.js?v=20261209a";
-import { renderGen2RunsSection } from "./gen2_ui.js?v=20261210a";
+} from "./format.js?v=20261213-336-337";
+import { renderGen2RunsSection } from "./gen2_ui.js?v=20261213-336-337";
 
 function evoFmtHours(h) {
   if (typeof h !== "number" || !Number.isFinite(h)) return "—";

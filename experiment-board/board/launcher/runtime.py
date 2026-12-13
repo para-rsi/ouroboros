@@ -554,7 +554,7 @@ class LauncherRuntimeMixin:
             # Verify no concurrent active/pending ledger reservation for same run_dir, unit_name, or resume run_id
             # AND atomic TREE.md anti-dual-write reservation check under the global start lock!
             req_tree_norm = str(Path(str(ex["tree_path"])).resolve()) if ex.get("tree_path") else None
-            req_tree_wb = bool(ex.get("tree_writeback_reserved"))
+            req_tree_wb = start_mode == "resume" and bool(ex.get("tree_writeback_reserved"))
             req_target_id = str(ex.get("target_id") or "")
             req_target_slug = str(ex.get("target_slug") or "").lower()
             active_unit_names = [

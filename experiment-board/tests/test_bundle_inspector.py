@@ -157,7 +157,7 @@ def test_launcher_bundle_inspector_and_http_endpoints(tmp_path: Path) -> None:
         mgr,
         gen2_runs=fx["gen2_runs"],
         default_skills_dir=skills_root,
-        target_id="kaggle:name-that-llm",
+        target_id="kaggle:name-that-llm", tree_enabled=True, tree_source_id="gen2-ntl-inspector-tree",
     )
     assert err_w is None and b_warm is not None
     assert b_warm["skills_detected"] == ["rsi-breakthrough", "rsi-verify-deliver"]

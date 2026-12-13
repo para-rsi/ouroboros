@@ -373,6 +373,7 @@ st.line = "kaggle";
 st.targetId = target.id;
 st.values = {{ ...target.defaults }};
 
+st.overrides.resume_run_id = {json.dumps(rid)};
 applyStartModePreset(st, target, "resume");
 const box = {{ __lnBound: true, innerHTML: "", addEventListener() {{}} }};
 renderLauncher(box, st, {{ applyHtml(c, h) {{ c.innerHTML = h; }} }}, Date.now() / 1000);

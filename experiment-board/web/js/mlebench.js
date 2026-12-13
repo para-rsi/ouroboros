@@ -9,7 +9,7 @@ import {
   iconChevron,
   shortComp,
   statusDot,
-} from "./format.js?v=20261209a";
+} from "./format.js?v=20261213-336-337";
 
 const PURITY_META = {
   PURE_CAUSAL: { cls: "pure", label: "PURE_CAUSAL", short: "纯因果" },

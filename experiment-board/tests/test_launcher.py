@@ -1357,7 +1357,7 @@ def test_phase2_start_modes_purity_l1_l2_l3_accounts_parallel_tree_and_post_run(
         {
             "line": "kaggle",
             "target_id": "kaggle:name-that-llm",
-            "overrides": {"start_mode": "greenfield", "tree_enabled": True, "worker": "gpu03", "gpu_indices": "5"},
+            "overrides": {"start_mode": "greenfield", "isolate_cache": False, "worker": "gpu03", "gpu_indices": "5"},
         },
         machines=fx["machines"],
         cockpit_available=True,
@@ -1467,23 +1467,22 @@ def test_phase2_start_modes_purity_l1_l2_l3_accounts_parallel_tree_and_post_run(
     assert c_sm == 200 and err_sm is None and job_m is not None
     assert job_m["includes_main_account"] is True
 
-    # 5. Parallel same-competition auto TREE.md anti-dual-write downgrade
+    # 5. Same-competition runs can each publish their own tree without importing one.
     pf_par, _, _ = mgr.preflight(
         {
             "line": "kaggle",
             "target_id": "kaggle:name-that-llm",
-            "overrides": {"worker": "gpu03", "gpu_indices": "5", "tree_enabled": True, "tree_writeback_enabled": True},
+            "overrides": {"worker": "gpu03", "gpu_indices": "5", "tree_enabled": False, "tree_writeback_enabled": True},
         },
         machines=fx["machines"],
         cockpit_available=True,
         gen2_runs=fx["gen2_runs"],  # has active gen2-ntl-r6e-gpu03-20261207-1656!
     )
     assert pf_par is not None
-    assert pf_par["tree_writeback_auto_downgraded"] is True
-    assert pf_par["launch_profile_preview"]["startpoint"]["tree_enabled"] is True
-    assert pf_par["launch_profile_preview"]["startpoint"]["tree_writeback_enabled"] is False
-    assert "[BOARD PARALLEL GUARD]" in (pf_par["opening_md_preview"] or "")
-    assert any(c["id"] == "tree_writeback_downgraded" and c["status"] == "warn" for c in pf_par["checks"])
+    assert pf_par["tree_writeback_auto_downgraded"] is False
+    assert pf_par["launch_profile_preview"]["startpoint"]["tree_enabled"] is False
+    assert pf_par["launch_profile_preview"]["startpoint"]["tree_writeback_enabled"] is True
+    assert "[BOARD PARALLEL GUARD]" not in (pf_par["opening_md_preview"] or "")
 
     # 6. Post-run ExecStopPost hook script generation, execution & alerts read flow
     hook_path = Path(job_m["post_run_hook_path"])
@@ -1769,8 +1768,8 @@ def test_review_item8_legacy_snapshot_resume_and_network_alt_worker_locks(tmp_pa
     assert any(c["id"] == "resume_policy_drift" and c["status"] == "fail" for c in pf_drift["checks"])
 
 
-def test_review_item10_fetch_paper_disabled_when_all_net_research_off(tmp_path: Path) -> None:
-    """Item 10: Turning off L1/L2/L3 forces fetch.enabled=False and paper.enabled=False in launch_profile."""
+def test_fetch_paper_independent_of_l1_l2_l3(tmp_path: Path) -> None:
+    """L1/L2/L3 are independent of the fetch and paper adapters."""
     fx = _build_fixture_env(tmp_path)
     mgr: LauncherManager = fx["mgr"]
     pf, err, code = mgr.preflight(
@@ -1793,8 +1792,8 @@ def test_review_item10_fetch_paper_disabled_when_all_net_research_off(tmp_path: 
     assert nr["l1_search"]["enabled"] is False
     assert nr["l2_egress"]["enabled"] is False
     assert nr["l3_dr"]["enabled"] is False
-    assert nr["fetch"]["enabled"] is False
-    assert nr["paper"]["enabled"] is False
+    assert nr["fetch"]["enabled"] is True
+    assert nr["paper"]["enabled"] is True
 
 
 def test_review_item15_kaggle_default_search_profile_rsi_lab_provider(tmp_path: Path) -> None:

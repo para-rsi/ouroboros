@@ -56,10 +56,11 @@
       root.setAttribute("data-fs", FS[qFs] ? qFs : (FS[savedFs] ? savedFs : "m"));
     })();
   </script>
+  <link rel="stylesheet" href="/web/experiments.css?v=20261213-336-337" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23111111'/%3E%3Ctext x='5' y='23' font-family='Helvetica,Arial,sans-serif' font-weight='800' font-size='20' fill='%23ffffff'%3Er%3C/text%3E%3Crect x='20' y='19' width='6' height='6' fill='%23D8F56B'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/web/styles.css?v=20261210a" />
-  <link rel="stylesheet" href="/web/basement.css?v=20261209a" />
-  <link rel="stylesheet" href="/web/louielouie.css?v=20261209a" />
+  <link rel="stylesheet" href="/web/styles.css?v=20261213-336-337" />
+  <link rel="stylesheet" href="/web/basement.css?v=20261213-336-337" />
+  <link rel="stylesheet" href="/web/louielouie.css?v=20261213-336-337" />
 </head>
 <body>
   <header class="topbar">
@@ -71,6 +72,7 @@
         </a>
         <nav class="nav-tabs" role="tablist" aria-label="主视图">
           <a id="tab-overview" class="nav-tab" href="#/">总览<sup class="nav-sup" id="sup-overview"></sup></a>
+          <a id="tab-experiments" class="nav-tab" href="#/experiments">实验明细</a>
           <a id="tab-launcher" class="nav-tab" href="#/launcher" title="Kaggle + Darvin 实盘启动与控制台">启动</a>
           <a id="tab-mlebench" class="nav-tab" href="#/mlebench" title="Bench 台账">Bench</a>
           <a id="tab-detail" class="nav-tab hidden" href="#/">详情</a>
@@ -172,7 +174,7 @@
   <div id="notes-drawer-root"></div>
   <div id="bundle-drawer-root"></div>
 
-  <script type="module" src="/web/js/main.js?v=20261210a"></script>
+  <script type="module" src="/web/js/main.js?v=20261213-336-337"></script>
   <!-- Trusted local loopback TM telemetry widget (same operator host 127.0.0.1:18920; board write APIs remain loopback/Host/Origin/operator-token gated) -->
   <script src="http://127.0.0.1:18920/widget.js" data-project="rsi-board" defer></script>
 </body>

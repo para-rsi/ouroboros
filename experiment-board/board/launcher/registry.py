@@ -15,8 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from board.launcher.hooks import discover_latest_published_tree_next
+from board.tree_handoff import discover_published_trees
 from board.launcher.schema import (
+    _CARRYOVER_MOUNT_TOKENS,
     _BATCH_LLM_PARAMS,
     _BORROW_LARGE_GPU_THRESHOLD_GB,
     _BORROW_MAX_UTIL_PCT,
@@ -66,9 +67,25 @@ _TOOL_DEFAULT_KEYS = (
 )
 
 
+def _seed_issue(doc: Dict[str, Any]) -> Optional[str]:
+    # Mirror the Host Type C lock gate when choosing the default and clean skeleton.
+    if doc.get("type") == "type_c" and doc.get("validation_root") and doc.get("t0_dev_score") is not None:
+        lock = _read_json_safe(Path(doc["validation_root"]) / "VALIDATION_LOCK.json") or {}
+        baseline = lock.get("t0_baseline")
+        score = baseline.get("dev_score") if isinstance(baseline, dict) else None
+        if type(score) not in (int, float) or not math.isfinite(score) or score != doc["t0_dev_score"]:
+            return "T0 分数缺失或与 VALIDATION_LOCK 不符"
+    return None
+
+
 def _kaggle_startpoint_submission_ban(contract: Dict[str, Any], rules_path: Path) -> Optional[str]:
+    if contract.get("workspace_snapshot") is not None:
+        return "快照对照仅限本地，禁止平台提交"
     # Item #278 authorizes online submissions for new NTL runs under the Board account gate.
-    if str(contract.get("competition") or "").strip().lower() == "name-that-llm":
+    if (contract.get("competition") == "name-that-llm"
+            and contract.get("round_id") in ("ntl-oot15-v2.1", "ntl-oot15-v2-pack")
+            and contract.get("platform_submissions_disabled_reason") ==
+            "Default online_submit=false for ntl-oot15-v2; requires explicit owner approval before enabling lilac1996."):
         return None
     return _contract_forbids_platform_submission(contract, rules_path)
 
@@ -118,14 +135,6 @@ def _published_tree_label(tree: Dict[str, Any]) -> str:
 
 class LauncherRegistryMixin:
     """Discovers Kaggle/Darvin targets, accounts, env profiles, image receipts, briefs, and resumable runs."""
-
-    def _discover_darvin_agent_tree(
-        self, slug: str, metric: str, gen2_runs: Sequence[Dict[str, Any]],
-    ) -> Optional[Dict[str, Any]]:
-        return discover_latest_published_tree_next(
-            competition=slug, output_root=self.darvin_output_root, gen2_state_dir=self.gen2_state_dir,
-            gen2_runs=gen2_runs, line="darvin", expected_metric=metric, agent_only=True,
-        )
 
     def _discover_kaggle_accounts(
         self,
@@ -482,7 +491,9 @@ class LauncherRegistryMixin:
             if s == comp_low or s == f"{line}:{comp_low}":
                 return True
             if ":" in s:
-                s_slug = s.split(":", 1)[1]
+                prefix, s_slug = s.split(":", 1)
+                if prefix != line:
+                    return False
                 if s_slug == comp_low:
                     return True
             return any(tok in s for tok in comp_tokens)
@@ -506,7 +517,7 @@ class LauncherRegistryMixin:
                 if pub_meta_p.is_file() and not pub_meta_p.is_symlink():
                     pmeta = _read_json_safe(pub_meta_p) or {}
                     p_rid = str(pmeta.get("run_id") or "").strip()
-                    if p_rid and p_rid != run_id_name:
+                    if pmeta.get("line") not in (None, "", line) or (p_rid and p_rid != run_id_name):
                         continue
                     p_targets = [
                         str(pmeta.get("competition") or ""),
@@ -845,9 +856,10 @@ class LauncherRegistryMixin:
                 by_comp.setdefault(comp, []).append((resolved_td, doc))
 
         for comp, items in sorted(by_comp.items()):
+            issues = {td: _seed_issue(doc) for td, doc in items}
             items_sorted = sorted(
                 items,
-                key=lambda x: (x[1].get("workspace_snapshot") is None, x[0].stat().st_mtime, _natural_sort_key(x[0].name)),
+                key=lambda x: (x[1].get("workspace_snapshot") is None, not issues[x[0]], x[0].stat().st_mtime, _natural_sort_key(x[0].name)),
                 reverse=True,
             )
             latest_dir, latest_doc = items_sorted[0]
@@ -877,13 +889,14 @@ class LauncherRegistryMixin:
                 eff_model = str(pricing_doc.get("model") or doc.get("model") or "gpt-6.2-astra")
                 online_tools = [str(x) for x in (doc.get("online_tools") or []) if isinstance(x, str)]
                 ban_reason = _kaggle_startpoint_submission_ban(doc, td / "rules.md")
+                platform = _read_json_safe(td / "platform_config.json") or {}
                 asset_policy = td / "asset_policy.json"
                 ro_map = doc.get("readonly") if isinstance(doc.get("readonly"), dict) else {}
                 ro_mounts = sorted(str(k) for k in ro_map.keys() if str(k).strip())
                 startpoints.append(
                     {
                         "id": f"task:{td.name}",
-                        "label": ("[快照恢复] " if doc.get("workspace_snapshot") is not None else "") + f"{td.name}{'（最新）' if idx == 0 else ''}{score_note}",
+                        "label": ("[快照恢复] " if doc.get("workspace_snapshot") is not None else "") + f"{td.name}{'（默认）' if idx == 0 else ''}{score_note}" + (f" · {issues[td]}" if issues[td] else ""),
                         "kind": "kaggle_task_contract",
                         "startpoint_kind": "history_carryover",
                         "task_dir": str(td),
@@ -897,20 +910,29 @@ class LauncherRegistryMixin:
                         "fixed_split": str(doc.get("fixed_split") or "").strip() or None,
                         "competition_type": str(doc.get("type") or "").strip() or None,
                         "readonly_mounts": ro_mounts,
+                        "carryover_mounts": [key for key in ro_mounts if any(
+                            token in f"{key} {Path(str(ro_map[key])).name}".lower()
+                            for token in _CARRYOVER_MOUNT_TOKENS
+                        )],
                         "stripped_carryover_mounts": [],
                         "round_id": doc.get("round_id") or td.name,
                         "auth_mode": str(doc.get("auth_mode") or "subscription"),
                         "pi_api": str(doc.get("pi_api") or "openai-responses"),
                         "model": eff_model,
                         "contract_subagent": mb_doc.get("subagent_model"),
+                        "allowed_models": list(mb_doc.get("allowed_models") or ()),
                         "astra63": bool(astra63.binding(td / "kaggle_contract.json", doc)),
                         "submission_deadline": doc.get("submission_deadline"),
                         "min_free_gib": float(gpu_doc.get("min_free_gib") or 16),
                         "gpu_count": int(gpu_doc.get("gpu_count") or 1),
                         "online_tools": online_tools,
+                        "account_allowlist": list(platform.get("allowed_accounts") or ()),
+                        "test_pool": not ban_reason and (doc.get("type") == "direct_zip" or
+                            doc.get("round_id") in ("ntl-oot15-v2.1", "ntl-oot15-v2-pack")),
                         "platform_submissions_disabled": ban_reason is not None,
                         "platform_submissions_disabled_reason": ban_reason,
-                        "has_valid_seed": True,
+                        "has_valid_seed": not issues[td],
+                        "snapshot": doc.get("workspace_snapshot") is not None,
                     }
                 )
             # Clean greenfield seed entry: bind a REAL independent read-only skeleton dir + structured public data allowlist
@@ -919,23 +941,19 @@ class LauncherRegistryMixin:
             latest_sp = startpoints[0]
             t0_entry_name = str(latest_doc.get("t0_entry") or "candidate.py").strip() or "candidate.py"
             clean_seed_dir = self._ensure_kaggle_clean_seed(comp, t0_entry_name)
-            carryover_toks = (
-                "carryover", "pre-pause", "prior", "history", "prev-round",
-                "archive", "checkpoint", "warm", "resume", "solution", "baseline",
-            )
             raw_ro = latest_doc.get("readonly") if isinstance(latest_doc.get("readonly"), dict) else {}
             clean_public_allowlist = sorted(
                 str(k)
                 for k, v in raw_ro.items()
-                if not any(tok in f"{k} {Path(str(v)).name}".lower() for tok in carryover_toks)
+                if not any(tok in f"{k} {Path(str(v)).name}".lower() for tok in _CARRYOVER_MOUNT_TOKENS)
             )
             all_ro_keys = sorted(str(k) for k in raw_ro.keys() if str(k).strip())
             stripped_carryover = [k for k in all_ro_keys if k not in set(clean_public_allowlist)]
             _clean_shared_keys = (
                 "metric", "fixed_split", "competition_type", "task_dir", "contract_path",
-                "platform_config_path", "asset_policy_path", "rules_path", "auth_mode", "pi_api", "model", "astra63", "contract_subagent",
+                "platform_config_path", "asset_policy_path", "rules_path", "auth_mode", "pi_api", "model", "astra63", "contract_subagent", "allowed_models",
                 "submission_deadline", "min_free_gib", "gpu_count",
-                "platform_submissions_disabled", "platform_submissions_disabled_reason",
+                "platform_submissions_disabled", "platform_submissions_disabled_reason", "test_pool", "account_allowlist",
             )
             startpoints.append(
                 {
@@ -962,14 +980,17 @@ class LauncherRegistryMixin:
 
             briefs = self._discover_readonly_briefs(comp, gen2_runs=gen2_runs)
             resumable = self._discover_resumable_runs("kaggle", comp, gen2_runs=gen2_runs, sd_states=sd_states)
-            published_tree_next = discover_latest_published_tree_next(
-                competition=comp, output_root=self.kaggle_output_root,
-                gen2_state_dir=self.gen2_state_dir, gen2_runs=gen2_runs, line="kaggle",
-                expected_contract_doc=latest_doc,
-            )
-            tree_path = published_tree_next["path"] if published_tree_next is not None else None
-            tree_source = "u_local_tree_next" if published_tree_next is not None else "none"
-            tree_source_label = _published_tree_label(published_tree_next) if published_tree_next is not None else None
+            # List verified sources by startpoint, without selecting a previous run.
+            trees = {}
+            for td, doc in items_sorted:
+                for tree in discover_published_trees(
+                    competition=comp, output_root=self.kaggle_output_root, gen2_state_dir=self.gen2_state_dir,
+                    gen2_runs=gen2_runs, expected_contract_doc=doc,
+                ):
+                    entry = trees.setdefault(tree["run_id"], {**tree, "startpoint_ids": []})
+                    entry["startpoint_ids"].append("task:" + td.name)
+                    if td == latest_dir:
+                        entry["startpoint_ids"].append(clean_sp_id)
             mb = latest_doc.get("model_budget") if isinstance(latest_doc.get("model_budget"), dict) else {}
             gpu_cfg = latest_doc.get("gpu") if isinstance(latest_doc.get("gpu"), dict) else {}
             default_sub_model = str(mb.get("subagent_model") or "phanrouter-PR-O-6.2-sol")
@@ -1005,11 +1026,12 @@ class LauncherRegistryMixin:
             defaults: Dict[str, Any] = {
                 "start_mode": "warm",
                 "startpoint_id": warm_sp_id,
-                "resume_run_id": resumable[0]["run_id"] if resumable else "",
-                "dev_brief_id": briefs[0]["id"] if briefs else "none",
-                "tree_enabled": tree_path is not None,
+                "resume_run_id": "",
+                "dev_brief_id": "none",
+                "tree_source_id": "none",
+                "tree_enabled": False,
                 "tree_writeback_enabled": True,
-                "isolate_cache": False,
+                "isolate_cache": True,
                 "run_label": "",
                 "image_profile": kaggle_img_opts[0]["value"],
                 "seconds": 21600,
@@ -1044,7 +1066,7 @@ class LauncherRegistryMixin:
                 "quota_policy": "pause",
                 "quota_limit": 0,
                 "vision": "auto",
-                "enable_platform": not platform_disabled_latest,
+                "enable_platform": False,
                 "submission_accounts": [],
                 "allow_main_account_explicit_ack": False,
                 **{k: _PARAM_BY_KEY[k]["default"] for k in (*_TOOL_DEFAULT_KEYS, "asset_auto_enabled", "asset_allow_remote_fetch")},
@@ -1077,7 +1099,7 @@ class LauncherRegistryMixin:
                 handoff = _read_json_safe(cfg)
                 if (not isinstance(handoff, dict) or handoff.get("task") != td.name
                         or not all(isinstance(handoff.get(k), str) and handoff[k]
-                                   for k in ("label", "source_run", "model", "skill", "skills_dir"))):
+                                   for k in ("label", "source_run", "skill", "skills_dir"))):
                     continue
                 rel = f"{handoff.get('source_run')}/u-local/DEV_BRIEF_NEXT.md"
                 brief = next((b for b in briefs if b["source_label"] == rel), None)
@@ -1105,12 +1127,9 @@ class LauncherRegistryMixin:
                 "output_root": self.kaggle_output_root,
                 "image_receipts": image_receipts,
                 "image_profile_options": kaggle_img_opts,
-                "tree_path": tree_path,
-                "tree_source": tree_source,
-                "tree_source_label": tree_source_label,
-                "tree_next_meta": published_tree_next,
                 "startpoints": startpoints,
                 "briefs": briefs,
+                "trees": trees,
                 "resumable_runs": resumable,
                 "defaults": defaults,
                 "supported_params": supported_keys,
@@ -1148,11 +1167,6 @@ class LauncherRegistryMixin:
             pool = target["account_pool"]
             for account in pool:
                 account["active_runs"] = [r["run_id"] for r in active_runs if account["account"] in r["submission_accounts"]]
-            target["defaults"]["submission_accounts"] = next(
-                ([a["account"]] for a in pool if target["defaults"]["enable_platform"]
-                 and not a["is_main"] and a["enabled"] and a["status"] == "ready" and not a["active_runs"]), [],
-            )
-
         # ── 2. Darvin Gen 2 Targets ──────────────────────────────────────────
         gw_candidates = [pid for pid, p in env_profiles.items() if p.get("has_model_gateway")]
         default_darvin_gw = (
@@ -1728,6 +1742,10 @@ class LauncherRegistryMixin:
                         )
                     )
 
+                supported = [key for key in supported if not key.startswith("batch_llm_")]
+                for key in ("subagent_gateway_profile", "tree_enabled", "tree_writeback_enabled", "tree_source_id"):
+                    if key not in supported:
+                        supported.append(key)
                 if astra63.declared(spec):
                     if "auth_mode" not in supported:
                         supported.append("auth_mode")
@@ -1740,14 +1758,7 @@ class LauncherRegistryMixin:
                     sp_item.setdefault("readonly_mounts", [])
                     sp_item.setdefault("stripped_carryover_mounts", [])
 
-                d_published = (
-                    self._discover_darvin_agent_tree(slug, spec_metric, gen2_runs)
-                    if "tree_enabled" in supported and not spec.get("tree_locked") else None
-                )
-                if d_published:
-                    tree_path = d_published["path"]
-                spec_tree_label = _published_tree_label(d_published) if d_published else _rel_tree_label(tree_path, workdir, self.darvin_workspace_root)
-
+                spec_tree_label = _rel_tree_label(tree_path, workdir, self.darvin_workspace_root)
                 briefs = self._discover_readonly_briefs(slug, gen2_runs=gen2_runs, line="darvin")
                 gw_key = str(spec.get("gateway_profile_key") or ("word" if rk == "darvin_word_delivery_gen2" else "darvin"))
                 gw_default = default_word_gw if gw_key == "word" else default_darvin_gw
@@ -1758,13 +1769,19 @@ class LauncherRegistryMixin:
                     **darvin_v012_toolbox_defaults,
                     "startpoint_id": startpoints[0]["id"],
                     "gateway_profile": gw_default,
-                    "dev_brief_id": briefs[0]["id"] if raw_defaults.get("start_mode", "warm") == "warm" and briefs else "none",
+                    "dev_brief_id": "none",
+                    "tree_enabled": False,
+                    "tree_source_id": "none",
+                    "dr_allowed_providers": ["chatgpt_dr"],
+                    "dr_allow_follow_up": False,
+                    "tree_writeback_enabled": False,
+                    "subagent_gateway_profile": gw_default,
                 }
+                defaults = {k: v for k, v in defaults.items() if not k.startswith("batch_llm_")}
                 if "judge_preset" not in defaults:
                     defaults["judge_preset"] = _DEFAULT_DARVIN_JUDGE_PRESET
                 if rk == "darvin_ppt322_gen2":
-                    defaults["resume_run_id"] = resumable[0]["run_id"] if resumable else ""
-                    defaults["subagent_gateway_profile"] = gw_default
+                    defaults["resume_run_id"] = ""
                 if "post_run_notify" not in defaults:
                     defaults["post_run_notify"] = True
 
@@ -1786,7 +1803,7 @@ class LauncherRegistryMixin:
                     "supports_l3_dr": True,
                     "supports_alt_worker": True,
                     "supports_default_skills": True,
-                    "tree_locked": bool(spec.get("tree_locked", False)),
+                    "tree_locked": False,
                     "vision_can_disable": bool(spec.get("vision_can_disable", False)),
                     "supports_host_profile": True,
                     "supports_greenfield": bool(spec.get("supports_greenfield", False)),
@@ -1820,6 +1837,10 @@ class LauncherRegistryMixin:
                     "image_profile_options": darvin_office_img_opts,
                     "startpoints": startpoints,
                     "briefs": briefs,
+                    "trees": {entry["run_id"]: entry for entry in discover_published_trees(
+                        competition=slug, output_root=self.darvin_output_root, gen2_state_dir=self.gen2_state_dir,
+                        gen2_runs=gen2_runs, line="darvin", expected_metric=spec_metric, expected_target_id=tid, agent_only=True,
+                    )},
                     "resumable_runs": resumable,
                     "defaults": defaults,
                     "supported_params": supported,
@@ -1829,9 +1850,6 @@ class LauncherRegistryMixin:
                     entry["dev_dir"] = dev_dir_resolved
                 if tree_path is not None:
                     entry["tree_path"] = tree_path
-                if d_published:
-                    entry["tree_source"] = "u_local_tree_next"
-                    entry["tree_next_meta"] = d_published
                 if spec_tree_label is not None:
                     entry["tree_source_label"] = spec_tree_label
                 if rk == "darvin_word_delivery_gen2":
@@ -1888,9 +1906,11 @@ class LauncherRegistryMixin:
                     "online_submit_enabled": t.get("online_submit_enabled"),
                     "runner_kind": t["runner_kind"],
                     **({"runner_script": Path(t["script_path"]).name, "pack": t.get("pack")} if t["line"] == "darvin" else {}),
-                    "tree_source": t.get("tree_source"),
+                    "tree_source": t.get("tree_source") or "none",
                     "tree_source_label": t.get("tree_source_label"),
-                    "tree_available": bool(t.get("tree_path") and Path(str(t["tree_path"])).is_file()),
+                    "tree_available": bool(t.get("tree_path") or t.get("trees")),
+                    "tree_sources": [{"id": rid, "label": _published_tree_label(entry), "startpoint_ids": entry.get("startpoint_ids")}
+                                     for rid, entry in t.get("trees", {}).items()],
                     "capabilities": dict(t.get("capabilities") or {}),
                     "defaults": dict(t["defaults"]),
                     "supported_params": list(t["supported_params"]),
@@ -1913,13 +1933,19 @@ class LauncherRegistryMixin:
                             "round_id": sp.get("round_id"),
                             "auth_mode": sp.get("auth_mode"),
                             "contract_subagent": sp.get("contract_subagent"),
+                            "allowed_models": sp.get("allowed_models"),
+                            "model": sp.get("model"),
                             "astra63": bool(sp.get("astra63") or astra63.subscription_target(t)),
                             "min_free_gib": sp.get("min_free_gib"),
                             "online_tools": sp.get("online_tools"),
                             "submission_deadline": sp.get("submission_deadline"),
+                            "carryover_mounts": sp.get("carryover_mounts") or [],
                             "asset_policy_available": bool(sp.get("asset_policy_path")),
+                            "account_allowlist": sp.get("account_allowlist"),
+                            "test_pool": sp.get("test_pool"),
                             "platform_submissions_disabled": bool(sp.get("platform_submissions_disabled", False)),
                             "platform_submissions_disabled_reason": sp.get("platform_submissions_disabled_reason"),
+                            "snapshot": bool(sp.get("snapshot")),
                             "has_valid_seed": sp.get("has_valid_seed", True),
                         }
                         for sp in t["startpoints"]
@@ -1931,6 +1957,10 @@ class LauncherRegistryMixin:
                             "kind": b["kind"],
                             "source_label": b["source_label"],
                             "size_bytes": b["size_bytes"],
+                            "has_tree": b["source_label"].split("/")[0] in t.get("trees", {}),
+                            "task_id": "task:" + b["handoff"]["task"] if b.get("handoff") else None,
+                            "mount": (b.get("handoff") or {}).get("mount_name"),
+                            "skill": Path(b["handoff"]["skill"]).name if b.get("handoff") else None,
                         }
                         for b in t.get("briefs", ())
                     ],

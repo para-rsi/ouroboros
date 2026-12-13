@@ -192,6 +192,8 @@ export function getLauncherBundle(params = {}) {
   if (params.tree_enabled !== undefined && params.tree_enabled !== null) {
     qs.set("tree_enabled", params.tree_enabled ? "1" : "0");
   }
+  if (params.tree_source_id) qs.set("tree_source_id", String(params.tree_source_id));
+  if (params.isolate_cache != null) qs.set("isolate_cache", params.isolate_cache ? "1" : "0");
   if (params.dev_brief_id) qs.set("dev_brief_id", String(params.dev_brief_id));
   return fetchJson(`/api/launcher/bundle?${qs.toString()}`, operatorAuthHeaders());
 }
@@ -208,6 +210,8 @@ export function getLauncherBundleFile(params = {}) {
   if (params.tree_enabled !== undefined && params.tree_enabled !== null) {
     qs.set("tree_enabled", String(params.tree_enabled ? "1" : "0"));
   }
+  if (params.tree_source_id) qs.set("tree_source_id", String(params.tree_source_id));
+  if (params.isolate_cache != null) qs.set("isolate_cache", params.isolate_cache ? "1" : "0");
   if (params.dev_brief_id) qs.set("dev_brief_id", String(params.dev_brief_id));
   return fetchJson(`/api/launcher/bundle/file?${qs.toString()}`, operatorAuthHeaders());
 }

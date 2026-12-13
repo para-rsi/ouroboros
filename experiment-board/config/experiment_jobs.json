@@ -1,0 +1,30 @@
+[
+  {
+    "target": "enveda-CASMI26-molecule-id-mass-spectra",
+    "run_id": "measure-B-cosmorin-0.532",
+    "root": "enveda-335-cosmorin532-e",
+    "steps": [
+      {
+        "id": "OOF-140",
+        "receipt": "measurement/oof/status.json",
+        "name": "e335-measurement-oof",
+        "attempt": "1"
+      },
+      {
+        "id": "Preview-400",
+        "attempt": "1",
+        "last_status": "failed",
+        "as_of": "2026-12-13T02:34:59+08:00"
+      },
+      {
+        "id": "Preview-400",
+        "receipt": "resume400/preview/status.json",
+        "last_status": "waiting_gpu",
+        "as_of": "2026-12-13T02:53:00+08:00",
+        "name": "e335-resume400-preview",
+        "first_compute": true,
+        "attempt": "2"
+      }
+    ]
+  }
+]

@@ -63,8 +63,8 @@ failed = os.environ.get("MOCK_AGENT_FALLBACK") == "1"
     hook.write_text(mgr._build_post_run_hook_script(
         run_id=run_id, run_dir=run_dir, meta_dir=meta, attempt_id="att-agent", unit_name="fixture.service",
         line="kaggle", target_id=target_id, target_name="Name That LLM",
-        post_run={"auto_u_local": True, "notify_on_complete": True, "update_tree_if_uncontested": False},
-        tree_path=None, tree_writeback_reserved=False, python_path=sys.executable, target_slug=comp,
+        post_run={"auto_u_local": True, "notify_on_complete": True, "update_tree_if_uncontested": True},
+        tree_path=None, tree_writeback_reserved=True, python_path=sys.executable, target_slug=comp,
     ))
     env = {**os.environ, "SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"}
     out = run_dir / "u-local"
@@ -79,8 +79,8 @@ failed = os.environ.get("MOCK_AGENT_FALLBACK") == "1"
     assert json.loads((out / "PUBLISH_META.json").read_text())["publish_authorized"]
     assert (meta / "tree_next_handoff.json").is_file()
     after = target()
-    assert after["tree_available"] and after["tree_source"] == "u_local_tree_next"
-    assert run_id in after["tree_source_label"] and "保留原 T0" in after["tree_source_label"]
+    assert after["tree_available"] and not after["defaults"]["tree_enabled"]
+    assert after["tree_sources"][0]["id"] == run_id and "保留原 T0" in after["tree_sources"][0]["label"]
     assert before["startpoints"] == after["startpoints"]
 
     # Same-size replacement cannot use a receipt bound to the previous bytes.
@@ -103,7 +103,7 @@ def test_darvin_agent_tree_is_only_mounted_readonly(tmp_path: Path) -> None:
     fx = _build_fixture_env(tmp_path)
     mgr = fx["mgr"]
     target_id = "darvin:ppt322"
-    # Exercise the declaration that allows the Board to select the latest Agent tree.
+    # Select a specific authorized Agent tree.
     import yaml
     manifest = mgr.darvin_repo_dir / "boards/launcher_targets.yaml"
     doc = yaml.safe_load(manifest.read_text())
@@ -131,13 +131,28 @@ def test_darvin_agent_tree_is_only_mounted_readonly(tmp_path: Path) -> None:
     (priv / "JUDGE.json").write_text(json.dumps({"task": "darvin", "darvin": {
         "slug": "ppt322", "metric": target["metric"],
     }}))
+    handoff = mgr.darvin_output_root / (run_id + ".meta") / "attempt" / "tree_next_handoff.json"
+    handoff.parent.mkdir(parents=True)
+    record = {"run_id": run_id, "sealed": True, "tree_next_path": str(tree_path)}
+    handoff.write_text(json.dumps(record))
+    assert not mgr._build_internal_registry()["targets"][target_id]["trees"]
+    handoff.write_text(json.dumps(dict(record, tree_next_sha256=hashlib.sha256(tree).hexdigest())))
     plan, error, code = mgr.preflight(
         {"line": "darvin", "target_id": target_id, "overrides": {
-            "tree_enabled": True, "tree_writeback_enabled": True,
+            "tree_enabled": True, "tree_source_id": run_id, "tree_writeback_enabled": True,
         }},
         machines=fx["machines"], cockpit_available=True,
     )
     assert code == 200 and error is None, error
     startpoint = plan["launch_profile_preview"]["startpoint"]
     assert startpoint["tree_path"] == str(tree_path)
-    assert startpoint["tree_writeback_enabled"] is False
+    assert startpoint["tree_writeback_enabled"] is True and tree_path.read_bytes() == tree
+
+    # A manifest ID can have a distinct slug, but no other alias is implicitly trusted.
+    from board.tree_handoff import discover_published_trees
+    meta = {"run_id": run_id, "publish_authorized": True, "target_id": "darvin:service_alias"}
+    (out / "PUBLISH_META.json").write_text(json.dumps(meta))
+    query = dict(competition="ppt322", gen2_state_dir=mgr.gen2_state_dir,
+                 output_root=mgr.darvin_output_root, line="darvin", expected_metric=target["metric"])
+    assert not discover_published_trees(**query)
+    assert discover_published_trees(**query, expected_target_id=meta["target_id"])[0]["run_id"] == run_id

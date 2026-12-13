@@ -68,7 +68,8 @@ def test_tool_budgets_and_dr_allowlist(tmp_path):
     assert l3["allowed_providers"] == _DR_PROVIDERS
     assert l3["allow_follow_up"] is True
 
-    for provider in _DR_PROVIDERS:
+    assert _preflight(fx, _PPT, dr_allowed_providers=["gemini_chat"])[2] == 400
+    for provider in _DR_PROVIDERS[:-1]:
         pf = _plan(fx, _PPT, dr_default_provider=provider, dr_allowed_providers=[provider], dr_allow_follow_up=False,
                    alt_worker_max_calls=30, dr_max_per_run=50, l1_max_calls_per_run=1000)
         profile = pf["launch_profile_preview"]
@@ -106,25 +107,29 @@ def test_ntl_submission_defaults_accounts_and_parallel_warning(tmp_path):
     contract = fx["task_dir"] / "kaggle_contract.json"
     doc = json.loads(contract.read_text())
     doc.update(platform_submissions_disabled=True, online_submit_allowed=False, enable_platform=False)
+    contract.write_text(json.dumps(doc))
+    assert _preflight(fx, enable_platform=True, submission_accounts=["aodiwang"])[2] == 400
+    doc.update(round_id="ntl-oot15-v2.1", platform_submissions_disabled_reason=
+               "Default online_submit=false for ntl-oot15-v2; requires explicit owner approval before enabling lilac1996.")
     contract.write_text(json.dumps(doc), encoding="utf-8")
     (fx["task_dir"] / "rules.md").write_text("Do not attempt platform writes until explicitly authorized by owner.")
     policy = fx["mgr"].gen2_state_dir / fx["active_run_dir"].name / "LAUNCH_POLICY.json"
     policy.write_text(json.dumps({"submission": {"effective_enabled": True, "accounts": ["aodiwang"]}}))
 
     target = _target(_catalog(fx))
-    assert target["defaults"]["enable_platform"] is True
+    assert target["defaults"]["enable_platform"] is False
     assert target["capabilities"]["platform_submissions_disabled"] is False
-    assert target["defaults"]["submission_accounts"] == ["maqiancheng93"]
+    assert target["defaults"]["submission_accounts"] == []
     assert [a["account"] for a in target["account_pool"] if a["enabled"]] == [
         "aodiwang", "maqiancheng93", "lilac1996", "zhitaoz",
     ]
     assert target["account_pool"][0]["active_runs"] == [fx["active_run_dir"].name]
     default = _plan(fx)
-    assert default["launch_profile_preview"]["submission"]["accounts"] == ["maqiancheng93"]
-    assert default["launch_profile_preview"]["submission"]["enabled"] is True
+    assert default["launch_profile_preview"]["submission"]["accounts"] == []
+    assert default["launch_profile_preview"]["submission"]["enabled"] is False
     assert "parallel_submission_account" not in _checks(default)
 
-    selected = _plan(fx, submission_accounts=["lilac1996", "aodiwang"])
+    selected = _plan(fx, enable_platform=True, submission_accounts=["lilac1996", "aodiwang"])
     assert selected["launch_profile_preview"]["submission"]["accounts"] == ["lilac1996", "aodiwang"]
     warn = _checks(selected)["parallel_submission_account"]
     assert warn["status"] == "warn" and "aodiwang" in warn["detail"] and fx["active_run_dir"].name in warn["detail"]
@@ -133,7 +138,7 @@ def test_ntl_submission_defaults_accounts_and_parallel_warning(tmp_path):
         sub = _plan(fx, **overrides)["launch_profile_preview"]["submission"]
         assert sub["enabled"] is False and sub["accounts"] == []
 
-    denied = _plan(fx, submission_accounts=["zhitaoz"])
+    denied = _plan(fx, enable_platform=True, submission_accounts=["zhitaoz"])
     assert denied["can_start"] is False and _checks(denied)["main_account_guard"]["status"] == "fail"
 
 
@@ -160,16 +165,17 @@ def test_warm_brief_defaults_and_parallel_readonly_paths(tmp_path):
     brief("gen2-ntl-blocked", 1796800000, {"status": "blocked", "lockbox_score": 0.99})
     target = _target(_catalog(fx))
     briefs = target["dev_briefs"]
-    assert target["defaults"]["dev_brief_id"] == briefs[0]["id"]
+    assert target["defaults"]["dev_brief_id"] == "none"
+    assert _plan(fx)["launch_profile_preview"]["startpoint"]["dev_brief_next_path"] is None
     assert [Path(b["source_label"]).parts[0] for b in briefs] == [newest.parents[1].name, "gen2-ntl-tied", older.parents[1].name]
     assert "锁箱分 0.81" in briefs[0]["label"] and " UTC" in briefs[0]["label"] and " B" in briefs[0]["label"]
     assert "保留原 T0" in briefs[-1]["label"] and "T0 Dev 分 0.93" in briefs[-1]["label"]
 
-    plans = [_plan(fx, worker="gpu03", gpu_indices=str(gpu)) for gpu in (5, 6)]
+    plans = [_plan(fx, dev_brief_id=briefs[0]["id"], worker="gpu03", gpu_indices=str(gpu)) for gpu in (5, 6)]
     profiles = [pf["launch_profile_preview"] for pf in plans]
     assert profiles[0]["run_dir"] != profiles[1]["run_dir"]
     assert all(lp["startpoint"]["dev_brief_next_path"] == str(newest) for lp in profiles)
-    assert all(pf["can_start"] and pf["tree_writeback_auto_downgraded"] for pf in plans)
+    assert all(pf["can_start"] and not pf["tree_writeback_auto_downgraded"] for pf in plans)
     assert all(_checks(pf)["readonly_history_parallel"]["status"] == "pass" for pf in plans)
     assert _plan(fx, dev_brief_id=briefs[-1]["id"])["launch_profile_preview"]["startpoint"]["dev_brief_next_path"] == str(older)
 
@@ -181,7 +187,7 @@ def test_asset_and_batch_profile_controls_and_inactive_parameters(tmp_path):
     fx = _build_fixture_env(tmp_path)
     inactive = _plan(fx)
     lp = inactive["launch_profile_preview"]
-    assert lp["asset_controls"] == {"automatic_enabled": True, "allow_remote_fetch": True}
+    assert lp["asset_controls"] == {"automatic_enabled": False, "allow_remote_fetch": False}
     assert lp["batch_llm"] == {
         "enabled": False, "endpoint_url": "http://172.28.4.3:4000/v1/chat/completions",
         "model": "qwen4-35b-a3b", "api_key_file": "", "max_requests_per_run": 500,
@@ -200,14 +206,13 @@ def test_asset_and_batch_profile_controls_and_inactive_parameters(tmp_path):
     assert manual["launch_profile_preview"]["asset_controls"]["automatic_enabled"] is False
     assert "asset_allow_remote_fetch" not in {p["key"] for p in manual["resolved_params"]}
 
-    for target in (_NTL, _PPT):
-        enabled = _plan(fx, target, batch_llm_enabled=True, batch_llm_max_requests=50000, batch_llm_max_cost_usd=0.1)
-        lp = enabled["launch_profile_preview"]
-        assert ("asset_controls" in lp) == (target == _NTL)
-        assert lp["batch_llm"]["enabled"] is True and lp["batch_llm"]["api_key_file"] == ""
-        assert lp["batch_llm"]["max_requests_per_run"] == 50000
-        assert lp["batch_llm"]["max_cost_usd"] == 0.1
-        assert _BATCH_PARAMS <= {p["key"] for p in enabled["resolved_params"]}
+    enabled = _plan(fx, _NTL, batch_llm_enabled=True, batch_llm_max_requests=50000, batch_llm_max_cost_usd=0.1)
+    lp = enabled["launch_profile_preview"]
+    assert "asset_controls" in lp
+    assert lp["batch_llm"]["enabled"] is True and lp["batch_llm"]["api_key_file"] == ""
+    assert lp["batch_llm"]["max_requests_per_run"] == 50000
+    assert lp["batch_llm"]["max_cost_usd"] == 0.1
+    assert _BATCH_PARAMS <= {p["key"] for p in enabled["resolved_params"]}
 
     assert _preflight(fx, batch_llm_max_requests=50001)[2] == 400
     assert _preflight(fx, batch_llm_max_cost_usd=0.01)[2] == 400
@@ -216,11 +221,12 @@ def test_asset_and_batch_profile_controls_and_inactive_parameters(tmp_path):
 def test_darvin_serializes_a_runner_payload_without_dropping_an_enabled_batch_request(tmp_path):
     fx = _build_fixture_env(tmp_path)
     disabled = _plan(fx, _PPT)["launch_profile_preview"]
-    assert disabled["batch_llm"]["enabled"] is False
+    assert "batch_llm" not in disabled
     wire = _host_profile_payload(disabled)
     assert "network" not in wire and "batch_llm" not in wire
     assert wire["network_research"] == disabled["network"]
-    enabled = _plan(fx, _PPT, batch_llm_enabled=True)["launch_profile_preview"]
+    assert _preflight(fx, _PPT, batch_llm_enabled=True)[2] == 400
+    enabled = dict(disabled, batch_llm={"enabled": True})
     assert _host_profile_payload(enabled)["batch_llm"] == enabled["batch_llm"]
 
 
@@ -261,9 +267,9 @@ const toggleParam = (key, checked) =>
 const toggleProvider = (key, checked) => change({ "data-ln-toggle-dr-provider": key }, { checked });
 
 handlers.rerender();
-assert.match(html, /data-ln-input="enable_platform"[^>]*checked/);
+assert.doesNotMatch(html, /data-ln-input="enable_platform"[^>]*checked/);
 assert.match(html, /data-ln-input="alt_worker_enabled"[^>]*checked/);
-assert.match(html, /data-ln-toggle-acct="aodiwang"[^>]*checked/);
+assert.doesNotMatch(html, /data-ln-toggle-acct="aodiwang"[^>]*checked/);
 assert.match(html, /data-ln-toggle-acct="zhitaoz"/);
 assert.match(html, /ChatGPT 6 Pro 纯长思考 · 不联网/);
 assert.match(html, /Gemini 4 Neon 高思考纯对话 · 不联网 · 零删除保护/);

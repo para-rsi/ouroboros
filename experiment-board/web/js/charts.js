@@ -1,4 +1,4 @@
-import { escapeHtml, fmtEpoch, fmtScore } from "./format.js?v=20261209a";
+import { escapeHtml, fmtEpoch, fmtScore } from "./format.js?v=20261213-336-337";
 
 function isLouieTheme() {
   return typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "louielouie";

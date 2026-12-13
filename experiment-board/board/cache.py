@@ -1052,6 +1052,8 @@ class BoardStateStore:
         default_skills: Optional[bool] = None,
         tree_enabled: Optional[bool] = None,
         dev_brief_id: Optional[str] = None,
+        tree_source_id: Optional[str] = None,
+        isolate_cache: Optional[bool] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         now = self._clock()
         with self._lock:
@@ -1065,6 +1067,8 @@ class BoardStateStore:
             default_skills=default_skills,
             tree_enabled=tree_enabled,
             dev_brief_id=dev_brief_id,
+            tree_source_id=tree_source_id,
+            isolate_cache=isolate_cache,
         )
 
     def get_launcher_bundle_file(
@@ -1077,6 +1081,8 @@ class BoardStateStore:
         default_skills: Optional[bool] = None,
         tree_enabled: Optional[bool] = None,
         dev_brief_id: Optional[str] = None,
+        tree_source_id: Optional[str] = None,
+        isolate_cache: Optional[bool] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         now = self._clock()
         with self._lock:
@@ -1092,6 +1098,8 @@ class BoardStateStore:
             default_skills=default_skills,
             tree_enabled=tree_enabled,
             dev_brief_id=dev_brief_id,
+            tree_source_id=tree_source_id,
+            isolate_cache=isolate_cache,
         )
 
     def preflight_launcher(self, payload: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:

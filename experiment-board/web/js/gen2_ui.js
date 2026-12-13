@@ -1,3 +1,4 @@
+import { experimentLink } from "./experiments.js?v=20261213-336-337";
 import {
   escapeHtml,
   fmtCompactScore,
@@ -10,7 +11,7 @@ import {
   fmtTokens,
   renderMarkdownSafe,
   shortComp,
-} from "./format.js?v=20261209a";
+} from "./format.js?v=20261213-336-337";
 
 function aiHealthTone(health) {
   const h = String(health || "").toLowerCase();
@@ -480,6 +481,7 @@ export function renderGen2RunsSection(
           <div class="g2-id">
             <span class="g2-phase mono ${isLive ? "is-live" : r.effective_status === "crashed" ? "is-crit" : ""}">${isLive ? '<i class="live-mini-dot"></i>' : ""}${escapeHtml(r.phase)}</span>
             <strong class="g2-run-id mono">${escapeHtml(r.run_id)}</strong>
+            ${experimentLink(r, runLine)}
             <span class="g2-comp mono">${escapeHtml(shortComp(r.competition))}</span>
             <span class="g2-mode mono">${escapeHtml(r.mode)}</span>
             ${gpuTag ? `<span class="g2-gpu mono">${escapeHtml(gpuTag)}</span>` : ""}

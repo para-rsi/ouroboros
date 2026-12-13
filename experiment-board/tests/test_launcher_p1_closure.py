@@ -298,7 +298,7 @@ def test_p1_5_p1_9_p1_10_p1_11_p2_3_clean_seed_darvin_honest_wrapper_and_on_dema
     assert "/inputs/gen2/dr" not in mounted_w
 
 
-def test_p1_12_atomic_tree_writeback_contested_409_in_start_lock(tmp_path: Path) -> None:
+def test_parallel_publication_uses_separate_run_directories(tmp_path: Path) -> None:
     fx = _build_fixture_env(tmp_path)
     mgr = fx["mgr"]
 
@@ -307,7 +307,7 @@ def test_p1_12_atomic_tree_writeback_contested_409_in_start_lock(tmp_path: Path)
         "line": "kaggle",
         "target_id": "kaggle:name-that-llm",
         "mode": "default",
-        "overrides": {"worker": "gpu03", "gpu_indices": "6", "tree_enabled": True, "tree_writeback_enabled": True},
+        "overrides": {"worker": "gpu03", "gpu_indices": "6", "tree_enabled": False, "tree_writeback_enabled": True},
     }
     pf1, e1, c1 = mgr.preflight(req, machines=fx["machines"], cockpit_available=True)
     pf2, e2, c2 = mgr.preflight(req, machines=fx["machines"], cockpit_available=True)
@@ -319,10 +319,10 @@ def test_p1_12_atomic_tree_writeback_contested_409_in_start_lock(tmp_path: Path)
     s1, se1, sc1 = mgr.start_run({"plan_id": pf1["plan_id"], "plan_hash": pf1["plan_hash"], "allow_warnings": True})
     assert sc1 == 200 and se1 is None and s1 is not None
 
-    # Second start racing with first MUST fail 409 tree_writeback_contested under atomic lock!
+    # A separate run writes its own tree under a different output path.
     s2, se2, sc2 = mgr.start_run({"plan_id": pf2["plan_id"], "plan_hash": pf2["plan_hash"], "allow_warnings": True})
-    assert sc2 == 409 and se2 == "tree_writeback_contested"
-    assert s2 is not None and pf1["run_id_preview"] in (s2.get("conflicting_run_ids") or [])
+    assert sc2 == 200 and se2 is None and s2 is not None
+    assert s2["run_dir"] != s1["run_dir"]
 
 
 def test_p1_13_p2_4_p2_5_post_run_hook_strict_classification_templates_and_alerts(tmp_path: Path) -> None:
