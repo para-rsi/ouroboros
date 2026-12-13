@@ -36,6 +36,10 @@ _NON_RETRYABLE_ERROR_CODES = frozenset({
     "alt_worker_endpoint_forbidden",
     "alt_worker_quota_low",
     "alt_worker_insufficient_credits",
+    "subagent_fallback_quota_low",
+    "subagent_fallback_insufficient_credits",
+    "subagent_fallback_unauthorized",
+    "subagent_fallback_same_route",
     "budget_exhausted",
     "auth_hard_error",
     "route_mismatch",
@@ -48,6 +52,23 @@ _PERMANENT_SSE_ERROR_RE = re.compile(
     r'not_found_error|request_too_large|billing_error|unsupported_value|context_length_exceeded)"',
     re.IGNORECASE,
 )
+_EXPLICIT_UPSTREAM_QUOTA_EXHAUSTED_RE = re.compile(
+    r"(?:insufficient_quota|insufficient_credits|budget\s+has\s+been\s+exceeded|"
+    r"exceeded\s+your\s+current\s+quota|credit\s+balance\s+is\s+too\s+low|"
+    r"quota_exceeded|out\s+of\s+credits)",
+    re.IGNORECASE,
+)
+
+
+def _primary_fallback_trigger(status: int, summary: str | None) -> str | None:
+    """Return a sanitized failover reason ONLY for primary HTTP 401 or explicit upstream quota exhaustion."""
+    if status == 401:
+        return "primary_http_401"
+    if status == 402:
+        return "primary_http_402"
+    if status in (400, 403, 429) and summary and _EXPLICIT_UPSTREAM_QUOTA_EXHAUSTED_RE.search(summary):
+        return f"primary_quota_exhausted_http_{status}"
+    return None
 _SSE_FRAME_SEP = re.compile(rb"(?:\r\n|\n)(?:\r\n|\n)")
 SAFE_RATE_LIMIT_HEADERS = (
     "x-ratelimit-limit-requests",
@@ -359,6 +380,12 @@ def read_single_line_key_file(path) -> str:
     return key
 
 
+class _QuotaProbeHTTPError(OSError):
+    def __init__(self, status: int):
+        self.status = int(status)
+        super().__init__(f"quota probe returned HTTP {self.status}")
+
+
 def probe_phanthy_quota(quota_url: str, key: str, *, timeout: float = 3.0) -> dict:
     """Direct local HTTP GET to Phanthy /v1/quota (bypasses all HTTP_PROXY/HTTPS_PROXY env vars)."""
     parsed = urlsplit(quota_url)
@@ -375,7 +402,7 @@ def probe_phanthy_quota(quota_url: str, key: str, *, timeout: float = 3.0) -> di
         )
         with conn.getresponse() as resp:
             if resp.status != 200:
-                raise OSError(f"quota probe returned HTTP {resp.status}")
+                raise _QuotaProbeHTTPError(resp.status)
             raw = resp.read(65536)
     finally:
         conn.close()
@@ -392,6 +419,63 @@ def probe_phanthy_quota(quota_url: str, key: str, *, timeout: float = 3.0) -> di
     elif isinstance(doc.get("remaining_credits"), (int, float)):
         total_remaining = int(doc["remaining_credits"])
     return {"total_remaining_credits": total_remaining, "pools": pools}
+
+
+def _transport_origin_key(transport) -> tuple[str, str, int] | None:
+    if transport is None:
+        return None
+    if isinstance(transport, SocketTransport):
+        return ("unix", str(Path(transport.path).resolve(strict=False)), 0)
+    parsed = getattr(transport, "url", None)
+    if parsed is None:
+        raw_origin = getattr(transport, "origin", None)
+        if isinstance(raw_origin, str) and raw_origin.strip():
+            with suppress(ValueError):
+                parsed = urlsplit(raw_origin.strip())
+    if parsed is not None and getattr(parsed, "scheme", None) and getattr(parsed, "hostname", None):
+        scheme = str(parsed.scheme).lower()
+        host = str(parsed.hostname).lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
+        return (scheme, host, int(port))
+    return None
+
+
+def is_same_transport_route(primary, fallback) -> bool:
+    """Return True if two transports point to the same upstream endpoint/object."""
+    if primary is None or fallback is None:
+        return False
+    if primary is fallback:
+        return True
+    left = _transport_origin_key(primary)
+    right = _transport_origin_key(fallback)
+    return left is not None and right is not None and left == right
+
+
+def _rewrite_request_model_body(body: bytes, target_model: str) -> bytes:
+    """Rewrite only the top-level JSON model ID while preserving all other request fields."""
+    try:
+        doc = json.loads(body)
+    except (ValueError, TypeError):
+        raise RelayError("invalid_budget_request") from None
+    if not isinstance(doc, dict):
+        raise RelayError("invalid_budget_request")
+    doc["model"] = target_model
+    return json.dumps(doc, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class GatewayAuthFallback:
+    """Independent authorized fallback gateway route activated strictly on pre-output primary 401."""
+    transport: object
+    service_label: str = "phanthy_local_api"
+    upstream_model: str | None = None
+    pricing: Pricing | None = None
+    account: str | None = None
+    endpoint: str | None = None
+    max_concurrent_calls: int | None = None
+    min_remaining_total_credits: int | None = None
+    quota_probe_url: str | None = None
+    quota_probe_fn: object | None = None
 
 
 @dataclass(frozen=True)
@@ -412,6 +496,9 @@ class ModelGatewayRoute:
     is_alt_worker: bool = False
     director_token: str | None = None
     max_transient_refunds: int | None = None
+    service_label: str | None = None
+    auth_fallback: GatewayAuthFallback | None = None
+    auth_fallback_error: str | None = None
 
 
 def _extract_alt_session_id(headers) -> str | None:
@@ -632,7 +719,14 @@ class RelayHandler(BaseHTTPRequestHandler):
         is_subagent_gateway = False
         gw_route: ModelGatewayRoute | None = None
         acquired_route_slot = False
+        acquired_fallback_slot = False
         alt_session_id: str | None = None
+        using_auth_fallback = False
+        auth_fallback_attempted = False
+        auth_fallback_reason: str | None = None
+        upstream_service: str | None = None
+        primary_upstream_status: int | None = None
+        primary_upstream_error_detail: str | None = None
         try:
             sizes = self.headers.get_all("Content-Length", [])
             if len(sizes) != 1 or self.headers.get("Transfer-Encoding"):
@@ -674,26 +768,80 @@ class RelayHandler(BaseHTTPRequestHandler):
                     and endpoint != "/v1/responses"
                 ):
                     raise RelayError("route_mismatch", 409, route_mismatch_reason="endpoint_mismatch")
-            for attempt in range(self.server.retries + 1):
-                attempts = attempt + 1
+            if (
+                gw_route is not None
+                and not gw_route.is_alt_worker
+                and gw_route.auth_fallback is not None
+                and requested_model
+                and self.server.is_primary_auth_disabled(requested_model)
+            ):
+                using_auth_fallback = True
+                auth_fallback_attempted = True
+                auth_fallback_reason = "primary_auth_disabled_cached"
+            retry_attempt = 0
+            while True:
+                attempt = retry_attempt
+                attempts += 1
                 upstream_status = None
                 upstream_error_detail = None
-                route, account, subscription, pricing, route_endpoint = self.server.route(requested_model)
-                used_subscription = bool(subscription)
-                route_key = (
-                    f"gateway:{requested_model}"
-                    if is_subagent_gateway
-                    else ("subscription" if subscription else "gateway")
+                effective_non_terminal = non_terminal_route or using_auth_fallback
+                unavail_code = (
+                    "subagent_fallback_unavailable"
+                    if using_auth_fallback
+                    else ("alt_worker_unavailable" if non_terminal_route else "upstream_disconnected")
                 )
-                if (route_endpoint and endpoint != route_endpoint) or (subscription and endpoint != "/v1/responses"):
-                    raise RelayError("route_mismatch", 409, route_mismatch_reason="endpoint_mismatch")
-                safe_body, maximum, input_cap, output_cap = pricing.prepare(body, endpoint,
-                                                                          uncapped_provider=subscription)
-                accepted_upstream = (
-                    {requested_model, *pricing.accepted_models, *default_accepted_upstream_models(requested_model)}
-                    if requested_model
-                    else set(pricing.allowed_upstream_models)
-                )
+                if using_auth_fallback:
+                    fb = gw_route.auth_fallback if gw_route is not None else None
+                    if fb is None or is_same_transport_route(gw_route.transport, fb.transport):
+                        raise RelayError("subagent_fallback_same_route", 401, terminal=False)
+                    upstream_service = fb.service_label
+                    if not acquired_fallback_slot and requested_model:
+                        self.server.acquire_fallback_slot(requested_model, fb)
+                        acquired_fallback_slot = True
+                    route = fb.transport
+                    account = fb.account
+                    subscription = False
+                    pricing = fb.pricing
+                    route_endpoint = fb.endpoint or gw_route.endpoint or self.server.endpoint
+                    used_subscription = False
+                    route_key = f"gateway_fallback:{requested_model}"
+                    if route_endpoint and endpoint != route_endpoint:
+                        raise RelayError("route_mismatch", 409, terminal=False, route_mismatch_reason="endpoint_mismatch")
+                    req_body = (
+                        _rewrite_request_model_body(body, fb.upstream_model)
+                        if fb.upstream_model and fb.upstream_model != requested_model
+                        else body
+                    )
+                    safe_body, maximum, input_cap, output_cap = pricing.prepare(
+                        req_body, endpoint, uncapped_provider=False
+                    )
+                    accepted_upstream = (
+                        {fb.upstream_model}
+                        if fb.upstream_model
+                        else (
+                            {requested_model, *pricing.accepted_models, *default_accepted_upstream_models(requested_model)}
+                            if requested_model
+                            else set(pricing.allowed_upstream_models)
+                        )
+                    )
+                else:
+                    route, account, subscription, pricing, route_endpoint = self.server.route(requested_model)
+                    upstream_service = gw_route.service_label if (gw_route is not None and gw_route.service_label) else None
+                    used_subscription = bool(subscription)
+                    route_key = (
+                        f"gateway:{requested_model}"
+                        if is_subagent_gateway
+                        else ("subscription" if subscription else "gateway")
+                    )
+                    if (route_endpoint and endpoint != route_endpoint) or (subscription and endpoint != "/v1/responses"):
+                        raise RelayError("route_mismatch", 409, route_mismatch_reason="endpoint_mismatch")
+                    safe_body, maximum, input_cap, output_cap = pricing.prepare(body, endpoint,
+                                                                              uncapped_provider=subscription)
+                    accepted_upstream = (
+                        {requested_model, *pricing.accepted_models, *default_accepted_upstream_models(requested_model)}
+                        if requested_model
+                        else set(pricing.allowed_upstream_models)
+                    )
                 ticket = self.server.budget.reserve(maximum, account)
                 actual = None
                 charged_attempt = False
@@ -709,7 +857,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                     if left <= 0:
                         actual = 0
                         raise RelayError("budget_exhausted", 429, terminal=True)
-                    if gw_route is not None and requested_model:
+                    if using_auth_fallback and gw_route is not None and gw_route.auth_fallback is not None:
+                        try:
+                            self.server.check_fallback_quota(gw_route.auth_fallback)
+                        except RelayError:
+                            actual = 0
+                            raise
+                    elif gw_route is not None and requested_model:
                         try:
                             charged_attempt = self.server.charge_upstream_attempt(
                                 requested_model,
@@ -725,28 +879,92 @@ class RelayHandler(BaseHTTPRequestHandler):
                         hdrs = _extract_safe_rate_headers(response)
                         if hdrs:
                             rate_headers.update(hdrs)
-                        if status == 402 and non_terminal_route:
+                        prefetched_summary: str | None = None
+                        summary_prefetched = False
+                        can_retry_auth = bool(
+                            subscription or callable(getattr(route, "reload_credentials", None))
+                        )
+                        if (
+                            status in (400, 401, 402, 403, 429)
+                            and not can_retry_auth
+                            and gw_route is not None
+                            and not gw_route.is_alt_worker
+                            and not using_auth_fallback
+                            and not auth_fallback_attempted
+                            and not started
+                            and wire_bytes == 0
+                            and not observed.generated_output
+                            and not any(observed.usage.values())
+                            and (gw_route.auth_fallback is not None or gw_route.auth_fallback_error)
+                        ):
+                            prefetched_summary = _extract_safe_error_summary(response, self.server._secret_keys())
+                            summary_prefetched = True
+                            trigger_reason = _primary_fallback_trigger(status, prefetched_summary)
+                            if trigger_reason is not None:
+                                actual = 0
+                                upstream_status = status
+                                detail = (
+                                    f"http_{status}: {prefetched_summary}"
+                                    if prefetched_summary
+                                    else f"http_{status}"
+                                )
+                                if gw_route.auth_fallback is not None:
+                                    primary_upstream_status = status
+                                    primary_upstream_error_detail = detail
+                                    if requested_model:
+                                        self.server.mark_primary_auth_disabled(
+                                            requested_model, reason=detail
+                                        )
+                                    settle_now(0)
+                                    using_auth_fallback = True
+                                    auth_fallback_attempted = True
+                                    auth_fallback_reason = trigger_reason
+                                    retry_attempt = 0
+                                    observed = StreamUsage(endpoint)
+                                    continue
+                                upstream_error_detail = f"{detail}; auth_fallback_rejected={gw_route.auth_fallback_error}"
+                                should_terminal = self.server.record_auth_exhausted(
+                                    route_key,
+                                    is_subagent_gateway=is_subagent_gateway,
+                                )
+                                raise RelayError(
+                                    gw_route.auth_fallback_error, status, terminal=should_terminal
+                                )
+                        if status == 402 and effective_non_terminal:
                             actual = 0
                             upstream_status = status
-                            summary = _extract_safe_error_summary(response, self.server._secret_keys())
+                            summary = (
+                                prefetched_summary
+                                if summary_prefetched
+                                else _extract_safe_error_summary(response, self.server._secret_keys())
+                            )
                             upstream_error_detail = f"http_402: {summary}" if summary else "http_402"
-                            raise RelayError("alt_worker_insufficient_credits", 402, terminal=False)
+                            code_402 = (
+                                "subagent_fallback_insufficient_credits"
+                                if using_auth_fallback
+                                else "alt_worker_insufficient_credits"
+                            )
+                            raise RelayError(code_402, 402, terminal=False)
                         if status in (401, 403):
                             actual = 0
                             upstream_status = status
-                            summary = _extract_safe_error_summary(response, self.server._secret_keys())
+                            summary = (
+                                prefetched_summary
+                                if summary_prefetched
+                                else _extract_safe_error_summary(response, self.server._secret_keys())
+                            )
                             upstream_error_detail = f"http_{status}: {summary}" if summary else f"http_{status}"
+                            if using_auth_fallback:
+                                raise RelayError("subagent_fallback_unauthorized", status, terminal=False)
                             if non_terminal_route:
                                 raise RelayError("alt_worker_unavailable", status, terminal=False)
-                            can_retry_auth = bool(
-                                subscription or callable(getattr(route, "reload_credentials", None))
-                            )
                             if can_retry_auth:
                                 auth_failures += 1
                                 if auth_failures <= max_auth_retries and attempt < self.server.retries:
                                     settle_now(actual)
                                     if self.retry_auth(route, auth_failures):
                                         observed = StreamUsage(endpoint)
+                                        retry_attempt += 1
                                         continue
                             should_terminal = self.server.record_auth_exhausted(
                                 route_key,
@@ -762,16 +980,24 @@ class RelayHandler(BaseHTTPRequestHandler):
                                     requested_model, gw_route, session_id=alt_session_id
                                 )
                                 charged_attempt = False
-                            if attempt < self.server.retries and self.server.can_retry_route_attempt(
-                                requested_model, gw_route, session_id=alt_session_id
+                            if attempt < self.server.retries and (
+                                using_auth_fallback
+                                or self.server.can_retry_route_attempt(
+                                    requested_model, gw_route, session_id=alt_session_id
+                                )
                             ):
                                 settle_now(actual)
                                 if self.retry(response, subscription, attempt=attempt, transient=False):
                                     observed = StreamUsage(endpoint)
+                                    retry_attempt += 1
                                     continue
                             code = (
-                                "alt_worker_rate_limited" if non_terminal_route
-                                else ("subscription_quota_paused" if subscription else "upstream_rate_limited")
+                                "subagent_fallback_rate_limited"
+                                if using_auth_fallback
+                                else (
+                                    "alt_worker_rate_limited" if non_terminal_route
+                                    else ("subscription_quota_paused" if subscription else "upstream_rate_limited")
+                                )
                             )
                             raise RelayError(code, 429, terminal=False)
                         if status in TRANSIENT_HTTP_STATUSES:
@@ -783,27 +1009,41 @@ class RelayHandler(BaseHTTPRequestHandler):
                                     requested_model, gw_route, session_id=alt_session_id
                                 )
                                 charged_attempt = False
-                            if attempt < self.server.retries and self.server.can_retry_route_attempt(
-                                requested_model, gw_route, session_id=alt_session_id
+                            if attempt < self.server.retries and (
+                                using_auth_fallback
+                                or self.server.can_retry_route_attempt(
+                                    requested_model, gw_route, session_id=alt_session_id
+                                )
                             ):
                                 settle_now(actual)
                                 if self.retry(response, subscription, attempt=attempt, transient=True):
                                     observed = StreamUsage(endpoint)
+                                    retry_attempt += 1
                                     continue
                             raise RelayError(
-                                "alt_worker_unavailable" if non_terminal_route else "gateway_rejected",
-                                503 if non_terminal_route else 502,
+                                "subagent_fallback_unavailable"
+                                if using_auth_fallback
+                                else ("alt_worker_unavailable" if non_terminal_route else "gateway_rejected"),
+                                503 if effective_non_terminal else 502,
                                 terminal=False,
                             )
                         ct = (response.getheader("Content-Type") or "").lower()
                         sse_ok = ("text/event-stream" in ct) or (subscription and not ct)
                         if status != 200 or not sse_ok:
                             upstream_status = status
-                            summary = _extract_safe_error_summary(response, self.server._secret_keys())
+                            summary = (
+                                prefetched_summary
+                                if summary_prefetched
+                                else _extract_safe_error_summary(response, self.server._secret_keys())
+                            )
                             if summary:
                                 upstream_error_detail = f"http_{status}: {summary}"
-                            if non_terminal_route:
-                                raise RelayError("alt_worker_unavailable", 503, terminal=False)
+                            if effective_non_terminal:
+                                raise RelayError(
+                                    "subagent_fallback_unavailable" if using_auth_fallback else "alt_worker_unavailable",
+                                    503,
+                                    terminal=False,
+                                )
                             if status in (200, 404, 405, 301, 302, 307, 308):
                                 reason = "upstream_content_type_mismatch" if status == 200 else "upstream_route_status"
                                 raise RelayError("route_mismatch", 502, terminal=True, route_mismatch_reason=reason)
@@ -816,12 +1056,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 observed,
                                 pricing,
                                 accepted_models=accepted_upstream,
-                                non_terminal_route=non_terminal_route,
+                                non_terminal_route=effective_non_terminal,
                                 secret_keys=self.server._secret_keys(),
                                 error_detail=route_error_detail,
+                                unavailable_code=unavail_code,
                             )
                         except RelayError as route_err:
-                            if route_err.code in ("alt_worker_unavailable", "upstream_disconnected"):
+                            if route_err.code in ("alt_worker_unavailable", "subagent_fallback_unavailable", "upstream_disconnected"):
                                 actual = _settle_prestart_cost(observed, pricing, subscription, input_cap, output_cap)
                                 if actual and not subscription:
                                     settled_usd += actual / 1_000_000
@@ -838,16 +1079,20 @@ class RelayHandler(BaseHTTPRequestHandler):
                                     )
                                     charged_attempt = False
                                 if (not permanent_sse and attempt < self.server.retries
-                                        and self.server.can_retry_route_attempt(
-                                            requested_model, gw_route, session_id=alt_session_id
+                                        and (
+                                            using_auth_fallback
+                                            or self.server.can_retry_route_attempt(
+                                                requested_model, gw_route, session_id=alt_session_id
+                                            )
                                         )):
                                     settle_now(actual)
                                     if self.retry(None, subscription, attempt=attempt, transient=True):
                                         observed = StreamUsage(endpoint)
+                                        retry_attempt += 1
                                         continue
                             raise
                         if observed.has_model_mismatch(accepted_upstream):
-                            raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                            raise RelayError("route_mismatch", 409, terminal=not effective_non_terminal,
                                              route_mismatch_reason="model_mismatch")
                         self.server.record_auth_success(route_key)
                         upstream_bytes_read = len(prefix)
@@ -873,7 +1118,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 scan_pos = match.end()
                                 if held_frames or _is_terminal_sse_frame(frame_raw, endpoint):
                                     if held_bytes + len(frame_raw) > MAX_ROUTE_PREFIX:
-                                        raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                        raise RelayError("route_mismatch", 409, terminal=not effective_non_terminal,
                                                          route_mismatch_reason="terminal_frames_too_large")
                                     held_frames.append(frame_raw)
                                     held_bytes += len(frame_raw)
@@ -892,7 +1137,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 upstream_bytes_read += len(data)
                                 observed.feed(data)
                                 if observed.has_model_mismatch(accepted_upstream):
-                                    raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                    raise RelayError("route_mismatch", 409, terminal=not effective_non_terminal,
                                                      route_mismatch_reason="model_mismatch")
                                 pending_buf.extend(data)
                                 process_pending_frames()
@@ -909,7 +1154,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                         report = observed.receipt(False, http_complete=http_complete)
                         usage = report["usage"] or {}
                         if observed.usage_invalid:
-                            raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                            raise RelayError("route_mismatch", 409, terminal=not effective_non_terminal,
                                              route_mismatch_reason="usage_invalid")
                         if report["stream_complete"] and {"input_tokens", "output_tokens"} <= usage.keys():
                             inputs, outputs = usage["input_tokens"], usage["output_tokens"]
@@ -919,12 +1164,12 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 any(type(v) is not int or v < 0 for v in (inputs, outputs, cache, writes))
                                 or cache + writes > inputs
                             ):
-                                raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                raise RelayError("route_mismatch", 409, terminal=not effective_non_terminal,
                                                  route_mismatch_reason="usage_invalid")
                             if inputs > pricing.context_window or outputs > pricing.context_window:
                                 reason = ("input_context_window_exceeded" if inputs > pricing.context_window
                                           else "output_context_window_exceeded")
-                                raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                raise RelayError("route_mismatch", 409, terminal=not effective_non_terminal,
                                                  route_mismatch_reason=reason)
                             computed_actual = 0 if subscription else pricing.price(inputs, outputs, cache, writes)
                             if computed_actual > maximum:
@@ -934,7 +1179,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                                     reason = "output_cap_exceeded_over_budget"
                                 else:
                                     reason = "usage_exceeds_reservation"
-                                raise RelayError("route_mismatch", 409, terminal=not non_terminal_route,
+                                raise RelayError("route_mismatch", 409, terminal=not effective_non_terminal,
                                                  route_mismatch_reason=reason)
                             if inputs > input_cap or outputs > output_cap:
                                 token_limit_exceeded_info = {
@@ -960,8 +1205,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                                     wire_bytes += len(hframe)
                         elif not started:
                             raise RelayError(
-                                "alt_worker_unavailable" if non_terminal_route else "upstream_disconnected",
-                                503 if non_terminal_route else 502,
+                                unavail_code,
+                                503 if effective_non_terminal else 502,
                                 terminal=False,
                             )
                         return
@@ -977,6 +1222,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                         settle_now(actual)
                         if self.retry_auth(route, auth_failures):
                             observed = StreamUsage(endpoint)
+                            retry_attempt += 1
                             continue
                     should_terminal = self.server.record_auth_exhausted(
                         route_key,
@@ -997,27 +1243,31 @@ class RelayHandler(BaseHTTPRequestHandler):
                             )
                             charged_attempt = False
                     if (started or attempt >= self.server.retries
-                            or not self.server.can_retry_route_attempt(
-                                requested_model, gw_route, session_id=alt_session_id
+                            or (
+                                not using_auth_fallback
+                                and not self.server.can_retry_route_attempt(
+                                    requested_model, gw_route, session_id=alt_session_id
+                                )
                             )):
                         raise RelayError(
-                            "alt_worker_unavailable" if non_terminal_route else "upstream_disconnected",
-                            503 if non_terminal_route else 502,
+                            unavail_code,
+                            503 if effective_non_terminal else 502,
                             terminal=False,
                         ) from None
                     settle_now(actual)
                     if not self.retry(None, subscription, attempt=attempt, transient=True):
                         raise RelayError(
-                            "alt_worker_unavailable" if non_terminal_route else "upstream_disconnected",
-                            503 if non_terminal_route else 502,
+                            unavail_code,
+                            503 if effective_non_terminal else 502,
                             terminal=False,
                         ) from None
                     observed = StreamUsage(endpoint)
+                    retry_attempt += 1
                 finally:
                     settle_now(actual)
         except (ValueError, OSError, client.HTTPException) as failure:
             error = failure if isinstance(failure, RelayError) else RelayError("model_request_unavailable", 502)
-            if gw_route and (gw_route.non_terminal_on_failure or gw_route.is_alt_worker) and error.code != "budget_exhausted":
+            if ((gw_route and (gw_route.non_terminal_on_failure or gw_route.is_alt_worker)) or using_auth_fallback) and error.code != "budget_exhausted":
                 error = RelayError(error.code, error.status, route_mismatch_reason=error.route_mismatch_reason)
             if error.terminal:
                 self.server.budget.terminal(error.code)
@@ -1025,6 +1275,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                 status = error.status
                 self.failure(error)
         finally:
+            if acquired_fallback_slot and requested_model:
+                self.server.release_fallback_slot(requested_model)
             if acquired_route_slot and requested_model:
                 self.server.release_route_slot(requested_model)
             mode = "subscription" if used_subscription else "gateway"
@@ -1033,6 +1285,16 @@ class RelayHandler(BaseHTTPRequestHandler):
                            request_bytes=len(body), response_bytes=wire_bytes, attempts=attempts,
                            upstream_mode=mode, requested_model=requested_model, usd_cost=round(settled_usd, 6),
                            error=error.code if error else None, **observed.receipt(False))
+            if upstream_service is not None:
+                log_row["upstream_service"] = upstream_service
+            if using_auth_fallback:
+                log_row["auth_fallback_used"] = True
+                if auth_fallback_reason is not None:
+                    log_row["auth_fallback_reason"] = auth_fallback_reason
+            if primary_upstream_status is not None:
+                log_row["primary_upstream_status"] = primary_upstream_status
+            if primary_upstream_error_detail is not None:
+                log_row["primary_upstream_error_detail"] = primary_upstream_error_detail
             if upstream_status is not None and error is not None:
                 log_row["upstream_status"] = upstream_status
             if upstream_error_detail is not None and error is not None:
@@ -1086,6 +1348,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         non_terminal_route=False,
         secret_keys=(),
         error_detail=None,
+        unavailable_code=None,
     ):
         prefix = bytearray()
         accepted = set(accepted_models) if accepted_models is not None else set(pricing.allowed_upstream_models)
@@ -1136,7 +1399,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             else:
                 error_detail.append("http_200_no_model_in_sse")
         if non_terminal_route:
-            raise RelayError("alt_worker_unavailable", 503, terminal=False)
+            raise RelayError(unavailable_code or "alt_worker_unavailable", 503, terminal=False)
         raise RelayError("upstream_disconnected", 502, terminal=False)
 
 
@@ -1165,6 +1428,9 @@ class ModelRelay(ThreadingUnixStreamServer):
                 "is_alt_worker": bool(spec.is_alt_worker),
                 "director_token": spec.director_token,
                 "max_transient_refunds": spec.max_transient_refunds,
+                "service_label": spec.service_label,
+                "auth_fallback": spec.auth_fallback,
+                "auth_fallback_error": spec.auth_fallback_error,
             }
         elif isinstance(spec, tuple) and 1 <= len(spec) <= 4:
             padded = (*spec, None, None, None)[:4]
@@ -1190,6 +1456,64 @@ class ModelRelay(ThreadingUnixStreamServer):
             raise ValueError(f"routed gateway account {resolved_account!r} is not registered in budget")
         if route_endpoint is not None and route_endpoint not in OUTPUT_FIELDS:
             raise ValueError(f"unsupported routed gateway endpoint: {route_endpoint!r}")
+        raw_fb = extra_route_kwargs.get("auth_fallback")
+        if raw_fb is not None:
+            if not isinstance(raw_fb, GatewayAuthFallback):
+                raise ValueError("auth_fallback must be a GatewayAuthFallback instance")
+            if raw_fb.transport is None:
+                raise ValueError("auth_fallback requires a transport")
+            if isinstance(raw_fb.transport, GatewayTransport) and not raw_fb.transport.key:
+                raise ValueError("auth_fallback_unauthorized: fallback gateway requires an authorization key")
+            if is_same_transport_route(transport, raw_fb.transport):
+                raise ValueError("auth_fallback_same_route: fallback route must be distinct from primary gateway")
+            fb_endpoint = raw_fb.endpoint or route_endpoint
+            if fb_endpoint is not None and fb_endpoint not in OUTPUT_FIELDS:
+                raise ValueError(f"unsupported auth_fallback endpoint: {fb_endpoint!r}")
+            if route_endpoint is not None and fb_endpoint is not None and fb_endpoint != route_endpoint:
+                raise ValueError("auth_fallback endpoint must match primary route endpoint")
+            fb_model = raw_fb.upstream_model
+            if fb_model is not None and (not isinstance(fb_model, str) or not fb_model.strip()):
+                raise ValueError("auth_fallback.upstream_model must be a non-empty string or None")
+            fb_pricing = raw_fb.pricing
+            if isinstance(fb_pricing, dict):
+                fb_pricing = Pricing(**fb_pricing)
+            elif fb_pricing is not None and not isinstance(fb_pricing, Pricing):
+                raise ValueError("auth_fallback pricing must be a Pricing instance or mapping")
+            if fb_pricing is None:
+                fb_pricing = pricing
+                if fb_model and fb_model not in fb_pricing.allowed_request_models:
+                    fb_pricing = dc_replace(
+                        fb_pricing,
+                        allowed_models=(*fb_pricing.allowed_models, fb_model),
+                        accepted_models=tuple(dict.fromkeys((*fb_pricing.accepted_models, fb_model))),
+                    )
+            else:
+                expected_fb_model = fb_model or model_id
+                if expected_fb_model not in fb_pricing.allowed_request_models:
+                    raise ValueError(f"auth_fallback pricing does not allow model {expected_fb_model!r}")
+            fb_account = raw_fb.account or resolved_account
+            if fb_account not in budget.account_limit:
+                raise ValueError(f"auth_fallback account {fb_account!r} is not registered in budget")
+            if raw_fb.max_concurrent_calls is not None and (
+                type(raw_fb.max_concurrent_calls) is not int or raw_fb.max_concurrent_calls < 1
+            ):
+                raise ValueError("auth_fallback.max_concurrent_calls must be a positive integer")
+            if raw_fb.min_remaining_total_credits is not None and (
+                type(raw_fb.min_remaining_total_credits) is not int or raw_fb.min_remaining_total_credits < 0
+            ):
+                raise ValueError("auth_fallback.min_remaining_total_credits must be a nonnegative integer")
+            extra_route_kwargs["auth_fallback"] = GatewayAuthFallback(
+                transport=raw_fb.transport,
+                service_label=str(raw_fb.service_label or "phanthy_local_api"),
+                upstream_model=fb_model.strip() if isinstance(fb_model, str) else None,
+                pricing=fb_pricing,
+                account=fb_account,
+                endpoint=fb_endpoint,
+                max_concurrent_calls=raw_fb.max_concurrent_calls,
+                min_remaining_total_credits=raw_fb.min_remaining_total_credits,
+                quota_probe_url=raw_fb.quota_probe_url,
+                quota_probe_fn=raw_fb.quota_probe_fn,
+            )
         return ModelGatewayRoute(
             transport=transport,
             pricing=pricing,
@@ -1237,6 +1561,8 @@ class ModelRelay(ThreadingUnixStreamServer):
             self.route_state_path
         )
         self._route_in_flight: dict[str, int] = {}
+        self._fallback_in_flight: dict[str, int] = {}
+        self._primary_auth_disabled: dict[str, str] = {}
         self.sleep = sleep
         routes: dict[str, ModelGatewayRoute] = {}
         if model_gateways:
@@ -1553,6 +1879,47 @@ class ModelRelay(ThreadingUnixStreamServer):
             if cur > 0:
                 self._route_in_flight[model_id] = cur - 1
 
+    def is_primary_auth_disabled(self, model_id: str) -> bool:
+        with self.lock:
+            return model_id in self._primary_auth_disabled
+
+    def mark_primary_auth_disabled(self, model_id: str, *, reason: str | None = None) -> None:
+        with self.lock:
+            self._primary_auth_disabled[model_id] = str(reason or "http_401")
+
+    def acquire_fallback_slot(self, model_id: str, fb: GatewayAuthFallback) -> None:
+        with self.lock:
+            in_flight = self._fallback_in_flight.get(model_id, 0)
+            if fb.max_concurrent_calls is not None and in_flight >= int(fb.max_concurrent_calls):
+                raise RelayError("subagent_fallback_concurrency_limit", 429, terminal=False)
+            self._fallback_in_flight[model_id] = in_flight + 1
+
+    def release_fallback_slot(self, model_id: str) -> None:
+        with self.lock:
+            cur = self._fallback_in_flight.get(model_id, 0)
+            if cur > 0:
+                self._fallback_in_flight[model_id] = cur - 1
+
+    def check_fallback_quota(self, fb: GatewayAuthFallback) -> None:
+        if fb.min_remaining_total_credits is None or fb.min_remaining_total_credits <= 0:
+            return
+        probe_info = None
+        try:
+            if callable(fb.quota_probe_fn):
+                probe_info = fb.quota_probe_fn()
+            elif fb.quota_probe_url and getattr(fb.transport, "key", None):
+                probe_info = probe_phanthy_quota(fb.quota_probe_url, fb.transport.key)
+        except _QuotaProbeHTTPError as exc:
+            if exc.status in (401, 403):
+                raise RelayError("subagent_fallback_unauthorized", exc.status, terminal=False) from None
+            raise RelayError("subagent_fallback_unavailable", 503, terminal=False) from None
+        except (OSError, ValueError, client.HTTPException):
+            raise RelayError("subagent_fallback_unavailable", 503, terminal=False) from None
+        if isinstance(probe_info, dict) and probe_info.get("total_remaining_credits") is not None:
+            rem = int(probe_info["total_remaining_credits"])
+            if rem < int(fb.min_remaining_total_credits):
+                raise RelayError("subagent_fallback_quota_low", 402, terminal=False)
+
     def route_call_counts(self) -> dict[str, int]:
         with self.lock:
             return dict(self._route_calls)
@@ -1576,7 +1943,12 @@ class ModelRelay(ThreadingUnixStreamServer):
         return True
 
     def _secret_keys(self) -> tuple[str, ...]:
-        transports = [self.gateway, self.fallback, *(gw.transport for gw in self.model_gateways.values())]
+        transports = [
+            self.gateway,
+            self.fallback,
+            *(gw.transport for gw in self.model_gateways.values()),
+            *(gw.auth_fallback.transport for gw in self.model_gateways.values() if gw.auth_fallback is not None),
+        ]
         secrets_list = [
             transport.key for transport in transports
             if transport is not None and getattr(transport, "key", None)

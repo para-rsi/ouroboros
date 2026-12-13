@@ -108,11 +108,13 @@ from integrations.gen2_thin import turn0_probe
 from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
 from integrations.gen2_thin.model_budget import Pricing, decimal, default_accepted_upstream_models
 from integrations.gen2_thin.model_relay import (
+    GatewayAuthFallback,
     GatewayTransport,
     ModelGatewayRoute,
     ModelRelay,
     RequestBudget,
     SocketTransport,
+    is_same_transport_route,
     read_single_line_key_file,
     serve,
 )
@@ -144,6 +146,16 @@ from integrations.gen2_thin.telemetry_export import default_telemetry_dir
 
 KAGGLE_DEFAULT_ALT_WORKER_MODEL = "claude-opus-5-5"
 assert KAGGLE_DEFAULT_ALT_WORKER_MODEL in ALLOWED_ALT_WORKER_MODELS
+DEFAULT_KAGGLE_SUBAGENT_GATEWAY_ENV = Path("~/.config/rsi-secrets/rsi-lab-kaggle-provider.env")
+KAGGLE_SOL_SUBAGENT_FALLBACK_MODELS = frozenset({
+    "gpt-6.2-sol",
+    "phanrouter-PR-O-6.2-sol",
+})
+KAGGLE_SOL_FALLBACK_UPSTREAM_MODEL = "gpt-6.2-sol"
+DEFAULT_SOL_FALLBACK_ORIGIN = DEFAULT_ALT_WORKER_ORIGIN
+DEFAULT_SOL_FALLBACK_KEY_FILE = DEFAULT_ALT_WORKER_KEY_FILE
+DEFAULT_SOL_FALLBACK_QUOTA_URL = DEFAULT_ALT_WORKER_QUOTA_URL
+DEFAULT_SOL_FALLBACK_MIN_CREDITS = DEFAULT_ALT_WORKER_MIN_CREDITS
 from integrations.gen2_thin.platform import Submissions, check_deployment_parity, closeout_platform, kaggle_platform
 from integrations.gen2_thin.progress import is_clean_greenfield_seed, list_runs, resolve_run_dir, watch_run
 from integrations.gen2_thin.runner import Runner
@@ -2048,11 +2060,61 @@ def budget_route(args, run_id, until, config, *, fixture=None, subagent_route=No
         transport = gateway(args.gateway_env_file, args.auth_header)
     if subagent_route is not None:
         sub_transport = gateway(subagent_route["gateway_env"], subagent_route["auth_header"])
+        fb_spec = subagent_route.get("auth_fallback")
+        auth_fallback = None
+        auth_fallback_error = None
+        service_label = None
+        if isinstance(fb_spec, dict) and fb_spec.get("enabled"):
+            service_label = "primary_gateway"
+            try:
+                fb_key_path = validate_alt_worker_key_file_path(str(fb_spec.get("key_file") or DEFAULT_SOL_FALLBACK_KEY_FILE))
+                fb_key = read_single_line_key_file(fb_key_path)
+                fb_transport = GatewayTransport(
+                    str(fb_spec["origin"]),
+                    fb_key,
+                    auth_header=str(fb_spec.get("auth_header") or "bearer"),
+                )
+            except (OSError, ValueError):
+                auth_fallback_error = "subagent_fallback_unauthorized"
+                msg = (
+                    f"sol subagent auth_fallback unauthorized: key_file unavailable or invalid "
+                    f"({fb_spec.get('key_file')})"
+                )
+                if isinstance(warnings, list):
+                    warnings.append(msg)
+                else:
+                    print(f"[WARN] {msg}", file=sys.stderr)
+            else:
+                if is_same_transport_route(sub_transport, fb_transport):
+                    auth_fallback_error = "subagent_fallback_same_route"
+                    msg = (
+                        f"sol subagent auth_fallback rejected: fallback origin {fb_spec['origin']!r} "
+                        "matches primary subagent gateway"
+                    )
+                    if isinstance(warnings, list):
+                        warnings.append(msg)
+                    else:
+                        print(f"[WARN] {msg}", file=sys.stderr)
+                else:
+                    auth_fallback = GatewayAuthFallback(
+                        transport=fb_transport,
+                        service_label=str(fb_spec.get("service_label") or "phanthy_local_api"),
+                        upstream_model=str(fb_spec.get("upstream_model") or KAGGLE_SOL_FALLBACK_UPSTREAM_MODEL),
+                        pricing=fb_spec["pricing"],
+                        account=fb_spec["account"],
+                        endpoint=fb_spec["endpoint"],
+                        max_concurrent_calls=fb_spec.get("max_concurrent_calls"),
+                        min_remaining_total_credits=fb_spec.get("min_remaining_total_credits"),
+                        quota_probe_url=fb_spec.get("quota_probe_url"),
+                    )
         model_gateways[subagent_route["model"]] = ModelGatewayRoute(
             transport=sub_transport,
             pricing=subagent_route["pricing"],
             account=subagent_route["account"],
             endpoint=subagent_route["endpoint"],
+            service_label=service_label,
+            auth_fallback=auth_fallback,
+            auth_fallback_error=auth_fallback_error,
         )
     if alt_worker_route is not None:
         _validate_alt_worker_model_disjoint(
@@ -2356,7 +2418,7 @@ def resolve_subagent_upstream(args, budget_config, *, primary_model, subagent_mo
         sub_account = f"subagent-gw:{run_id or 'run'}"
         sub_account_cap = str(sub_max_cost)
 
-    return {
+    route_doc = {
         "upstream": "gateway",
         "model": subagent_model,
         "gateway_env": Path(gateway_env).expanduser(),
@@ -2369,6 +2431,109 @@ def resolve_subagent_upstream(args, budget_config, *, primary_model, subagent_mo
         "account": sub_account,
         "account_max_cost_usd": sub_account_cap,
     }
+    sol_fallback = _resolve_sol_subagent_auth_fallback(args, route_doc)
+    if sol_fallback is not None:
+        route_doc["auth_fallback"] = sol_fallback
+    return route_doc
+
+
+def _resolve_sol_subagent_auth_fallback(args, subagent_route: dict) -> dict | None:
+    """Resolve scoped Phanthy 8789 401-only fallback strictly for Kaggle live default Sol subagent."""
+    profile = getattr(args, "_profile", None)
+    if isinstance(profile, dict) and profile.get("line") != "kaggle-live":
+        return None
+    if getattr(args, "task", None) != "kaggle" or getattr(args, "mode", None) != "live":
+        return None
+    if not isinstance(subagent_route, dict) or subagent_route.get("upstream") != "gateway":
+        return None
+    if subagent_route.get("model") not in KAGGLE_SOL_SUBAGENT_FALLBACK_MODELS:
+        return None
+    if subagent_route.get("endpoint") != "/v1/responses":
+        return None
+    gw_env = subagent_route.get("gateway_env")
+    if not gw_env:
+        return None
+    default_env = Path(DEFAULT_KAGGLE_SUBAGENT_GATEWAY_ENV).expanduser().resolve(strict=False)
+    resolved_env = Path(gw_env).expanduser().resolve(strict=False)
+    if resolved_env != default_env:
+        return None
+    key_ready = False
+    unavailable_reason = None
+    validated_key_ref = DEFAULT_SOL_FALLBACK_KEY_FILE
+    try:
+        validated_key_ref = validate_alt_worker_key_file_path(DEFAULT_SOL_FALLBACK_KEY_FILE)
+        key_path = Path(validated_key_ref).expanduser()
+        if key_path.is_symlink():
+            unavailable_reason = "key_file_symlink_forbidden"
+        elif not key_path.is_file():
+            unavailable_reason = "key_file_not_found"
+        elif not os.access(key_path, os.R_OK):
+            unavailable_reason = "key_file_unreadable"
+        elif key_path.stat().st_size <= 0:
+            unavailable_reason = "key_file_empty"
+        else:
+            key_ready = True
+    except (OSError, ValueError):
+        unavailable_reason = "key_file_invalid"
+    sub_pricing = subagent_route["pricing"]
+    fallback_pricing = Pricing(
+        model=KAGGLE_SOL_FALLBACK_UPSTREAM_MODEL,
+        context_window=sub_pricing.context_window,
+        max_output_tokens=sub_pricing.max_output_tokens,
+        input_per_million="0",
+        output_per_million="0",
+        cached_input_per_million="0",
+        cache_write_per_million="0",
+        image_tokens_upper=sub_pricing.image_tokens_upper,
+        max_body_bytes=sub_pricing.max_body_bytes,
+        accepted_models=(KAGGLE_SOL_FALLBACK_UPSTREAM_MODEL,),
+        service_tier=sub_pricing.service_tier,
+    )
+    max_conc = int(
+        getattr(args, "max_concurrent_subagents", DEFAULT_MAX_CONCURRENT_SUBAGENTS)
+        or DEFAULT_MAX_CONCURRENT_SUBAGENTS
+    )
+    return {
+        "enabled": True,
+        "trigger": "primary_http_401_or_quota_exhausted_pre_output",
+        "service_label": "phanthy_local_api",
+        "origin": DEFAULT_SOL_FALLBACK_ORIGIN,
+        "endpoint": "/v1/responses",
+        "auth_header": "bearer",
+        "key_file": str(Path(validated_key_ref).expanduser()),
+        "key_file_ready": key_ready,
+        "unavailable_reason": unavailable_reason,
+        "upstream_model": KAGGLE_SOL_FALLBACK_UPSTREAM_MODEL,
+        "pricing": fallback_pricing,
+        "account": subagent_route["account"],
+        "max_concurrent_calls": max_conc,
+        "min_remaining_total_credits": DEFAULT_SOL_FALLBACK_MIN_CREDITS,
+        "quota_probe_url": DEFAULT_SOL_FALLBACK_QUOTA_URL,
+    }
+
+
+def _public_subagent_auth_fallback_summary(subagent_route: dict | None) -> dict | None:
+    if not isinstance(subagent_route, dict):
+        return None
+    fb = subagent_route.get("auth_fallback")
+    if not isinstance(fb, dict) or not fb.get("enabled"):
+        return None
+    summary = {
+        "enabled": True,
+        "trigger": fb["trigger"],
+        "service_label": fb["service_label"],
+        "origin": fb["origin"],
+        "endpoint": fb["endpoint"],
+        "upstream_model": fb["upstream_model"],
+        "key_file": fb["key_file"],
+        "key_file_ready": bool(fb.get("key_file_ready", False)),
+        "max_concurrent_calls": int(fb["max_concurrent_calls"]),
+        "min_remaining_total_credits": int(fb["min_remaining_total_credits"]),
+        "quota_probe_url": fb["quota_probe_url"],
+    }
+    if fb.get("unavailable_reason"):
+        summary["unavailable_reason"] = str(fb["unavailable_reason"])
+    return summary
 
 
 def _load_or_create_alt_worker_state(private: Path) -> tuple[Path, str]:
@@ -2574,6 +2739,8 @@ def _compare_resume_launch_policy(frozen_lp: dict, candidate_policy: dict) -> No
     if "asset_policy" in candidate_policy and "asset_policy" not in frozen_lp:
         # Older receipts already freeze the asset policy contents in `assets`.
         candidate_for_cmp = {k: v for k, v in candidate_policy.items() if k != "asset_policy"}
+    if "subagent_auth_fallback" in candidate_for_cmp and "subagent_auth_fallback" not in frozen_lp:
+        candidate_for_cmp = {k: v for k, v in candidate_for_cmp.items() if k != "subagent_auth_fallback"}
     if "type_c_require_baseline_sources" in candidate_policy and "type_c_require_baseline_sources" not in frozen_lp:
         frozen_for_cmp = {**frozen_lp, "type_c_require_baseline_sources": True}
     frozen_alt = frozen_for_cmp.get("alt_worker")
@@ -2718,6 +2885,9 @@ def build_launch_policy(
         policy["subagent_auth_header"] = subagent_route["auth_header"]
         policy["subagent_api_style"] = subagent_route["api_style"]
         policy["subagent_max_cost_usd"] = subagent_route["max_cost_usd"]
+        fb_summary = _public_subagent_auth_fallback_summary(subagent_route)
+        if fb_summary is not None:
+            policy["subagent_auth_fallback"] = fb_summary
     if getattr(args, "_handoff", None):
         policy["solver_handoff"] = args.solver_handoff
     return redact_policy_for_output(policy)
@@ -3330,6 +3500,9 @@ def _run_impl(args, *, stop_event: Event):
         }
         if "workspace_snapshot" in policy:
             manifest_doc["workspace_snapshot"] = policy["workspace_snapshot"]
+        fb_manifest = _public_subagent_auth_fallback_summary(subagent_route)
+        if fb_manifest is not None:
+            manifest_doc["subagent_auth_fallback"] = fb_manifest
         write_object(run / "RUN_MANIFEST.json", manifest_doc)
 
         host_ref = {"host": None}
@@ -4010,6 +4183,11 @@ def preflight_only(args, *, clock=time.time) -> dict:
                 args, budget_config, primary_model=model_doc["model"], subagent_model=subagent_model,
                 run_id=Path(args.run_dir).name if args.run_dir else "preflight",
             )
+            fb_pre = _public_subagent_auth_fallback_summary(subagent_route)
+            if fb_pre is not None and not fb_pre.get("key_file_ready"):
+                warnings.append(
+                    f"sol subagent auth_fallback key_file not ready ({fb_pre.get('unavailable_reason') or 'unreadable'}): {fb_pre.get('key_file')}"
+                )
         except ValueError as exc:
             errors.append(str(exc))
     public_research_allowed = bool(controls.get("public_research_allowed", False))

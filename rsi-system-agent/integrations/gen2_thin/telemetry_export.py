@@ -86,11 +86,14 @@ def normalize_model(row: dict[str, Any]) -> str | None:
 
 
 def resolve_provider(row: dict[str, Any]) -> str:
-    """Distinguish subscription (`openai-codex`) vs gateway (`phanrouter` / `gateway`)."""
+    """Distinguish subscription (`openai-codex`), fallback Phanthy (`phanthy_local_api`), and gateway."""
     mode = str(row.get("upstream_mode") or "").strip().lower()
     requested = str(row.get("requested_model") or "").strip().lower()
+    service = str(row.get("upstream_service") or "").strip().lower()
     if mode == "subscription":
         return "openai-codex"
+    if service in ("phanthy", "phanthy_local_api"):
+        return "phanthy_local_api"
     if "phanrouter" in requested:
         return "phanrouter"
     if mode == "gateway":
