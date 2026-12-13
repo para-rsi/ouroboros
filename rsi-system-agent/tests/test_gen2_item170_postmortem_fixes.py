@@ -27,7 +27,7 @@ from integrations.gen2_thin.model_relay import (
     UnixHTTPConnection,
     serve,
 )
-from integrations.gen2_thin.profile import DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION, load_profile
+from integrations.gen2_thin.profile import load_profile
 from integrations.gen2_thin.progress import ProgressTracker
 from integrations.gen2_thin.service import Host
 from tests.test_gen2_tunnel_diag import _make_runner
@@ -435,7 +435,7 @@ def _anthropic_sse(model_id: str) -> bytes:
     ).encode("utf-8")
 
 
-def _make_alt_relay(tmp_path, name: str, *, state_path: Path, tx, max_calls=2, max_turns=4, retries=0, max_refunds=2):
+def _make_alt_relay(tmp_path, name: str, *, state_path: Path, tx, max_calls=2, retries=0, max_refunds=2):
     primary_doc = {
         "model": "gpt-6.2-astra",
         "context_window": 272000,
@@ -458,7 +458,7 @@ def _make_alt_relay(tmp_path, name: str, *, state_path: Path, tx, max_calls=2, m
         account="main",
         max_cost_usd="0",
         account_max_cost_usd="0",
-        max_requests=50,
+        max_requests=100,
         max_in_flight=4,
         account_max_in_flight=4,
         pricing=primary_doc,
@@ -486,7 +486,6 @@ def _make_alt_relay(tmp_path, name: str, *, state_path: Path, tx, max_calls=2, m
                 caller_scope="director_only",
                 max_calls_per_run=max_calls,
                 max_concurrent_calls=1,
-                max_turns_per_session=max_turns,
                 max_transient_refunds=max_refunds,
                 non_terminal_on_failure=True,
                 is_alt_worker=True,
@@ -518,7 +517,7 @@ def _post_alt(sock: Path, headers: dict[str, str]):
 
 
 def test_bug3b_alt_worker_call_cap_counts_per_session_with_turn_valve_and_persistence(tmp_path):
-    """Multi-turn tool use inside one alt-worker session counts as 1 call, bounded by max_turns_per_session."""
+    """Multi-turn tool use inside one alt-worker session counts as 1 call with no per-session turn cap, persisted across restarts."""
     sse = _anthropic_sse("claude-opus-5-5")
 
     class _OkResp:
@@ -547,18 +546,14 @@ def test_bug3b_alt_worker_call_cap_counts_per_session_with_turn_valve_and_persis
             return SimpleNamespace(close=lambda: None), _OkResp()
 
     state_path = tmp_path / "alt-worker-state.json"
-    sock1, relay1, budget1 = _make_alt_relay(tmp_path, "s1", state_path=state_path, tx=_OkTx(), max_calls=2, max_turns=4)
+    sock1, relay1, budget1 = _make_alt_relay(tmp_path, "s1", state_path=state_path, tx=_OkTx(), max_calls=2)
     with serve(relay1):
-        # Session 1 does 4 consecutive tool-use LLM turns -> all 200, only 1 call charged!
-        for turn in range(1, 5):
+        # Session 1 does 25 consecutive tool-use LLM turns (past retired 20/24 limits) -> all 200, only 1 call charged!
+        for turn in range(1, 26):
             st, body = _post_alt(sock1, {"X-RSI-Alt-Session-Id": "sub-aaa:r1"})
             assert st == 200 and b"message_stop" in body
             assert relay1.route_call_counts()["claude-opus-5-5"] == 1
             assert relay1.route_session_turns()["claude-opus-5-5"]["sub-aaa:r1"] == turn
-
-        # Turn 5 of session 1 hits per-session safety valve (non-terminal 429)
-        st5, b5 = _post_alt(sock1, {"X-RSI-Alt-Session-Id": "sub-aaa:r1"})
-        assert st5 == 429 and b"alt_worker_session_turn_cap_reached" in b5
         assert budget1.status()["terminal"] is None
 
         # Session 2 starts -> calls becomes 2 (at max_calls=2), and turn 2 of session 2 STILL succeeds!
@@ -578,18 +573,18 @@ def test_bug3b_alt_worker_call_cap_counts_per_session_with_turn_valve_and_persis
         assert budget1.status()["terminal"] is None
 
     # Simulated Host restart reading persisted alt-worker-state.json
-    sock2, relay2, budget2 = _make_alt_relay(tmp_path, "s2", state_path=state_path, tx=_OkTx(), max_calls=2, max_turns=4)
+    sock2, relay2, budget2 = _make_alt_relay(tmp_path, "s2", state_path=state_path, tx=_OkTx(), max_calls=2)
     assert relay2.route_call_counts()["claude-opus-5-5"] == 2
-    assert relay2.route_session_turns()["claude-opus-5-5"] == {"sub-aaa:r1": 4, "sub-bbb:r1": 2}
+    assert relay2.route_session_turns()["claude-opus-5-5"] == {"sub-aaa:r1": 25, "sub-bbb:r1": 2}
     with serve(relay2):
         # New session still rejected across restart
         st_new, b_new = _post_alt(sock2, {"X-RSI-Alt-Session-Id": "sub-ddd:r1"})
         assert st_new == 429 and b"alt_worker_call_cap_reached" in b_new
-        # Existing sub-bbb:r1 can complete turns 3 and 4, then hits turn cap at turn 5
-        assert _post_alt(sock2, {"X-RSI-Alt-Session-Id": "sub-bbb:r1"})[0] == 200
-        assert _post_alt(sock2, {"X-RSI-Alt-Session-Id": "sub-bbb:r1"})[0] == 200
-        st_cap, b_cap = _post_alt(sock2, {"X-RSI-Alt-Session-Id": "sub-bbb:r1"})
-        assert st_cap == 429 and b"alt_worker_session_turn_cap_reached" in b_cap
+        # Existing sub-bbb:r1 continues smoothly past turn 25 without any turn cap
+        for expected_turn in range(3, 27):
+            assert _post_alt(sock2, {"X-RSI-Alt-Session-Id": "sub-bbb:r1"})[0] == 200
+            assert relay2.route_session_turns()["claude-opus-5-5"]["sub-bbb:r1"] == expected_turn
+        assert relay2.route_call_counts()["claude-opus-5-5"] == 2
         assert budget2.status()["terminal"] is None
 
 
@@ -629,7 +624,7 @@ def test_bug3b_alt_worker_fallback_without_session_header_and_transient_refund(t
 
     state_path = tmp_path / "alt-refund-state.json"
     sock, relay, _ = _make_alt_relay(
-        tmp_path, "rf", state_path=state_path, tx=_FlakyTx(), max_calls=2, max_turns=4, retries=1, max_refunds=2
+        tmp_path, "rf", state_path=state_path, tx=_FlakyTx(), max_calls=2, retries=1, max_refunds=2
     )
     with serve(relay):
         # Turn 1 drops before first packet -> refunded (call & turn), retry succeeds -> calls=1, turns=1
@@ -655,14 +650,16 @@ def test_bug3b_alt_worker_fallback_without_session_header_and_transient_refund(t
 
 
 def test_bug3b_async_subagent_ts_and_profile_contract(tmp_path):
-    """async-subagent.ts injects X-RSI-Alt-Session-Id for director-only jobs & profile accepts max_turns_per_session."""
+    """async-subagent.ts injects X-RSI-Alt-Session-Id for director-only jobs & profile drops retired max_turns_per_session."""
+    from integrations.gen2_thin import model_relay as mr, profile as prof_mod
+
     sub_ts = (REPO / "integrations/gen2_thin/pi_extensions/async-subagent.ts").read_text(encoding="utf-8")
     assert 'delete prevHeaders["X-RSI-Alt-Session-Id"]' in sub_ts
     assert 'prevHeaders["X-RSI-Alt-Session-Id"] = `${job.jobId}:r${job.round}`' in sub_ts
-    assert "alt_worker_session_turn_cap_reached" in sub_ts
+    assert "alt_worker_session_turn_cap_reached" not in sub_ts
+    assert not hasattr(prof_mod, "DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION")
+    assert not hasattr(mr, "DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION")
 
-    # Verify profile.py supports default and custom alt_worker.max_turns_per_session
-    assert DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION == 20
     dev_dir = tmp_path / "dev"
     dev_dir.mkdir()
     sp = tmp_path / "startpoint"
@@ -698,13 +695,17 @@ def test_bug3b_async_subagent_ts_and_profile_contract(tmp_path):
         "submission": {"enabled": False},
         "post_run": {},
     }
+    for legacy_val in (20, 12, 0):
+        doc["alt_worker"]["max_turns_per_session"] = legacy_val
+        pfile.write_text(json.dumps(doc), encoding="utf-8")
+        loaded = load_profile(pfile)
+        assert "max_turns_per_session" not in loaded["alt_worker"]
+        assert loaded["alt_worker"]["max_calls_per_run"] == 3
+    # Unknown alt_worker key is still strictly rejected
+    doc["alt_worker"].pop("max_turns_per_session", None)
+    doc["alt_worker"]["unknown_cap"] = 5
     pfile.write_text(json.dumps(doc), encoding="utf-8")
-    loaded = load_profile(pfile)
-    assert loaded["alt_worker"]["max_turns_per_session"] == 12
-    # Out-of-range max_turns_per_session rejected
-    doc["alt_worker"]["max_turns_per_session"] = 0
-    pfile.write_text(json.dumps(doc), encoding="utf-8")
-    with pytest.raises(ValueError, match="max_turns_per_session"):
+    with pytest.raises(ValueError, match="unknown"):
         load_profile(pfile)
 
 
@@ -970,42 +971,37 @@ def test_codex_p1_01_remote_attach_ssh_255_recovers_while_healthy_exit_255_crash
 
 
 def test_codex_p1_02_resume_policy_compat_missing_max_turns_per_session():
-    """P1-02: Legacy LAUNCH_POLICY.json lacking alt_worker.max_turns_per_session resumes when current uses default 20."""
+    """P1-02: Retired alt_worker.max_turns_per_session is ignored across resume compare while active fields stay fail-closed."""
     from integrations.gen2_thin.profile import validate_resume_policy
 
     for enabled in (False, True):
-        frozen = {
+        current_clean = {
             "mode": "live",
             "alt_worker": {
                 "enabled": enabled,
                 "model": "claude-opus-5-5",
                 "max_calls_per_run": 3,
                 "max_concurrent_calls": 1,
-            },
-            "startpoint": {"mode": "warm"},
-        }
-        current_default = {
-            "mode": "live",
-            "alt_worker": {
-                "enabled": enabled,
-                "model": "claude-opus-5-5",
-                "max_calls_per_run": 3,
-                "max_concurrent_calls": 1,
-                "max_turns_per_session": DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION,
             },
             "startpoint": {"mode": "resume"},
         }
-        # Legacy receipt with missing max_turns_per_session + current default (20) -> allowed!
-        validate_resume_policy(frozen, current_default)
+        # Legacy receipts lacking max_turns_per_session OR carrying retired 20 / 12 -> all allowed!
+        for legacy_extra in ({}, {"max_turns_per_session": 20}, {"max_turns_per_session": 12}):
+            frozen = {
+                "mode": "live",
+                "alt_worker": {
+                    "enabled": enabled,
+                    "model": "claude-opus-5-5",
+                    "max_calls_per_run": 3,
+                    "max_concurrent_calls": 1,
+                    **legacy_extra,
+                },
+                "startpoint": {"mode": "warm"},
+            }
+            validate_resume_policy(frozen, current_clean)
 
-        # Explicit non-default override -> still rejected as drift!
-        current_override = json.loads(json.dumps(current_default))
-        current_override["alt_worker"]["max_turns_per_session"] = 12
-        with pytest.raises(ValueError, match="drifted field\\(s\\): alt_worker"):
-            validate_resume_policy(frozen, current_override)
-
-        # Changing another alt_worker field -> still rejected!
-        current_other = json.loads(json.dumps(current_default))
+        # Changing any active alt_worker field -> still rejected!
+        current_other = json.loads(json.dumps(current_clean))
         current_other["alt_worker"]["max_calls_per_run"] = 5
         with pytest.raises(ValueError, match="drifted field\\(s\\): alt_worker"):
             validate_resume_policy(frozen, current_other)
@@ -1171,6 +1167,7 @@ def test_codex_p2_01_and_p2_02_non_retryable_429_header_and_refund_classificatio
         ("http", 503, b"service unavailable"),
         ("sse", 200, sse_ok),
         ("sse", 200, perm_sse),
+        ("sse", 200, sse_ok),
     ]
     pos = [0]
 
@@ -1226,13 +1223,13 @@ def test_codex_p2_01_and_p2_02_non_retryable_429_header_and_refund_classificatio
             conn.close()
 
     state_path = tmp_path / "p202-state.json"
-    # max_calls=1, max_turns=2:
+    # max_calls=1 (no per-session turn cap):
     # - Turn 1: HTTP 503 (refunded!) -> internal retry gets 200 OK -> calls=1, turns=1, refunds=1
     # - Turn 2: HTTP 200 permanent SSE invalid_request_error -> NOT refunded, NOT retried -> calls=1, turns=2, refunds=1
-    # - Turn 3: hits max_turns=2 -> 429 alt_worker_session_turn_cap_reached WITH X-Should-Retry: false!
+    # - Turn 3 on SAME session: succeeds (no session turn cap) -> calls=1, turns=3
     # - Session 2: hits max_calls=1 -> 429 alt_worker_call_cap_reached WITH X-Should-Retry: false!
     sock, relay, budget = _make_alt_relay(
-        tmp_path, "p202", state_path=state_path, tx=_ScriptTx(), max_calls=1, max_turns=2, retries=1, max_refunds=2
+        tmp_path, "p202", state_path=state_path, tx=_ScriptTx(), max_calls=1, retries=1, max_refunds=2
     )
     with serve(relay):
         st1, _, b1 = _post_with_headers(sock, {"X-RSI-Alt-Session-Id": "sub-p2:r1"})
@@ -1248,9 +1245,10 @@ def test_codex_p2_01_and_p2_02_non_retryable_429_header_and_refund_classificatio
         assert relay.route_session_turns()["claude-opus-5-5"]["sub-p2:r1"] == 2  # NOT refunded!
         assert relay.route_transient_refund_counts()["claude-opus-5-5"] == 1
 
-        st3, hdrs3, b3 = _post_with_headers(sock, {"X-RSI-Alt-Session-Id": "sub-p2:r1"})
-        assert st3 == 429 and b"alt_worker_session_turn_cap_reached" in b3
-        assert {k.lower(): v for k, v in hdrs3.items()}.get("x-should-retry") == "false"
+        st3, _, b3 = _post_with_headers(sock, {"X-RSI-Alt-Session-Id": "sub-p2:r1"})
+        assert st3 == 200 and b"message_stop" in b3
+        assert relay.route_call_counts()["claude-opus-5-5"] == 1
+        assert relay.route_session_turns()["claude-opus-5-5"]["sub-p2:r1"] == 3
 
         st4, hdrs4, b4 = _post_with_headers(sock, {"X-RSI-Alt-Session-Id": "sub-p2-other:r1"})
         assert st4 == 429 and b"alt_worker_call_cap_reached" in b4

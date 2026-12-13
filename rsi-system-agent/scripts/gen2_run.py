@@ -121,7 +121,6 @@ from integrations.gen2_thin.profile import (
     DEFAULT_ALT_WORKER_KEY_FILE,
     DEFAULT_ALT_WORKER_MAX_CALLS,
     DEFAULT_ALT_WORKER_MAX_CONCURRENT,
-    DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION,
     DEFAULT_ALT_WORKER_MIN_CREDITS,
     DEFAULT_ALT_WORKER_MODEL,
     DEFAULT_ALT_WORKER_ORIGIN,
@@ -561,6 +560,9 @@ def _translate_argv_for_frozen_snapshot(argv: list[str], snap_script: Path) -> l
 def _enforce_locked_alt_worker_cfg(cfg: dict, *, check_key_dir: bool = True) -> dict:
     """Fail-closed enforcement of locked Phanthy 8789 alt-worker configuration."""
     out = dict(cfg or {})
+    out.pop("max_turns_per_session", None)
+    if isinstance(out.get("rate_limits"), dict) and "max_turns_per_session" in out["rate_limits"]:
+        out["rate_limits"] = {k: v for k, v in out["rate_limits"].items() if k != "max_turns_per_session"}
     origin = str(out.get("origin") or DEFAULT_ALT_WORKER_ORIGIN).strip()
     if origin.rstrip("/") != DEFAULT_ALT_WORKER_ORIGIN.rstrip("/"):
         raise ValueError(
@@ -1387,7 +1389,6 @@ def resolve_launch_controls(args, *, binding=None, task=None):
                 "effort": "high",
                 "max_calls_per_run": alt_max_calls,
                 "max_concurrent_calls": DEFAULT_ALT_WORKER_MAX_CONCURRENT,
-                "max_turns_per_session": DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION,
                 "min_remaining_total_credits": DEFAULT_ALT_WORKER_MIN_CREDITS,
                 "quota_probe_url": DEFAULT_ALT_WORKER_QUOTA_URL,
                 "forbidden_endpoints": ["/v1/messages/count_tokens"],
@@ -2081,7 +2082,6 @@ def budget_route(args, run_id, until, config, *, fixture=None, subagent_route=No
                 caller_scope=alt_worker_route["caller_scope"],
                 max_calls_per_run=alt_worker_route["max_calls_per_run"],
                 max_concurrent_calls=alt_worker_route["max_concurrent_calls"],
-                max_turns_per_session=alt_worker_route.get("max_turns_per_session"),
                 min_remaining_total_credits=alt_worker_route["min_remaining_total_credits"],
                 quota_probe_url=alt_worker_route["quota_probe_url"],
                 forbidden_endpoints=tuple(alt_worker_route["forbidden_endpoints"]),
@@ -2449,7 +2449,6 @@ def resolve_alt_worker_route(controls, *, run_id=None, warnings=None):
         "account_max_cost_usd": "0",
         "max_calls_per_run": max_calls_per_run,
         "max_concurrent_calls": int(alt_cfg.get("max_concurrent_calls") or DEFAULT_ALT_WORKER_MAX_CONCURRENT),
-        "max_turns_per_session": int(alt_cfg.get("max_turns_per_session") or DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION),
         "min_remaining_total_credits": int(alt_cfg.get("min_remaining_total_credits", DEFAULT_ALT_WORKER_MIN_CREDITS)),
         "quota_probe_url": str(alt_cfg.get("quota_probe_url") or DEFAULT_ALT_WORKER_QUOTA_URL),
         "forbidden_endpoints": list(alt_cfg.get("forbidden_endpoints") or ("/v1/messages/count_tokens",)),

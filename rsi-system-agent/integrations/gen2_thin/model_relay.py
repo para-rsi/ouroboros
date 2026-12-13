@@ -29,11 +29,9 @@ DEFAULT_AUTH_RETRY_BACKOFFS = (1.0, 3.0)
 HYBRID_PRIMARY_TERMINAL_STREAK = 2
 TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 DEFAULT_ALT_WORKER_MAX_TRANSIENT_REFUNDS = 2
-DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION = 20
 _ALT_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _NON_RETRYABLE_ERROR_CODES = frozenset({
     "alt_worker_call_cap_reached",
-    "alt_worker_session_turn_cap_reached",
     "alt_worker_director_only",
     "alt_worker_endpoint_forbidden",
     "alt_worker_quota_low",
@@ -414,7 +412,6 @@ class ModelGatewayRoute:
     is_alt_worker: bool = False
     director_token: str | None = None
     max_transient_refunds: int | None = None
-    max_turns_per_session: int | None = None
 
 
 def _extract_alt_session_id(headers) -> str | None:
@@ -424,14 +421,6 @@ def _extract_alt_session_id(headers) -> str | None:
     if not raw or not _ALT_SESSION_ID_RE.fullmatch(raw):
         return None
     return raw
-
-
-def _effective_max_turns_per_session(gw: ModelGatewayRoute) -> int | None:
-    if gw.max_turns_per_session is not None:
-        return int(gw.max_turns_per_session)
-    if gw.is_alt_worker:
-        return DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION
-    return None
 
 
 @contextmanager
@@ -1164,10 +1153,6 @@ class ModelRelay(ThreadingUnixStreamServer):
                 type(spec.max_transient_refunds) is not int or spec.max_transient_refunds < 0
             ):
                 raise ValueError("max_transient_refunds must be a nonnegative integer")
-            if spec.max_turns_per_session is not None and (
-                type(spec.max_turns_per_session) is not int or spec.max_turns_per_session < 1
-            ):
-                raise ValueError("max_turns_per_session must be a positive integer")
             extra_route_kwargs = {
                 "caller_scope": spec.caller_scope,
                 "max_calls_per_run": spec.max_calls_per_run,
@@ -1180,7 +1165,6 @@ class ModelRelay(ThreadingUnixStreamServer):
                 "is_alt_worker": bool(spec.is_alt_worker),
                 "director_token": spec.director_token,
                 "max_transient_refunds": spec.max_transient_refunds,
-                "max_turns_per_session": spec.max_turns_per_session,
             }
         elif isinstance(spec, tuple) and 1 <= len(spec) <= 4:
             padded = (*spec, None, None, None)[:4]
@@ -1413,7 +1397,6 @@ class ModelRelay(ThreadingUnixStreamServer):
                 if not provided or not hmac.compare_digest(provided, gw.director_token):
                     raise RelayError("alt_worker_director_only", 403, terminal=False)
         eff_session_id = session_id if gw.is_alt_worker else None
-        turn_cap = _effective_max_turns_per_session(gw)
         with self.lock:
             used_calls = self._route_calls.get(model_id, 0)
             sessions = self._route_session_turns.get(model_id, {})
@@ -1421,8 +1404,6 @@ class ModelRelay(ThreadingUnixStreamServer):
             is_existing_session = bool(eff_session_id and session_turns > 0)
             if not is_existing_session and gw.max_calls_per_run is not None and used_calls >= int(gw.max_calls_per_run):
                 raise RelayError("alt_worker_call_cap_reached", 429, terminal=False)
-            if eff_session_id and turn_cap is not None and session_turns >= turn_cap:
-                raise RelayError("alt_worker_session_turn_cap_reached", 429, terminal=False)
             in_flight = self._route_in_flight.get(model_id, 0)
             if gw.max_concurrent_calls is not None and in_flight >= int(gw.max_concurrent_calls):
                 raise RelayError("alt_worker_concurrency_limit", 429, terminal=False)
@@ -1434,12 +1415,9 @@ class ModelRelay(ThreadingUnixStreamServer):
         if gw is None or not model_id:
             return True
         eff_session_id = session_id if gw.is_alt_worker else None
-        turn_cap = _effective_max_turns_per_session(gw)
         with self.lock:
             if eff_session_id:
                 session_turns = self._route_session_turns.get(model_id, {}).get(eff_session_id, 0)
-                if turn_cap is not None and session_turns >= turn_cap:
-                    return False
                 if session_turns > 0:
                     return True
             if gw.max_calls_per_run is None:
@@ -1466,7 +1444,6 @@ class ModelRelay(ThreadingUnixStreamServer):
         if gw.max_calls_per_run is None and not gw.is_alt_worker:
             return False
         eff_session_id = session_id if gw.is_alt_worker else None
-        turn_cap = _effective_max_turns_per_session(gw)
         with self.lock:
             used_calls = self._route_calls.get(model_id, 0)
             if eff_session_id:
@@ -1477,10 +1454,6 @@ class ModelRelay(ThreadingUnixStreamServer):
                     if not sessions:
                         self._route_session_turns.pop(model_id, None)
                     raise RelayError("alt_worker_call_cap_reached", 429, terminal=False)
-                if turn_cap is not None and prev_turns >= turn_cap:
-                    if not sessions:
-                        self._route_session_turns.pop(model_id, None)
-                    raise RelayError("alt_worker_session_turn_cap_reached", 429, terminal=False)
                 sessions[eff_session_id] = prev_turns + 1
                 if is_new_session:
                     self._route_calls[model_id] = used_calls + 1

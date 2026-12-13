@@ -84,7 +84,7 @@ const KILL_GRACE_MS = 3000;
 const STALE_AFTER_RESTART_MSG =
 	"Subagent job_id no longer active after session restart; start a fresh subagent_start if needed";
 const PERMANENT_NON_RETRYABLE_RE =
-	/\b(?:budget_exhausted|alt_worker_call_cap_reached|alt_worker_session_turn_cap_reached|alt_worker_director_only|alt_worker_endpoint_forbidden|alt_worker_quota_low|auth_hard_error|route_mismatch)\b/i;
+	/\b(?:budget_exhausted|alt_worker_call_cap_reached|alt_worker_director_only|alt_worker_endpoint_forbidden|alt_worker_quota_low|auth_hard_error|route_mismatch)\b/i;
 const RETRYABLE_RELAY_CODE_RE =
 	/\b(?:budget_in_flight|max_concurrent_subagents_reached|alt_worker_concurrency_limit)\b/i;
 const EXPLICIT_HTTP_429_RE =
@@ -375,7 +375,7 @@ function prepareChildAgentDir(
 ): string {
 	// Note on container trust boundary: Director and subagents share the same container UID, so
 	// child models.json (mode 0o600, deleted immediately on child exit/error) reduces exposure
-	// while Host-side model_relay.py hard caps (max_calls_per_run * max_turns_per_session + USD budget)
+	// while Host-side model_relay.py hard caps (max_calls_per_run + USD budget + run deadline)
 	// remain the authoritative enforcement boundary.
 	const childDir = path.join(job.jobDir, "agent-dir");
 	fs.mkdirSync(childDir, { recursive: true, mode: 0o700 });

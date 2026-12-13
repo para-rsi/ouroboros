@@ -46,7 +46,6 @@ DEFAULT_ALT_WORKER_QUOTA_URL = "http://127.0.0.1:8789/v1/quota"
 DEFAULT_ALT_WORKER_MAX_CALLS = 10
 DEFAULT_L1_MAX_CALLS = 200
 DEFAULT_ALT_WORKER_MAX_CONCURRENT = 1
-DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION = 20
 DEFAULT_ALT_WORKER_MIN_CREDITS = 3000
 DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6
 ALLOWED_ALT_WORKER_KEY_DIRS = (
@@ -242,7 +241,6 @@ _ALT_WORKER_KEYS = frozenset({
     "effort",
     "max_calls_per_run",
     "max_concurrent_calls",
-    "max_turns_per_session",
     "min_remaining_total_credits",
     "quota_probe_url",
     "rate_limits",
@@ -253,7 +251,6 @@ _ALT_WORKER_KEYS = frozenset({
 _ALT_WORKER_RATE_LIMIT_KEYS = frozenset({
     "max_calls_per_run",
     "max_concurrent_calls",
-    "max_turns_per_session",
     "min_remaining_total_credits",
     "quota_probe_url",
 })
@@ -570,6 +567,17 @@ def _without_retired_tool_caps(network):
         if isinstance(cfg, dict) and "max_calls_per_run" in cfg:
             network[tool] = {k: v for k, v in cfg.items() if k != "max_calls_per_run"}
     return network
+
+
+def _without_retired_alt_worker_caps(alt):
+    """Drop retired per-session turn cap before validating or comparing frozen policies."""
+    if not isinstance(alt, dict):
+        return alt
+    cleaned = {k: v for k, v in alt.items() if k != "max_turns_per_session"}
+    rl = cleaned.get("rate_limits")
+    if isinstance(rl, dict) and "max_turns_per_session" in rl:
+        cleaned["rate_limits"] = {k: v for k, v in rl.items() if k != "max_turns_per_session"}
+    return cleaned
 
 
 def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
@@ -994,7 +1002,7 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     raw_alt = doc.get("alt_worker") if "alt_worker" in doc else raw_mr.get("alt_worker")
     if raw_alt is None:
         raw_alt = {}
-    raw_alt = _require_dict(raw_alt, "alt_worker")
+    raw_alt = _without_retired_alt_worker_caps(_require_dict(raw_alt, "alt_worker"))
     _reject_unknown_keys(raw_alt, _ALT_WORKER_KEYS, "alt_worker")
     alt_enabled = (
         _require_bool(raw_alt["enabled"], "alt_worker.enabled")
@@ -1051,12 +1059,6 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         min_val=1,
         max_val=4,
     )
-    alt_max_turns = _require_int(
-        raw_alt.get("max_turns_per_session", raw_rl.get("max_turns_per_session", DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION)),
-        "alt_worker.max_turns_per_session",
-        min_val=1,
-        max_val=100,
-    )
     alt_min_credits = _require_int(
         raw_alt.get("min_remaining_total_credits", raw_rl.get("min_remaining_total_credits", DEFAULT_ALT_WORKER_MIN_CREDITS)),
         "alt_worker.min_remaining_total_credits",
@@ -1103,7 +1105,6 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "effort": alt_effort,
         "max_calls_per_run": alt_max_calls,
         "max_concurrent_calls": alt_max_concurrent,
-        "max_turns_per_session": alt_max_turns,
         "min_remaining_total_credits": alt_min_credits,
         "quota_probe_url": alt_quota_url,
         "forbidden_endpoints": alt_forbidden_eps,
@@ -1432,10 +1433,8 @@ def _normalize_for_resume_compare(policy: dict[str, Any]) -> dict[str, Any]:
         if not asset["allow_remote_fetch"]:
             asset.pop("remote_cache_dir", None)
     alt = copy.get("alt_worker")
-    if isinstance(alt, dict) and "max_turns_per_session" not in alt:
-        alt = dict(alt)
-        alt["max_turns_per_session"] = DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION
-        copy["alt_worker"] = alt
+    if isinstance(alt, dict):
+        copy["alt_worker"] = _without_retired_alt_worker_caps(alt)
     sp = copy.get("startpoint")
     if isinstance(sp, dict):
         sp = dict(sp)
