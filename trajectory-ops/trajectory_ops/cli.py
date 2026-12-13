@@ -31,12 +31,18 @@ from .common import (
     strict_json_loads,
 )
 from .legacy_pool import DEFAULT_ALLOWED_LEGACY_ROOTS, extract_legacy_disk3_pool
+from .memory_merge import (
+    DEFAULT_MAX_TREE_BYTES,
+    merge_memory_from_paths,
+    verify_merged_memory_bundle,
+)
 from .note_synthesizer import (
     VALID_TECH_MEMORY_MODES,
     resolve_llm_runtime_config,
     resolve_tech_memory_mode,
 )
 from .pipeline import build_stage_b_pipeline, quarantine_eval_pairs
+from .post_run_ledger import VALID_REVOKE_TARGETS, revoke_post_run_publication
 from .receipts import inspect_run_receipts
 from .rulers import backtrack_run_eval_rulers
 from .sidecar import LocalAndSshTransport, run_sidecar_archive
@@ -151,6 +157,11 @@ def _cmd_u_local(args: argparse.Namespace) -> int:
         llm_timeout_sec=eff_llm_timeout,
         agent_timeout_sec=args.agent_timeout_sec,
         deny_list_path=args.deny_list,
+        save_assets=args.save_assets,
+        explicit_prior_mode=bool(args.explicit_prior_mode),
+        frozen_tree_path=args.frozen_tree_path,
+        frozen_memory_manifest_path=args.frozen_memory_manifest,
+        attempt_id=args.attempt_id,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report.get("status") in ("ok", "degraded") else 2
@@ -289,6 +300,91 @@ def _cmd_quarantine_pairs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_sources_spec(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    raw = strict_json_loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        return raw, {}
+    if isinstance(raw, dict) and isinstance(raw.get("sources"), list):
+        return raw["sources"], raw
+    raise ValueError("sources_json_must_be_list_or_object_with_sources")
+
+
+def _cmd_merge_memory(args: argparse.Namespace) -> int:
+    allowed_roots = [Path(p) for p in args.allowed_source_root] if args.allowed_source_root else None
+    if args.verify_tree is not None:
+        exp_sources = None
+        exp_ruler = args.expected_ruler_id
+        exp_task = args.expected_task
+        exp_lane = args.expected_lane
+        if args.sources_json is not None:
+            try:
+                exp_sources, meta = _load_sources_spec(args.sources_json)
+                if exp_ruler is None and meta.get("expected_ruler_id"):
+                    exp_ruler = str(meta["expected_ruler_id"])
+                if exp_task is None and meta.get("expected_task"):
+                    exp_task = str(meta["expected_task"])
+            except Exception as exc:
+                print(json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False, indent=2))
+                return 2
+        res = verify_merged_memory_bundle(
+            args.verify_tree,
+            expected_sources=exp_sources,
+            expected_ruler_id=exp_ruler,
+            expected_lane=exp_lane,
+            expected_task=exp_task,
+            allowed_roots=allowed_roots,
+        )
+        out_res = {**res, "volumes": {k: str(v) for k, v in (res.get("volumes") or {}).items()}}
+        print(json.dumps(out_res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 2
+
+    if args.sources_json is None:
+        print(json.dumps({"status": "blocked", "blocked_reason": "sources_json_required"}))
+        return 2
+    try:
+        sources, meta = _load_sources_spec(args.sources_json)
+    except Exception:
+        print(json.dumps({"status": "blocked", "blocked_reason": "sources_json_parse_failed"}))
+        return 2
+
+    exp_lane = args.expected_lane or str(meta.get("expected_lane") or "live")
+    exp_task = args.expected_task if args.expected_task is not None else meta.get("expected_task")
+    exp_ruler = args.expected_ruler_id if args.expected_ruler_id is not None else meta.get("expected_ruler_id")
+    res = merge_memory_from_paths(
+        sources,
+        expected_lane=exp_lane,
+        expected_task=exp_task,
+        expected_ruler_id=exp_ruler,
+        state_root=args.state_root,
+        allowed_source_roots=allowed_roots,
+        max_tree_bytes=args.max_tree_bytes,
+        output_dir=args.output_dir,
+        allow_single_source_reuse=not bool(args.no_single_source_reuse),
+    )
+    # Keep stdout structured and concise without dumping huge raw markdown when materialized
+    out_doc = dict(res)
+    if args.output_dir is not None and "volumes" in out_doc:
+        out_doc["volumes"] = [{k: v for k, v in vol.items() if k != "content"} for vol in out_doc["volumes"]]
+    print(json.dumps(out_doc, ensure_ascii=False, indent=2))
+    return 0 if res.get("status") in ("ok", "empty") else 2
+
+
+def _cmd_post_run_revoke(args: argparse.Namespace) -> int:
+    try:
+        res = revoke_post_run_publication(
+            args.u_local_dir,
+            target=args.target,
+            reason=args.reason,
+            attempt_id=args.attempt_id,
+            actor=args.actor,
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="trajectory-ops", description="Stage A/B trajectory operations CLI")
     sub = p.add_subparsers(dest="command", required=True)
@@ -342,6 +438,13 @@ def build_parser() -> argparse.ArgumentParser:
         "the prompt on stdin and writing Markdown to {last_message_path}.",
     )
     p_ul.add_argument("--deny-list", type=Path, default=None)
+    save_grp = p_ul.add_mutually_exclusive_group()
+    save_grp.add_argument("--save-assets", dest="save_assets", action="store_true", default=None)
+    save_grp.add_argument("--no-save-assets", dest="save_assets", action="store_false")
+    p_ul.add_argument("--explicit-prior-mode", action="store_true")
+    p_ul.add_argument("--frozen-tree-path", type=Path, default=None)
+    p_ul.add_argument("--frozen-memory-manifest", type=Path, default=None)
+    p_ul.add_argument("--attempt-id", default=None)
     p_ul.set_defaults(func=_cmd_u_local)
 
     # build-stage-b
@@ -430,6 +533,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_qp.add_argument("--output", type=Path, default=None)
     p_qp.add_argument("--dry-run", action="store_true")
     p_qp.set_defaults(func=_cmd_quarantine_pairs)
+
+    # merge-memory
+    p_mm = sub.add_parser(
+        "merge-memory",
+        help="Deterministically merge ordered memory sources into TREE.md + volumes/ + MEMORY_MERGE_MANIFEST.json",
+    )
+    p_mm.add_argument("--sources-json", type=Path, default=None)
+    p_mm.add_argument("--output-dir", type=Path, default=None)
+    p_mm.add_argument("--expected-lane", default="live")
+    p_mm.add_argument("--expected-task", default=None)
+    p_mm.add_argument("--expected-ruler-id", default=None)
+    p_mm.add_argument("--state-root", type=Path, default=None)
+    p_mm.add_argument("--allowed-source-root", action="append", default=[])
+    p_mm.add_argument("--max-tree-bytes", type=int, default=DEFAULT_MAX_TREE_BYTES)
+    p_mm.add_argument("--no-single-source-reuse", action="store_true")
+    p_mm.add_argument("--verify-tree", type=Path, default=None)
+    p_mm.set_defaults(func=_cmd_merge_memory)
+
+    # post-run-revoke
+    p_rev = sub.add_parser(
+        "post-run-revoke",
+        help="Non-destructively revoke or unlist a post-run publication (tree, assets, pending, or all)",
+    )
+    p_rev.add_argument("--u-local-dir", type=Path, required=True)
+    p_rev.add_argument("--target", choices=sorted(VALID_REVOKE_TARGETS), default="all")
+    p_rev.add_argument("--reason", required=True)
+    p_rev.add_argument("--attempt-id", default=None)
+    p_rev.add_argument("--actor", default="operator")
+    p_rev.set_defaults(func=_cmd_post_run_revoke)
 
     return p
 

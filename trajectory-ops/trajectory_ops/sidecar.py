@@ -1290,101 +1290,98 @@ def validate_jsonl_file(path: Path) -> dict[str, Any]:
 
 
 def _find_parent_session_files(run_path: Path | None) -> list[Path]:
-    if run_path is None or not run_path.is_dir():
-        return []
-    traj_session = run_path / "trajectory/pi-session.jsonl"
-    if traj_session.is_file() and not traj_session.is_symlink():
-        return [traj_session]
-    work_sessions = run_path / "work/.pi/sessions"
-    if work_sessions.is_dir() and not work_sessions.is_symlink():
-        found = [
-            p for p in sorted(work_sessions.rglob("*.jsonl")) if p.is_file() and not p.is_symlink()
-        ]
-        if found:
-            return found
-    return []
+    from .session_reader import inspect_parent_session
+
+    return list(inspect_parent_session(run_path).files)
 
 
 def index_parent_session_links(run_path: Path | None) -> dict[str, Any]:
-    """Scan parent session JSONL read-only for subagent_start toolCall/toolResult and subagent_done."""
-    session_files = _find_parent_session_files(run_path)
+    """Scan parent session JSONL read-only across all generations via unified chunked reader."""
+    from .session_reader import DEFAULT_CHUNK_SIZE, inspect_parent_session, iter_parent_session_chunks
+
+    plan = inspect_parent_session(run_path)
+    session_files = list(plan.files)
     if not session_files:
-        return {"session_files": [], "starts": {}, "dones": {}}
+        return {"session_files": [], "starts": {}, "dones": {}, "incomplete": plan.incomplete}
 
     start_tool_calls: dict[str, dict[str, Any]] = {}
     starts_by_job: dict[str, dict[str, Any]] = {}
     dones_by_job: dict[str, dict[str, Any]] = {}
+    plan_stats: dict[str, Any] = {}
+    rp = Path(run_path) if run_path is not None else None
 
-    for sf in session_files:
-        try:
-            with sf.open("rb") as fh:
-                for line_no, raw in enumerate(fh, start=1):
-                    if not raw.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw.decode("utf-8"))
-                    except (UnicodeDecodeError, ValueError):
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    rtype = rec.get("type")
-                    if rtype == "custom_message" and rec.get("customType") == "subagent_done":
-                        details = rec.get("details")
-                        if isinstance(details, dict) and isinstance(details.get("job_id"), str):
-                            jid = details["job_id"]
-                            dones_by_job[jid] = {
-                                "session_file": str(sf),
-                                "line_number": line_no,
-                                "status": details.get("status"),
-                                "exit_code": details.get("exit_code"),
-                            }
-                        continue
+    for chunk_items, _bad in iter_parent_session_chunks(
+        run_path,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+        max_lines=None,
+        plan_out=plan_stats,
+    ):
+        for it in chunk_items:
+            rec = it.record
+            sf_str = str(rp / it.source_relpath) if rp is not None else it.source_relpath
+            line_no = it.global_line_no
+            rtype = rec.get("type")
+            if rtype == "custom_message" and rec.get("customType") == "subagent_done":
+                details = rec.get("details")
+                if isinstance(details, dict) and isinstance(details.get("job_id"), str):
+                    jid = details["job_id"]
+                    dones_by_job[jid] = {
+                        "session_file": sf_str,
+                        "line_number": line_no,
+                        "generation": it.generation,
+                        "session_id": it.session_id,
+                        "status": details.get("status"),
+                        "exit_code": details.get("exit_code"),
+                    }
+                continue
 
-                    msg = rec.get("message")
-                    if not isinstance(msg, dict):
-                        continue
-                    role = msg.get("role")
-                    if role == "assistant" and isinstance(msg.get("content"), list):
-                        for item in msg["content"]:
-                            if (
-                                isinstance(item, dict)
-                                and item.get("type") == "toolCall"
-                                and item.get("name") == "subagent_start"
-                                and isinstance(item.get("id"), str)
-                            ):
-                                start_tool_calls[item["id"]] = {
-                                    "session_file": str(sf),
-                                    "line_number": line_no,
-                                    "toolCallId": item["id"],
-                                }
-                    elif role == "toolResult":
-                        tcid = msg.get("toolCallId")
-                        tname = msg.get("toolName")
-                        details = msg.get("details")
-                        if (
-                            (tname == "subagent_start" or (isinstance(tcid, str) and tcid in start_tool_calls))
-                            and isinstance(details, dict)
-                            and isinstance(details.get("job_id"), str)
-                        ):
-                            jid = details["job_id"]
-                            starts_by_job[jid] = {
-                                "session_file": str(sf),
-                                "result_line_number": line_no,
-                                "toolCallId": tcid,
-                                "call_found": isinstance(tcid, str) and tcid in start_tool_calls,
-                                "call_line_number": (
-                                    start_tool_calls[tcid]["line_number"]
-                                    if isinstance(tcid, str) and tcid in start_tool_calls
-                                    else None
-                                ),
-                            }
-        except OSError:
-            continue
+            msg = rec.get("message")
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "assistant" and isinstance(msg.get("content"), list):
+                for item in msg["content"]:
+                    if (
+                        isinstance(item, dict)
+                        and item.get("type") == "toolCall"
+                        and item.get("name") == "subagent_start"
+                        and isinstance(item.get("id"), str)
+                    ):
+                        start_tool_calls[item["id"]] = {
+                            "session_file": sf_str,
+                            "line_number": line_no,
+                            "generation": it.generation,
+                            "toolCallId": item["id"],
+                        }
+            elif role == "toolResult":
+                tcid = msg.get("toolCallId")
+                tname = msg.get("toolName")
+                details = msg.get("details")
+                if (
+                    (tname == "subagent_start" or (isinstance(tcid, str) and tcid in start_tool_calls))
+                    and isinstance(details, dict)
+                    and isinstance(details.get("job_id"), str)
+                ):
+                    jid = details["job_id"]
+                    starts_by_job[jid] = {
+                        "session_file": sf_str,
+                        "result_line_number": line_no,
+                        "generation": it.generation,
+                        "session_id": it.session_id,
+                        "toolCallId": tcid,
+                        "call_found": isinstance(tcid, str) and tcid in start_tool_calls,
+                        "call_line_number": (
+                            start_tool_calls[tcid]["line_number"]
+                            if isinstance(tcid, str) and tcid in start_tool_calls
+                            else None
+                        ),
+                    }
 
     return {
         "session_files": [str(p) for p in session_files],
         "starts": starts_by_job,
         "dones": dones_by_job,
+        "incomplete": bool(plan_stats.get("incomplete", plan.incomplete)),
     }
 
 

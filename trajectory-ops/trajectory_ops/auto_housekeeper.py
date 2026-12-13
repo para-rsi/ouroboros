@@ -536,6 +536,114 @@ def _problem_identity_key(judge_doc: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
+def resolve_run_explicit_memory_policy(
+    run_id: str,
+    *,
+    state_root: Path,
+    u_local_root: Path,
+) -> dict[str, Any]:
+    """Read frozen `#357` explicit memory & post_run policy from RUN/LAUNCH_POLICY/RUN_MANIFEST (read-only).
+
+    - When explicit `memory` policy is present (including `sources: []`), housekeeper MUST NOT auto-backfill
+      recent runs via `find_prior_u_local_dir`.
+    - Legacy runs without `memory`/`post_run` keys return `explicit_memory=False` so existing behavior stays intact.
+    """
+    state_dir = Path(state_root) / run_id
+    docs: list[dict[str, Any]] = []
+    run_path: Path | None = None
+    for candidate in (
+        state_dir / "LAUNCH_POLICY.json",
+        state_dir / "host" / "LAUNCH_POLICY.json",
+        state_dir / "RUN.json",
+    ):
+        if candidate.is_file() and not candidate.is_symlink():
+            try:
+                d = read_json_object(candidate)
+                docs.append(d)
+                if run_path is None and isinstance(d.get("run_path"), str) and d["run_path"]:
+                    run_path = Path(d["run_path"])
+            except Exception:
+                pass
+    if run_path is not None and run_path.is_dir() and not run_path.is_symlink():
+        for candidate in (run_path / "RUN_MANIFEST.json", run_path / "LAUNCH_POLICY.json"):
+            if candidate.is_file() and not candidate.is_symlink():
+                try:
+                    docs.append(read_json_object(candidate))
+                except Exception:
+                    pass
+
+    memory_cfg: dict[str, Any] | None = None
+    memory_bindings: list[dict[str, Any]] | None = None
+    post_run_cfg: dict[str, Any] | None = None
+    frozen_tree_path: Path | None = None
+
+    for d in docs:
+        if memory_cfg is None and isinstance(d.get("memory"), dict):
+            memory_cfg = d["memory"]
+        if memory_bindings is None and isinstance(d.get("memory_bindings"), list):
+            memory_bindings = [x for x in d["memory_bindings"] if isinstance(x, dict)]
+        if post_run_cfg is None and isinstance(d.get("post_run"), dict):
+            post_run_cfg = d["post_run"]
+        if frozen_tree_path is None and isinstance(d.get("memory_tree_path"), str) and d["memory_tree_path"].strip():
+            cand_tp = Path(d["memory_tree_path"].strip())
+            if cand_tp.is_file() and not cand_tp.is_symlink():
+                frozen_tree_path = cand_tp
+
+    explicit_memory = bool(
+        (isinstance(memory_cfg, dict) and "sources" in memory_cfg and isinstance(memory_cfg["sources"], list))
+        or memory_bindings is not None
+    )
+    prior_dirs: list[Path] = []
+    allowed_roots: list[Path] = [Path(u_local_root)]
+    if explicit_memory:
+        if memory_bindings is not None:
+            for b in memory_bindings:
+                tp = b.get("tree_path")
+                if isinstance(tp, str) and tp.strip():
+                    p = Path(tp.strip())
+                    if p.name == "TREE_NEXT.md" and p.parent.is_dir() and not p.parent.is_symlink():
+                        if p.parent not in prior_dirs:
+                            prior_dirs.append(p.parent)
+                            if p.parent.parent not in allowed_roots:
+                                allowed_roots.append(p.parent.parent)
+                        continue
+                rid_b = b.get("run_id")
+                if isinstance(rid_b, str) and rid_b.strip():
+                    cand_u = Path(u_local_root) / rid_b.strip()
+                    if (cand_u / "U_REPORT.json").is_file() and not cand_u.is_symlink() and cand_u not in prior_dirs:
+                        prior_dirs.append(cand_u)
+        elif isinstance(memory_cfg, dict):
+            for s in memory_cfg.get("sources") or []:
+                if not isinstance(s, dict):
+                    continue
+                parts = s.get("parts")
+                if isinstance(parts, list) and "tree" not in parts:
+                    continue
+                sid = str(s.get("run_id") or s.get("source_id") or "").strip()
+                if not sid:
+                    continue
+                cand_u = Path(u_local_root) / sid
+                if (cand_u / "U_REPORT.json").is_file() and not cand_u.is_symlink() and cand_u not in prior_dirs:
+                    prior_dirs.append(cand_u)
+
+    explicit_auto_u_local: bool | None = None
+    explicit_save_assets: bool | None = None
+    if isinstance(post_run_cfg, dict):
+        if "auto_u_local" in post_run_cfg and isinstance(post_run_cfg["auto_u_local"], bool):
+            explicit_auto_u_local = post_run_cfg["auto_u_local"]
+        if "save_assets" in post_run_cfg and isinstance(post_run_cfg["save_assets"], bool):
+            explicit_save_assets = post_run_cfg["save_assets"]
+
+    return {
+        "explicit_memory": explicit_memory,
+        "prior_u_local_dirs": prior_dirs,
+        "allowed_prior_roots": allowed_roots,
+        "frozen_tree_path": frozen_tree_path,
+        "explicit_auto_u_local": explicit_auto_u_local,
+        "explicit_save_assets": explicit_save_assets,
+    }
+
+
 def find_prior_u_local_dir(
     run_id: str,
     *,
@@ -2067,13 +2175,28 @@ def run_housekeeper_tick(
                             except Exception:
                                 pass
 
-                prior_dir = find_prior_u_local_dir(
+                explicit_policy = resolve_run_explicit_memory_policy(
                     rec.run_id,
-                    lane=lane,
                     state_root=state_root,
                     u_local_root=eff_u_local_root,
                 )
-                prior_rid = prior_dir.name if prior_dir is not None else None
+                if explicit_policy["explicit_auto_u_local"] is False:
+                    continue
+                if explicit_policy["explicit_memory"]:
+                    prior_dirs_for_run: list[Path] = list(explicit_policy["prior_u_local_dirs"])
+                    prior_dir = prior_dirs_for_run[0] if len(prior_dirs_for_run) == 1 else None
+                    prior_rid = prior_dirs_for_run[0].name if prior_dirs_for_run else None
+                    eff_prior_roots = tuple(explicit_policy["allowed_prior_roots"])
+                else:
+                    prior_dir = find_prior_u_local_dir(
+                        rec.run_id,
+                        lane=lane,
+                        state_root=state_root,
+                        u_local_root=eff_u_local_root,
+                    )
+                    prior_dirs_for_run = [prior_dir] if prior_dir is not None else []
+                    prior_rid = prior_dir.name if prior_dir is not None else None
+                    eff_prior_roots = (eff_u_local_root,)
                 if dry_run:
                     if is_reprojection:
                         action_label = (
@@ -2088,6 +2211,8 @@ def run_housekeeper_tick(
                     plan_entry: dict[str, Any] = {
                         "run_id": rec.run_id,
                         "prior_run_id": prior_rid,
+                        "explicit_prior_mode": bool(explicit_policy["explicit_memory"]),
+                        "prior_count": len(prior_dirs_for_run),
                         "action": action_label,
                     }
                     if reproj_rev is not None:
@@ -2118,8 +2243,11 @@ def run_housekeeper_tick(
                         llm_endpoint=eff_llm_endpoint,
                         llm_model=eff_llm_model,
                         llm_timeout_sec=eff_llm_timeout,
-                        prior_u_local_dir=prior_dir,
-                        allowed_prior_roots=(eff_u_local_root,),
+                        prior_u_local_dirs=prior_dirs_for_run,
+                        allowed_prior_roots=eff_prior_roots,
+                        explicit_prior_mode=bool(explicit_policy["explicit_memory"]),
+                        frozen_tree_path=explicit_policy["frozen_tree_path"],
+                        save_assets=explicit_policy["explicit_save_assets"],
                     )
                     proc_entry: dict[str, Any] = {
                         "run_id": rec.run_id,

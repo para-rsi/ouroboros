@@ -1006,6 +1006,12 @@ def _load_prior_handoff_items(
             continue
 
         with lock_cm:
+            from .post_run_ledger import read_publish_state
+
+            pub_state = read_publish_state(pdir)
+            if pub_state.get("tree_revoked") or pub_state.get("revoked"):
+                diagnostics.append("prior_u_local_revoked")
+                continue
             # 1. Require authoritative U_REPORT.json with EXPLICIT lane == expected_lane!
             urep_p = pdir / "U_REPORT.json"
             if not urep_p.is_file() or urep_p.is_symlink():
@@ -3559,7 +3565,7 @@ def synthesize_tech_memory(
         eval_rows_by_id=eval_rows_by_id,
         falsified_certs=falsified_certs,
         context=context,
-        prior_u_local_dirs=() if mode == "agent" else prior_u_local_dirs,
+        prior_u_local_dirs=prior_u_local_dirs,
         allowed_prior_roots=allowed_prior_roots,
         host_unverified_hypotheses=host_unverified_hypotheses,
         t0_id=t0_id,

@@ -81,6 +81,7 @@ from .note_synthesizer import (
     stage_readonly_notes_bundle,
     synthesize_tech_memory,
 )
+from .post_run_ledger import UNSUPPORTED_MEMORY_TASKS
 from .receipts import (
     inspect_darvin_receipts,
     inspect_kaggle_receipts,
@@ -93,6 +94,7 @@ from .redactor import (
     RuleStructuredScanner,
 )
 from .rulers import backtrack_run_eval_rulers
+from .session_reader import extract_per_generation_facts
 
 U_LOCAL_SCHEMA_VERSION = "stage-b-u-local-v1"
 T0_PROMOTION_SCHEMA_VERSION = "stage-b-t0-promotion-v1"
@@ -1641,9 +1643,16 @@ def run_u_local(
     agent_timeout_sec: float = AGENT_TIMEOUT_SEC,
     deny_list_path: Path | None = None,
     deny_list: LaneDenyList | None = None,
+    save_assets: bool | None = None,
+    explicit_prior_mode: bool = False,
+    frozen_tree_path: Path | None = None,
+    frozen_memory_manifest_path: Path | None = None,
+    attempt_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute unified structured offline U-Local for Kaggle, Darvin, or Research (atomic 0700/0600 publish)."""
     validate_single_segment(run_id, "run_id")
+    if attempt_id is not None:
+        validate_single_segment(attempt_id, "attempt_id")
     if expected_lane is not None:
         validate_lane(expected_lane)
     if tech_memory_mode not in VALID_TECH_MEMORY_MODES:
@@ -2501,6 +2510,51 @@ def run_u_local(
     if finish_anchor is not None:
         pending_actions.append("diagnostic_finish_anchor_recorded_not_rm_eligible")
 
+    generation_ledger = extract_per_generation_facts(
+        run_path,
+        context=tech_mem_bundle["context"],
+        eval_rows_by_id=eval_rows_by_id,
+        certs=all_certs,
+        expected_run_id=run_id,
+    )
+    if generation_ledger.get("incomplete"):
+        pending_actions.append("parent_session_generations_incomplete")
+    write_generation_ledger = bool(
+        generation_ledger["generation_count"] > 0
+        or generation_ledger["session_index_present"]
+        or generation_ledger["incomplete"]
+    )
+    show_generation_section = bool(
+        generation_ledger["session_index_present"]
+        or generation_ledger["generation_count"] > 1
+        or generation_ledger["incomplete"]
+    )
+    if show_generation_section:
+        allowed_numbers.extend(
+            [
+                float(generation_ledger["generation_count"]),
+                float(generation_ledger["total_lines_read"]),
+                float(generation_ledger["total_records_read"]),
+            ]
+        )
+        for g_row in generation_ledger["generations"]:
+            allowed_numbers.extend(
+                [
+                    float(g_row["generation"]),
+                    float(g_row["actual_records"]),
+                    float(len(g_row["authoritative_eval_refs"])),
+                    float(len(g_row["redacted_failures"])),
+                    float(len(g_row["redacted_outcomes"])),
+                ]
+            )
+            if g_row.get("first_global_line") is not None:
+                allowed_numbers.append(float(g_row["first_global_line"]))
+            if g_row.get("last_global_line") is not None:
+                allowed_numbers.append(float(g_row["last_global_line"]))
+            if g_row.get("session_id"):
+                allowed_identifiers.append(str(g_row["session_id"]))
+                base_allowed_identifiers.append(str(g_row["session_id"]))
+
     if prior_t0_lb_match is not None and _is_number(prior_t0_lb_match.get("public_lb_score")):
         allowed_numbers.append(float(prior_t0_lb_match["public_lb_score"]))
     if external_noise_band is not None:
@@ -2751,6 +2805,29 @@ def run_u_local(
             "- lane_isolation: `strict_physical_separation`",
         ]
     )
+    if show_generation_section:
+        brief_lines.extend(
+            [
+                "",
+                "## 多代轨迹覆盖摘要",
+                f"- source_kind: `{generation_ledger['source_kind']}`",
+                f"- generation_count: `{generation_ledger['generation_count']}`",
+                f"- total_lines_read: `{generation_ledger['total_lines_read']}`",
+                f"- incomplete: `{str(bool(generation_ledger['incomplete'])).lower()}`",
+            ]
+        )
+        if generation_ledger["missing_generations"]:
+            mg_str = ", ".join(str(g) for g in generation_ledger["missing_generations"])
+            brief_lines.append(f"- missing_generations: `{mg_str}`")
+        for g_row in generation_ledger["generations"]:
+            eval_cnt = len(g_row["authoritative_eval_refs"])
+            fail_cnt = len(g_row["redacted_failures"])
+            out_cnt = len(g_row["redacted_outcomes"])
+            ev_ids = ", ".join(r["eval_id"] for r in g_row["authoritative_eval_refs"][:4]) or "none"
+            brief_lines.append(
+                f"- gen `{g_row['generation']}` session=`{g_row['session_id']}` missing=`{str(bool(g_row['missing'])).lower()}` "
+                f"records=`{g_row['actual_records']}` eval_refs=`{eval_cnt}` failures=`{fail_cnt}` outcomes=`{out_cnt}` refs=`{ev_ids}`"
+            )
     host_only_brief_lines = list(brief_lines)
 
     # Step 8: Build Host-only `TREE_NEXT.md` lines (canonical home for cumulative technical memory)
@@ -2931,10 +3008,16 @@ def run_u_local(
     }
 
     reusable_assets: list[dict[str, Any]] = []
+    promoted_candidate_id = (
+        str(promoted_candidate.get("candidate_id"))
+        if promotion_action == "promote" and isinstance(promoted_candidate, dict) and promoted_candidate.get("candidate_id")
+        else None
+    )
     for erow in ruler_report["rows"]:
         if not (erow["eval_id_verified"] and erow["delivery_passed"] and erow["state"] == "scored" and erow.get("allow_l2")):
             continue
         ident = erow.get("identity") if isinstance(erow.get("identity"), dict) else {}
+        is_promoted = bool(promotion_action == "promote" and promoted_candidate_id is not None and erow["eval_id"] == promoted_candidate_id)
         reusable_assets.append(
             {
                 "candidate_id": erow["eval_id"],
@@ -2948,20 +3031,50 @@ def run_u_local(
                 "ruler_id": erow.get("ruler_id"),
                 "dev_score": erow.get("dev_score"),
                 "allow_l2": bool(erow.get("allow_l2")),
-                "allow_live_export": False if lane == "research_dev" else True,
+                "allow_live_export": False if (lane == "research_dev" or task in UNSUPPORTED_MEMORY_TASKS) else True,
+                "is_promoted_t0": is_promoted,
+                "promotion_verified": is_promoted,
+                "promotion_action": promotion_action,
+                "selection_role": "promoted_t0" if is_promoted else "verified_candidate_only",
             }
         )
 
+    is_supported_live_assets = bool(lane == "live" and task not in UNSUPPORTED_MEMORY_TASKS)
+    if save_assets is False:
+        save_assets_enabled = False
+        selectable_for_next_run = False
+        assets_disabled_reason: str | None = "save_assets_disabled"
+        published_assets: list[dict[str, Any]] = []
+        unselected_candidate_count = len(reusable_assets)
+    elif not is_supported_live_assets:
+        save_assets_enabled = False
+        selectable_for_next_run = False
+        assets_disabled_reason = "unsupported_lane_or_task"
+        published_assets = reusable_assets
+        unselected_candidate_count = 0
+    else:
+        save_assets_enabled = True
+        selectable_for_next_run = True
+        assets_disabled_reason = None
+        published_assets = reusable_assets
+        unselected_candidate_count = 0
+
     reusable_manifest_doc: dict[str, Any] = {
         "schema": REUSABLE_ASSETS_SCHEMA_VERSION,
+        "manifest_role": "candidate_index_only",
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "run_id": run_id,
+        "attempt_id": attempt_id,
         "lane": lane,
         "task": task,
         "semantic_ruler_id": current_ruler_id,
-        "allow_live_export": False if lane == "research_dev" else True,
-        "asset_count": len(reusable_assets),
-        "assets": reusable_assets,
+        "allow_live_export": False if not is_supported_live_assets else True,
+        "save_assets_enabled": save_assets_enabled,
+        "selectable_for_next_run": selectable_for_next_run,
+        "disabled_reason": assets_disabled_reason,
+        "unselected_candidate_count": unselected_candidate_count,
+        "asset_count": len(published_assets),
+        "assets": published_assets,
     }
 
     status_str = "degraded" if degraded_reason is not None else "ok"
@@ -2973,6 +3086,8 @@ def run_u_local(
         "REUSABLE_ASSETS_MANIFEST.json",
         "U_REPORT.json",
     ]
+    if write_generation_ledger:
+        artifacts_written.append("GENERATION_LEDGER.json")
     if tech_memory_doc is not None:
         artifacts_written.extend(["TECH_MEMORY.json", "readonly_notes_bundle"])
     finish_anchor_doc: dict[str, Any] | None = None
@@ -3071,6 +3186,35 @@ def run_u_local(
         "local_vs_lb_divergence": local_vs_lb_divergence,
         "external_receipt_digest": external_receipt_fp["digest"],
         "finish_anchor_diagnostic_written": finish_anchor_doc is not None,
+        "attempt_id": attempt_id,
+        "explicit_prior_mode": bool(explicit_prior_mode),
+        "frozen_memory_manifest_present": bool(
+            frozen_memory_manifest_path is not None
+            and Path(frozen_memory_manifest_path).is_file()
+            and not Path(frozen_memory_manifest_path).is_symlink()
+        ),
+        "frozen_memory_manifest_sha256": (
+            sha256_file(Path(frozen_memory_manifest_path))
+            if (
+                frozen_memory_manifest_path is not None
+                and Path(frozen_memory_manifest_path).is_file()
+                and not Path(frozen_memory_manifest_path).is_symlink()
+            )
+            else None
+        ),
+        "save_assets_enabled": save_assets_enabled,
+        "selectable_for_next_run": selectable_for_next_run,
+        "generation_coverage": {
+            "source_kind": generation_ledger["source_kind"],
+            "session_index_present": generation_ledger["session_index_present"],
+            "generation_count": generation_ledger["generation_count"],
+            "total_lines_read": generation_ledger["total_lines_read"],
+            "total_records_read": generation_ledger["total_records_read"],
+            "incomplete": generation_ledger["incomplete"],
+            "missing_generations": generation_ledger["missing_generations"],
+            "anomalies": generation_ledger["anomalies"],
+            "ledger_written": write_generation_ledger,
+        },
         "artifacts_written": artifacts_written,
     }
 
@@ -3101,6 +3245,34 @@ def run_u_local(
             mode=0o600,
             confined_root=staging_dir,
         )
+        if write_generation_ledger:
+            atomic_write_json(
+                staging_dir / "GENERATION_LEDGER.json",
+                generation_ledger,
+                mode=0o600,
+                confined_root=staging_dir,
+            )
+        # Preserve any previously published verified TREE_NEXT.md for the same run if new agent run fails!
+        existing_verified_tree_bytes: bytes | None = None
+        if output_dir.is_dir() and not output_dir.is_symlink():
+            old_tree_p = output_dir / "TREE_NEXT.md"
+            old_rep_p = output_dir / "U_REPORT.json"
+            if old_tree_p.is_file() and not old_tree_p.is_symlink() and old_rep_p.is_file() and not old_rep_p.is_symlink():
+                try:
+                    old_rep = read_json_object(old_rep_p)
+                    old_ver = old_rep.get("agent_tree_verification")
+                    if (
+                        old_rep.get("run_id") == run_id
+                        and old_rep.get("lane") == lane
+                        and isinstance(old_ver, dict)
+                        and old_ver.get("ok") is True
+                        and isinstance(old_ver.get("tree_sha256"), str)
+                    ):
+                        old_bytes = old_tree_p.read_bytes()
+                        if hashlib.sha256(old_bytes).hexdigest() == old_ver["tree_sha256"]:
+                            existing_verified_tree_bytes = old_bytes
+                except Exception:
+                    existing_verified_tree_bytes = None
         if agent_mode:
             agent_started = time.monotonic()
             agent_verification: dict[str, Any] | None = None
@@ -3133,6 +3305,8 @@ def run_u_local(
                 prior_tree, prior_source = load_prior_tree(
                     run_path=run_path, task=task, state_root=state_root, prior_dirs=all_prior_dirs,
                     allowed_prior_roots=eff_allowed_prior_roots, context=agent_context,
+                    explicit_prior_mode=explicit_prior_mode, frozen_tree_path=frozen_tree_path,
+                    expected_ruler_id=current_ruler_id,
                 )
                 generated_tree = run_agent_tree(
                     staging_dir, prior_tree=prior_tree, settlement=settlement,
@@ -3159,7 +3333,16 @@ def run_u_local(
             if reason is not None:
                 if u_report_doc["readonly_notes_bundle_summary"] is None:
                     shutil.rmtree(staging_dir / "readonly_notes_bundle", ignore_errors=True)
-                atomic_write_text(staging_dir / "TREE_NEXT.md", fallback_tree, mode=0o600, confined_root=staging_dir)
+                if existing_verified_tree_bytes is not None:
+                    atomic_write_text(
+                        staging_dir / "TREE_NEXT.md",
+                        existing_verified_tree_bytes.decode("utf-8"),
+                        mode=0o600,
+                        confined_root=staging_dir,
+                    )
+                    u_report_doc["tech_memory_summary"]["preserved_existing_verified_tree"] = True
+                else:
+                    atomic_write_text(staging_dir / "TREE_NEXT.md", fallback_tree, mode=0o600, confined_root=staging_dir)
                 u_report_doc["tree_g5_verification"] = _sanitize_g5_report_for_output(verify_brief_g5(fallback_tree, []))
                 record_agent_fallback(reason)
             else:

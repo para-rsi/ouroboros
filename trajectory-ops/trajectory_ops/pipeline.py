@@ -75,6 +75,7 @@ from .schemas import (
     validate_sft_dataset_splits,
     validate_sft_sample,
 )
+from .session_reader import DEFAULT_CHUNK_SIZE, inspect_parent_session, iter_parent_session_chunks
 from .sidecar import ARCHIVE_SCHEMA_VERSION
 from .u_local import ResearchArmGate, _extract_direction_and_metric, validate_research_arm_gate
 
@@ -107,15 +108,8 @@ def _compute_redactor_policy_hash() -> str:
 
 
 def _find_parent_session_file(run_path: Path) -> Path | None:
-    traj = run_path / "trajectory/pi-session.jsonl"
-    if traj.is_file() and not traj.is_symlink():
-        return traj
-    ws = run_path / "work/.pi/sessions"
-    if ws.is_dir() and not ws.is_symlink():
-        found = [p for p in sorted(ws.rglob("*.jsonl")) if p.is_file() and not p.is_symlink()]
-        if found:
-            return found[-1]
-    return None
+    plan = inspect_parent_session(run_path)
+    return plan.files[0] if plan.files else None
 
 
 def _parse_epoch_ts(val: Any) -> float | None:
@@ -195,22 +189,36 @@ def _discover_verified_l0_subagents(
     return verified
 
 
-def _compute_l0_receipt_sha(parent_session: Path | None, verified_jobs: list[dict[str, Any]]) -> str:
+def _compute_l0_receipt_sha(
+    parent_sessions: Path | tuple[Path, ...] | list[Path] | None,
+    verified_jobs: list[dict[str, Any]],
+    *,
+    session_index_path: Path | None = None,
+) -> str:
     inventory: list[list[str]] = []
-    if parent_session is not None and parent_session.is_file():
-        inventory.append(["parent_session", parent_session.name, sha256_file(parent_session)])
+    if isinstance(parent_sessions, Path):
+        p_files = [parent_sessions]
+    elif isinstance(parent_sessions, (list, tuple)):
+        p_files = list(parent_sessions)
+    else:
+        p_files = []
+    for pf in p_files:
+        if pf is not None and pf.is_file():
+            inventory.append(["parent_session", pf.name, sha256_file(pf)])
+    if session_index_path is not None and session_index_path.is_file() and not session_index_path.is_symlink():
+        inventory.append(["parent_session_index", session_index_path.name, sha256_file(session_index_path)])
     for j in sorted(verified_jobs, key=lambda x: x["job_id"]):
         inventory.append(["subagent_archived_receipt", j["job_id"], j["receipt_sha256"], j["session_sha256"]])
     return hashlib.sha256(canonical_json_bytes(inventory)).hexdigest()
 
 
-def _read_jsonl_records_strict(path: Path, *, max_lines: int = 5000) -> tuple[list[dict[str, Any]], int]:
+def _read_jsonl_records_strict(path: Path, *, max_lines: int | None = None) -> tuple[list[dict[str, Any]], int]:
     records: list[dict[str, Any]] = []
     bad_lines = 0
     count = 0
     with path.open("rb") as fh:
         for raw in fh:
-            if count >= max_lines:
+            if max_lines is not None and count >= max_lines:
                 break
             count += 1
             if not raw.strip():
@@ -251,7 +259,7 @@ def build_or_load_l1_cache(
     redactor_version: str = REDACTOR_VERSION,
     deny_list_path: Path | None = None,
     deny_list: LaneDenyList | None = None,
-    max_lines_per_session: int = 3000,
+    max_lines_per_session: int | None = None,
     max_subagent_jobs: int = 16,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -272,7 +280,7 @@ def build_or_load_l1_cache(
         raise ValueError(f"Unsealed run rejected for L1 cache ({run_id}): {sealed_err}")
 
     run_path = Path(run_doc["run_path"])
-    parent_session = _find_parent_session_file(run_path)
+    parent_plan = inspect_parent_session(run_path, expected_run_id=run_id)
     verified_jobs = _discover_verified_l0_subagents(
         l0_subagents_root,
         lane=lane,
@@ -281,7 +289,11 @@ def build_or_load_l1_cache(
     )
 
     chain_root = f"chain-{lane}-{run_id}"
-    l0_receipt_sha = _compute_l0_receipt_sha(parent_session, verified_jobs)
+    l0_receipt_sha = _compute_l0_receipt_sha(
+        parent_plan.files,
+        verified_jobs,
+        session_index_path=parent_plan.session_index_path,
+    )
     policy_hash = _compute_redactor_policy_hash()
     salt_fingerprint = hashlib.sha256(f"{lane}:{lane_salt}:{chain_root}".encode("utf-8")).hexdigest()[:24]
     deny_list_sha = _compute_deny_list_sha(deny_list, deny_list_path)
@@ -339,19 +351,46 @@ def build_or_load_l1_cache(
     total_bad_lines = 0
     quarantined_reason: str | None = None
 
-    if parent_session is not None:
-        p_recs, p_bad = _read_jsonl_records_strict(parent_session, max_lines=max_lines_per_session)
-        total_bad_lines += p_bad
-        p_res = redact_batch(p_recs, context=ctx, mapper=mapper)
-        total_scanner_a += int(p_res["scanner_a_hits"])
-        total_scanner_b += int(p_res["scanner_b_hits"])
-        total_unknown += int(p_res["unknown_carrier_count"])
-        raw_hits = _verify_zero_raw_markers(p_res["published_records"])
-        total_raw_markers += len(raw_hits)
-        if p_bad > 0 or p_res["status"] != "passed" or raw_hits:
-            quarantined_reason = "parent_session_failed_g2_redaction_gate"
-        else:
-            parent_redacted = p_res["published_records"]
+    parent_plan_stats: dict[str, Any] = {}
+    if parent_plan.files:
+        for chunk_items, p_bad in iter_parent_session_chunks(
+            run_path,
+            expected_run_id=run_id,
+            chunk_size=DEFAULT_CHUNK_SIZE,
+            max_lines=max_lines_per_session,
+            plan_out=parent_plan_stats,
+        ):
+            total_bad_lines += p_bad
+            raw_chunk = [it.record for it in chunk_items]
+            p_res = redact_batch(raw_chunk, context=ctx, mapper=mapper)
+            total_scanner_a += int(p_res["scanner_a_hits"])
+            total_scanner_b += int(p_res["scanner_b_hits"])
+            total_unknown += int(p_res["unknown_carrier_count"])
+            raw_hits = _verify_zero_raw_markers(p_res["published_records"])
+            total_raw_markers += len(raw_hits)
+            if p_bad > 0 or p_res["status"] != "passed" or raw_hits:
+                quarantined_reason = "parent_session_failed_g2_redaction_gate"
+                break
+            for it, pub_rec in zip(chunk_items, p_res["published_records"]):
+                if isinstance(pub_rec, dict):
+                    enriched = dict(pub_rec)
+                    enriched["_generation"] = it.generation
+                    enriched["_global_line_no"] = it.global_line_no
+                    enriched["_gen_line_no"] = it.gen_line_no
+                    enriched["_gen_session_ref"] = mapper.map_id("session", it.session_id)
+                    parent_redacted.append(enriched)
+                else:
+                    parent_redacted.append(pub_rec)
+    elif parent_plan.incomplete:
+        parent_plan_stats = {
+            "source_kind": parent_plan.source_kind,
+            "session_index_present": parent_plan.session_index_present,
+            "incomplete": True,
+            "missing_generations": list(parent_plan.missing_generations),
+            "anomalies": list(parent_plan.anomalies),
+            "total_lines": 0,
+            "generations_seen": [],
+        }
 
     if quarantined_reason is None:
         for job_info in verified_jobs:
@@ -414,6 +453,13 @@ def build_or_load_l1_cache(
         "cache_hit": False,
         "rebuilt": True,
         "parent_record_count": len(parent_redacted),
+        "parent_source_kind": parent_plan_stats.get("source_kind", parent_plan.source_kind),
+        "parent_session_index_present": bool(parent_plan_stats.get("session_index_present", parent_plan.session_index_present)),
+        "parent_incomplete": bool(parent_plan_stats.get("incomplete", parent_plan.incomplete)),
+        "parent_missing_generations": list(parent_plan_stats.get("missing_generations", parent_plan.missing_generations)),
+        "parent_anomalies": list(parent_plan_stats.get("anomalies", parent_plan.anomalies)),
+        "parent_total_lines": int(parent_plan_stats.get("total_lines", 0)),
+        "parent_generations_count": len(parent_plan_stats.get("generations_seen") or []),
         "subagent_session_count": len(subagents_redacted),
         "scanner_a_hits": total_scanner_a,
         "scanner_b_hits": total_scanner_b,
@@ -736,14 +782,40 @@ def _build_sft_sample_from_l1(
     return sample, link_stats
 
 
-def _index_candidate_decision_events(parent_session: Path | None) -> dict[str, int]:
-    """Trace each candidate's `eval_id` back to its originating assistant decision event index in the parent session."""
-    if parent_session is None or not parent_session.is_file() or parent_session.is_symlink():
+def _index_candidate_decision_events(
+    parent_session_or_run_path: Path | None,
+    *,
+    expected_run_id: str | None = None,
+) -> dict[str, int]:
+    """Trace each candidate's `eval_id` back to its originating assistant decision event index across ALL generations & lines."""
+    if parent_session_or_run_path is None:
         return {}
+    target = Path(parent_session_or_run_path)
     eval_to_decision_idx: dict[str, int] = {}
     last_assistant_idx = 0
+
+    if target.is_dir() and not target.is_symlink():
+        for chunk_items, _bad in iter_parent_session_chunks(
+            target,
+            expected_run_id=expected_run_id,
+            chunk_size=DEFAULT_CHUNK_SIZE,
+            max_lines=None,
+        ):
+            for it in chunk_items:
+                rec = it.record
+                msg = rec.get("message") if isinstance(rec.get("message"), dict) else None
+                if msg is not None and msg.get("role") == "assistant":
+                    last_assistant_idx = it.global_record_index
+                blob = json.dumps(rec, ensure_ascii=False)
+                for eid in _EVAL_ID_RE.findall(blob):
+                    if eid not in eval_to_decision_idx:
+                        eval_to_decision_idx[eid] = last_assistant_idx
+        return eval_to_decision_idx
+
+    if not target.is_file() or target.is_symlink():
+        return {}
     try:
-        with parent_session.open("rb") as fh:
+        with target.open("rb") as fh:
             for idx, raw in enumerate(fh):
                 if not raw.strip():
                     continue
@@ -1039,9 +1111,8 @@ def _build_eval_pairs_for_run(
         if not ok_disk and r.get("join_allowed"):
             disk_failures += 1
 
-    # Trace candidate decision events in parent session for real fork `prefix_ref`
-    parent_sess = _find_parent_session_file(run_path)
-    eval_decision_idx = _index_candidate_decision_events(parent_sess)
+    # Trace candidate decision events across ALL generations & lines in parent session for real fork `prefix_ref`
+    eval_decision_idx = _index_candidate_decision_events(run_path, expected_run_id=run_id)
 
     process_rm_pairs: list[dict[str, Any]] = []
     seen_pair_ids: set[str] = set()
@@ -1420,7 +1491,7 @@ def build_stage_b_pipeline(
     epsilon_dev: float | None = None,
     dual_rater_audit: DualRaterAudit | None = None,
     max_subagent_jobs: int = 64,
-    max_lines_per_session: int = 5000,
+    max_lines_per_session: int | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run end-to-end hardened Stage B L1 cache + L2 frozen views with full G2/G4/G6 & atomic publish gates."""

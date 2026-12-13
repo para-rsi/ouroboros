@@ -390,52 +390,44 @@ def inspect_kaggle_receipts(
 
 
 def _find_session_files_for_run(run_path: Path) -> list[Path]:
-    traj = run_path / "trajectory/pi-session.jsonl"
-    if traj.is_file() and not traj.is_symlink():
-        return [traj]
-    ws = run_path / "work/.pi/sessions"
-    if ws.is_dir() and not ws.is_symlink():
-        return [p for p in sorted(ws.rglob("*.jsonl")) if p.is_file() and not p.is_symlink()]
-    return []
+    from .session_reader import inspect_parent_session
+
+    return list(inspect_parent_session(run_path).files)
 
 
 def _extract_session_event_refs(
     run_id: str,
     run_path: Path,
 ) -> tuple[str | None, dict[tuple[str, str], bytes], list[dict[str, str]]]:
+    from .session_reader import DEFAULT_CHUNK_SIZE, iter_parent_session_chunks
+
     primary_session_id: str | None = None
     event_digests: dict[tuple[str, str], bytes] = {}
     refs: list[dict[str, str]] = []
-    for sf in _find_session_files_for_run(run_path):
-        file_session_id: str | None = None
-        try:
-            with sf.open("rb") as fh:
-                for raw in fh:
-                    if not raw.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw.decode("utf-8"))
-                    except (UnicodeDecodeError, ValueError):
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    if rec.get("type") == "session" and isinstance(rec.get("id"), str):
-                        file_session_id = rec["id"]
-                        primary_session_id = file_session_id
-                        continue
-                    ev_id = rec.get("id")
-                    if isinstance(ev_id, str) and ev_id:
-                        sid = file_session_id or "unknown"
-                        event_digests[(sid, ev_id)] = canonical_json_bytes(rec)
-                        refs.append(
-                            {
-                                "segment": run_id,
-                                "session_id": sid,
-                                "event_id": ev_id,
-                            }
-                        )
-        except OSError:
-            continue
+    for chunk_items, _bad in iter_parent_session_chunks(
+        run_path,
+        expected_run_id=run_id,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+        max_lines=None,
+    ):
+        for it in chunk_items:
+            rec = it.record
+            if rec.get("type") == "session" and isinstance(rec.get("id"), str):
+                primary_session_id = rec["id"]
+                continue
+            ev_id = rec.get("id")
+            if isinstance(ev_id, str) and ev_id:
+                sid = it.session_id or "unknown"
+                if primary_session_id is None and sid != "unknown":
+                    primary_session_id = sid
+                event_digests[(sid, ev_id)] = canonical_json_bytes(rec)
+                refs.append(
+                    {
+                        "segment": run_id,
+                        "session_id": sid,
+                        "event_id": ev_id,
+                    }
+                )
     return primary_session_id, event_digests, refs
 
 
