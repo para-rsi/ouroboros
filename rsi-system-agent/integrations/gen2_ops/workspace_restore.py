@@ -15,13 +15,10 @@ def resolve(args, task, controls):
     if raw is None:
         return None
     sp = controls["startpoint"]
-    post = controls["post_run"]
     if (not args.profile or args.resume or sp["mode"] != "warm" or sp.get("startpoint_path")
             or sp["startpoint_id"] != "task:" + Path(args.kaggle_contract).parent.name
-            or sp["tree_writeback_enabled"] or not sp["isolate_cache"]
-            or controls["submission"]["effective_enabled"] or post["auto_u_local"]
-            or post["update_tree_if_uncontested"]):
-        raise ValueError("workspace snapshot requires an isolated warm task without submission or writeback")
+            or controls["submission"]["effective_enabled"] or getattr(args, "enable_platform", False)):
+        raise ValueError("workspace snapshot requires an isolated warm task without submission")
     root = Path(raw)
     if root != root.resolve(strict=True) or not root.is_relative_to(DISK4):
         raise ValueError("expected an explicit sealed workspace on shared disk")
@@ -47,7 +44,7 @@ def resolve(args, task, controls):
             or not (root / "work" / "candidate" / task.t0_entry).is_file()):
         raise ValueError("workspace snapshot differs from task")
     for name, source in (("TREE.md", args.tree), ("DEV_BRIEF.md", args.dev_brief)):
-        if (root / name).exists() and (not source or (root / name).read_bytes() != Path(source).read_bytes()):
+        if source and (root / name).exists() and (root / name).read_bytes() != Path(source).read_bytes():
             raise ValueError(f"workspace snapshot requires matching {name}")
     return root
 

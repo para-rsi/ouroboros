@@ -261,7 +261,8 @@ _NTL_LEGACY_WRITE_RULE = (
 def _uses_ntl_online_test_pool(task, profile) -> bool:
     """Apply the Route B owner authorization to the legacy NTL launch pack."""
     return bool(
-        _extract_mapping_or_attr(task, "competition", "") == "name-that-llm"
+        _extract_mapping_or_attr(task, "workspace_snapshot") is None
+        and _extract_mapping_or_attr(task, "competition", "") == "name-that-llm"
         and _extract_mapping_or_attr(task, "round_id", "") in ("ntl-oot15-v2.1", "ntl-oot15-v2-pack")
         and _extract_mapping_or_attr(task, "platform_submissions_disabled_reason", "") == _NTL_LEGACY_SUBMISSION_REASON
         and isinstance(profile, dict)
@@ -270,6 +271,16 @@ def _uses_ntl_online_test_pool(task, profile) -> bool:
         and profile["submission"]["effective_enabled"]
         and profile["submission"]["accounts"]
     )
+
+
+def _pool_rules(rules, ordered_accounts, *, legacy):
+    """Render only the current test account order, leaving historical score provenance intact."""
+    if legacy:
+        rules = _without_ntl_legacy_write_rule(rules)
+    order = " → ".join(ordered_accounts)
+    rules = re.sub(r"Live Kaggle submissions use test account `[^`]+` only",
+                   f"Live Kaggle submissions use the authorized account order `{order}`", rules)
+    return re.sub(r"\(test account `[^`]+`, daily cap", f"(authorized accounts `{order}`, daily cap", rules)
 
 
 def _without_ntl_legacy_write_rule(rules: str) -> str:
@@ -286,6 +297,8 @@ def _contract_forbids_platform_submission(
     """Return a non-empty reason when canonical contract/profile JSON flags (or legacy rules.md) forbid online submissions."""
     # 1. Canonical top-level Kaggle contract fields (accepted by KaggleTask):
     #    platform_submissions_disabled, online_submit_allowed, enable_platform, platform_submissions_disabled_reason
+    if _extract_mapping_or_attr(task, "workspace_snapshot") is not None:
+        return "workspace snapshot forbids platform submissions"
     ntl_online_pool = task is not None and _uses_ntl_online_test_pool(task, profile)
     if task is not None and not ntl_online_pool:
         if (
@@ -947,7 +960,8 @@ def apply_profile_to_args(args, profile: dict):
     args._tree_enabled = bool(sp["tree_enabled"])
     args._tree_writeback_enabled = bool(sp["tree_writeback_enabled"]) and not bool(getattr(args, "no_tree_writeback", False))
     args.tree = Path(sp["tree_path"]) if (sp["tree_enabled"] and sp.get("tree_path")) else None
-    args.tree_writeback = Path(sp["tree_path"]) if (args._tree_writeback_enabled and sp.get("tree_path")) else None
+    # A fresh Kaggle profile publishes only via the Board's per-run U-Local hook.
+    args.tree_writeback = args.tree if args._tree_writeback_enabled and (args.task != "kaggle" or args.resume) else None
     args.dev_brief = Path(sp["dev_brief_next_path"]) if sp.get("dev_brief_next_path") else None
 
     # Resources
@@ -1123,6 +1137,8 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         sp = dict(profile["startpoint"])
         sp["tree_writeback_enabled"] = bool(sp["tree_writeback_enabled"]) and not no_writeback_flag
         raw_tree_wb = sp.get("tree_path") if sp["tree_writeback_enabled"] else None
+        if args.task == "kaggle" and not getattr(args, "resume", False):
+            raw_tree_wb = None
         effective_tree_writeback = (
             Path(raw_tree_wb).resolve()
             if (raw_tree_wb and not _is_published_tree_next_path(raw_tree_wb))
@@ -1380,11 +1396,12 @@ def resolve_launch_controls(args, *, binding=None, task=None):
         )
 
     # 4d. Public research skill & offline prior-art mount gate
-    # Automatically hidden when mode != live, line == rsi-research, or L1+L2+L3 are all OFF.
+    # Automatically hidden when mode != live, line == rsi-research, or all public research channels are off.
     public_research_allowed = bool(
         args.mode == "live"
         and not is_research_line
-        and (l1_resolved["effective_enabled"] or l2_resolved["enabled"] or l3_resolved["effective_enabled"])
+        and (l1_resolved["effective_enabled"] or l2_resolved["enabled"] or l3_resolved["effective_enabled"]
+             or fetch_resolved["enabled"] or paper_resolved["enabled"])
     )
 
     # 5. Submission accounts & zhitaoz gate + contract write-ban fail-closed enforcement (P0)
@@ -1501,17 +1518,35 @@ def _require_live_network(args, task) -> None:
             raise ValueError("\n".join(errors))
 
 
-def _ntl_submission_pool(judge_config: dict, ordered_accounts: list[str]) -> dict[str, dict]:
+def _bind_submission_pool(task, profile, judge_config, ordered_accounts):
+    """Use the test pool for explicit fresh Direct ZIP choices and approved legacy packs."""
+    if not ordered_accounts or not profile or profile.get("line") != "kaggle-live":
+        return None
+    if not _uses_ntl_online_test_pool(task, profile):
+        if (_extract_mapping_or_attr(task, "type") != "direct_zip"
+                or profile["startpoint"]["mode"] not in ("warm", "greenfield")
+                or not profile["submission"]["effective_enabled"]
+                or _contract_forbids_platform_submission(task, profile=profile)
+                or not judge_config.get("accounts_file") or not judge_config.get("allowed_accounts")
+                or set(ordered_accounts) <= set(judge_config["allowed_accounts"])):
+            return None
+    competition = _extract_mapping_or_attr(task, "competition")
+    profiles = _submission_pool(judge_config, ordered_accounts, competition)
+    judge_config["allowed_accounts"] = list(profiles)
+    return profiles
+
+
+def _submission_pool(judge_config: dict, ordered_accounts: list[str], competition: str) -> dict[str, dict]:
     """Bind the chosen eligible accounts without reading token contents."""
     pool = _load_private_pool_entries(DEFAULT_KAGGLE_POOL_PATH)
     if pool is None:
-        raise ValueError("NTL submission requires a readable private Kaggle account pool")
+        raise ValueError("Test submission requires a readable private Kaggle account pool")
     locked_main = str(judge_config.get("locked_main_account") or MAIN_ACCOUNT_NAME).strip().lower()
     eligible = {}
     for entry in pool:
         owner = str(entry.get("owner") or entry.get("name") or "").strip().lower()
         excluded = {str(comp).lower() for comp in (entry.get("exclude_competitions") or ())}
-        if not owner or not _entry_is_enabled(entry) or "name-that-llm" in excluded:
+        if not owner or not _entry_is_enabled(entry) or competition.lower() in excluded:
             continue
         if _entry_is_main_account(entry, main_names={locked_main, MAIN_ACCOUNT_NAME}):
             continue
@@ -1695,6 +1730,15 @@ def fixture_budget():
 def _apply_profile_budget_caps(budget_config: dict, args) -> dict:
     """Enforce profile timing_budget caps (max_requests, max_cost_usd, account_max_cost_usd) without loosening contract."""
     updated = dict(budget_config or {})
+    if getattr(args, "_profile", None) and args.task == "kaggle" and not args.resume and updated.get("pricing"):
+        # Contract alternatives are a selection menu, not extra live relay routes.
+        selected = None if args.no_subagent else args.subagent_model
+        if selected and updated.get("allowed_models") and selected not in updated["allowed_models"]:
+            raise ValueError("subagent_model_not_in_contract")
+        updated["subagent_model"] = selected
+        updated["allowed_models"] = [updated["pricing"]["model"]]
+        if updated["pricing"].get("allowed_models"):
+            updated["pricing"] = {**updated["pricing"], "allowed_models": []}
     prof_reqs = getattr(args, "_profile_max_requests", None)
     if prof_reqs is not None:
         req_val = int(prof_reqs)
@@ -1775,7 +1819,7 @@ def _resolve_kaggle_readonly_mounts(
                 source_map,
                 public_data_allowlist=frozen_sp.get("public_data_allowlist"),
             )
-    if sp_ctrl.get("mode") == "greenfield" and bool(sp_ctrl.get("isolate_cache", False)):
+    if sp_ctrl.get("mode") in ("warm", "greenfield") and bool(sp_ctrl.get("isolate_cache", False)):
         return filter_greenfield_readonly(
             source_map,
             public_data_allowlist=sp_ctrl.get("public_data_allowlist"),
@@ -1900,10 +1944,7 @@ def setup(args, run, private, box, *, existing=None):
     ordered_accounts = controls_pre["submission"]["accounts"]
     if controls_pre["submission"]["effective_enabled"] and not args.platform_config:
         raise ValueError("platform_config is required when submission is enabled")
-    account_profiles = None
-    if ntl_online_pool:
-        account_profiles = _ntl_submission_pool(judge_config, ordered_accounts)
-        judge_config["allowed_accounts"] = list(account_profiles)
+    account_profiles = _bind_submission_pool(raw_contract, getattr(args, "_profile", None), judge_config, ordered_accounts)
     if ordered_accounts:
         raw_contract = _apply_account_order_to_task_dict(
             raw_contract,
@@ -1958,7 +1999,7 @@ def setup(args, run, private, box, *, existing=None):
         accounts_path = private / "KAGGLE_ACCOUNTS.json"
         write_object(accounts_path, {"accounts": account_profiles})
         judge_config["accounts_file"] = str(accounts_path)
-        rules = _without_ntl_legacy_write_rule(rules)
+        rules = _pool_rules(rules, ordered_accounts, legacy=ntl_online_pool)
     platform_cfg_out = dict(judge_config)
     platform_cfg_out["allow_main_account_explicit_ack"] = bool(
         controls_pre["submission"].get("allow_main_account_explicit_ack", False)
@@ -3814,9 +3855,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
                     warnings.append(msg)
         if ordered_accounts:
             try:
-                if ntl_online_pool:
-                    account_profiles = _ntl_submission_pool(judge_config, ordered_accounts)
-                    judge_config["allowed_accounts"] = list(account_profiles)
+                account_profiles = _bind_submission_pool(task, profile, judge_config, ordered_accounts)
                 updated_dict = _apply_account_order_to_task_dict(
                     asdict(task),
                     ordered_accounts,
@@ -4035,8 +4074,8 @@ def preflight_only(args, *, clock=time.time) -> dict:
         mounted_readonly.append({"container_path": "/assets", "host_path": "<run>/_asset_delivery/visible",
                                  "kind": "shared_public_assets"})
     has_gpu_borrow = bool(args.mode == "live" and not getattr(args, "dry_run", False))
-    if ntl_online_pool:
-        rules = _without_ntl_legacy_write_rule(rules)
+    if account_profiles is not None:
+        rules = _pool_rules(rules, ordered_accounts, legacy=ntl_online_pool)
     preflight_sub_ban = _contract_forbids_platform_submission(
         task, profile=getattr(args, "_profile", None), rules_path=args.rules, rules_text=rules
     )
@@ -4516,14 +4555,8 @@ def _load_solver_handoff(args):
     if not getattr(args, "solver_handoff", None):
         return None
     if (not args.profile or args.task != "kaggle" or args.resume or not args.rules
-            or args._startpoint_mode != "warm" or not args.tree or not args.dev_brief
-            or not args.no_tree_writeback or args.no_default_skills or args.worker != "gpu16"
-            or args.image_profile != "full" or args._profile["startpoint"]["tree_writeback_enabled"]):
-        raise ValueError("incompatible_solver_handoff")
-    if (args.enable_platform or not args.no_subagent or args._profile["alt_worker"]["enabled"]
-            or args._profile["batch_llm"]["enabled"] or args.auth_mode != "subscription"
-            or args.quota_policy != "pause" or args.thinking != "high"):
-        raise ValueError("solver_handoff_requires_isolated_route")
+            or args._startpoint_mode != "warm" or not args.dev_brief):
+        raise ValueError("incompatible_solver_handoff: requires an explicit warm task and published brief")
     td = args.rules.parent
     path = td.parent / "_solver_handoffs" / (td.name + ".json")
     raw = path.read_bytes()
@@ -4532,24 +4565,29 @@ def _load_solver_handoff(args):
     h = json.loads(raw)
     if (not isinstance(h, dict) or not isinstance(h.get("pins"), dict)
             or not all(isinstance(h.get(k), str) and h[k] for k in
-                       ("task", "model", "source_run", "tree_sha256", "brief_sha256",
+                       ("task", "source_run", "tree_sha256", "brief_sha256",
                         "skills_dir", "skill", "public_dir", "mount_name", "cli", "note"))):
         raise ValueError("invalid_solver_handoff")
     if (td.name != h["task"] or args._startpoint_id != "task:" + td.name
-            or args.model != h["model"] or args.tree.name != "TREE_NEXT.md"
-            or args.tree.parent.name != "u-local" or args.tree.parent.parent.name != h["source_run"]
-            or args.dev_brief != args.tree.with_name("DEV_BRIEF_NEXT.md")
-            or args.default_skills_dir != Path(h["skills_dir"]) or args.skill != [Path(h["skill"])]):
+            or args.dev_brief.name != "DEV_BRIEF_NEXT.md" or args.dev_brief.parent.name != "u-local"
+            or args.dev_brief.parent.parent.name != h["source_run"]
+            or (args.tree and args.tree != args.dev_brief.with_name("TREE_NEXT.md"))
+            or args.skill != [Path(h["skill"])]):
         raise ValueError("solver_handoff_mismatch")
     folder, cli = Path(h["public_dir"]), Path(h["cli"])
     if not folder.is_dir() or not os.access(cli, os.X_OK) or not cli.is_file():
         raise ValueError("solver_handoff_unavailable")
     files = {str(p) for p in folder.iterdir()} | {str(cli), str(args.skill[0] / "SKILL.md"),
-            str(args.default_skills_dir.parent / "GOAL.md")}
-    files.update(str(p) for p in args.default_skills_dir.glob("*/SKILL.md"))
+            str(Path(h["skills_dir"]).parent / "GOAL.md")}
+    files.update(str(p) for p in Path(h["skills_dir"]).glob("*/SKILL.md"))
     if files != set(h["pins"]):
         raise ValueError("solver_handoff_inventory_changed")
-    for f, expected in [*h["pins"].items(), (args.tree, h["tree_sha256"]), (args.dev_brief, h["brief_sha256"])]:
+    files_to_check = [*h["pins"].items(), (args.dev_brief, h["brief_sha256"])]
+    if args.tree:
+        files_to_check.append((args.tree, h["tree_sha256"]))
+    else:
+        h["note"] = "本轮未挂载经验树，材料中的树引用仅描述原发布记录。\n" + h["note"]
+    for f, expected in files_to_check:
         if not Path(f).is_file() or hashlib.sha256(Path(f).read_bytes()).hexdigest() != expected:
             raise ValueError("solver_handoff_file_changed")
     return h

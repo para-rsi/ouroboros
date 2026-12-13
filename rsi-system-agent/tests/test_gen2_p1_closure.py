@@ -509,7 +509,7 @@ def test_ntl_route_b_uses_ordered_pool_and_rejects_unavailable_accounts(tmp_path
     monkeypatch.setattr(gen2_run, "private_file", private_file)
     legacy_platform = {"allowed_accounts": ["lilac1996"]}
     requested = ["maqiancheng93", "aodiwang"]
-    selected = gen2_run._ntl_submission_pool(legacy_platform, requested)
+    selected = gen2_run._submission_pool(legacy_platform, requested, "name-that-llm")
     assert list(selected) == requested
     assert checked_paths == [test_paths[name] for name in requested]
 
@@ -523,4 +523,28 @@ def test_ntl_route_b_uses_ordered_pool_and_rejects_unavailable_accounts(tmp_path
 
     for acct in ("lilac1996", "disabled", "zhitaoz", "alias_main", "unknown"):
         with pytest.raises(ValueError, match=f"kaggle_account_not_allowed:{acct}"):
-            gen2_run._ntl_submission_pool(legacy_platform, [acct])
+            gen2_run._submission_pool(legacy_platform, [acct], "name-that-llm")
+
+    profile = {"line": "kaggle-live", "startpoint": {"mode": "warm"},
+               "submission": {"effective_enabled": True, "accounts": requested}}
+    direct = {"competition": "demo", "type": "direct_zip"}
+    platform = dict(legacy_platform, accounts_file="provisioned")
+    assert gen2_run._bind_submission_pool(dict(direct, type="type_c"), profile, platform, requested) is None
+    assert gen2_run._bind_submission_pool(dict(direct, workspace_snapshot="snap"), profile, platform, requested) is None
+    assert list(gen2_run._bind_submission_pool(direct, profile, platform, requested)) == requested
+    assert platform["allowed_accounts"] == requested
+
+
+def test_profile_relay_only_exposes_selected_routes():
+    budget = dict(gen2_run.fixture_budget(), allowed_models=["gen2-fixture", "one", "two"], subagent_model="one")
+    args = SimpleNamespace(_profile={"line": "kaggle-live"}, task="kaggle", resume=False,
+                           no_subagent=True, subagent_model=None)
+    disabled = gen2_run._apply_profile_budget_caps(budget, args)
+    assert disabled["allowed_models"] == ["gen2-fixture"] and disabled["subagent_model"] is None
+    args.no_subagent = False
+    args.subagent_model = "two"
+    assert gen2_run._apply_profile_budget_caps(budget, args)["subagent_model"] == "two"
+    args.subagent_model = "unapproved"
+    with pytest.raises(ValueError, match="not_in_contract"):
+        gen2_run._apply_profile_budget_caps(budget, args)
+    assert budget["subagent_model"] == "one"

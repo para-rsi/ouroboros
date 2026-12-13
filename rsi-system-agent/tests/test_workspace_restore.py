@@ -30,12 +30,13 @@ def test_workspace_requires_sealed_fresh_isolated_task(tmp_path, monkeypatch):
         for item in [root, *paths]:
             item.chmod(item.stat().st_mode & ~0o222)
         assert ws.resolve(args, task, ctrl) == root
-        for obj, key in [(sp, "tree_writeback_enabled"), (ctrl["submission"], "effective_enabled"),
-                         (ctrl["post_run"], "auto_u_local")]:
-            obj[key] = True
-            with pytest.raises(ValueError, match="isolated"):
-                ws.resolve(args, task, ctrl)
-            obj[key] = False
+        sp.update(tree_writeback_enabled=True, isolate_cache=False)
+        ctrl["post_run"].update(auto_u_local=True, update_tree_if_uncontested=True)
+        assert ws.resolve(args, task, ctrl) == root
+        ctrl["submission"]["effective_enabled"] = True
+        with pytest.raises(ValueError, match="without submission"):
+            ws.resolve(args, task, ctrl)
+        ctrl["submission"]["effective_enabled"] = False
         for name in [".pi", "auth.json", "JUDGE.json"]:
             work = root / "work"
             work.chmod(0o700)
