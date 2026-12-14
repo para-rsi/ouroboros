@@ -18,13 +18,13 @@ sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 from gen2_harness.contracts import stored_path, verify_delivery
 from gen2_harness.gpu_switch import Card, TargetBusy
 from integrations.gen2_ops._host import read_object, write_object
-from integrations.gen2_ops.gpu_ledger import GpuContract, GpuLedger
+from integrations.gen2_thin._gpu import GpuContract, GpuLedger
 from integrations.gen2_thin.artifacts import Artifacts
 from integrations.gen2_thin.assets import Assets
 from integrations.gen2_thin.board import write_late_scores
 from integrations.gen2_thin.boundary import local_private
 from integrations.gen2_thin.cli import call
-from integrations.gen2_thin.egress_gate import approved_address
+from integrations.gen2_thin.egress_gate import resolve_route
 from integrations.gen2_thin.eval_queue import EvalQueue
 from integrations.gen2_thin.executor import Pi
 from integrations.gen2_thin.model_relay import ModelRelay, RequestBudget, UnixHTTPConnection, serve
@@ -44,17 +44,32 @@ def test_egress_denies_private_mixed_and_host_addresses(address):
         return [(None, None, None, None, (ip, 0)) for ip in ("1.1.1.1", address)]
 
     with pytest.raises(PermissionError):
-        approved_address("pypi.org", 443, ["pypi.org"], {443}, {ipaddress.ip_address("93.184.216.34")}, resolve)
+        resolve_route(
+            "pypi.org",
+            443,
+            allowed_domains=["pypi.org"],
+            ports={443},
+            denied={ipaddress.ip_address("93.184.216.34")},
+            resolve=resolve,
+        )
     with pytest.raises(PermissionError):
-        approved_address("pypi.org.evil.test", 443, ["pypi.org"], {443}, set(), resolve)
+        resolve_route("pypi.org.evil.test", 443, allowed_domains=["pypi.org"], ports={443}, denied=set(), resolve=resolve)
 
 
 def test_egress_pins_public_address_and_rejects_alternate_proxies():
     resolve = lambda *args, **kw: [(None, None, None, None, ("1.1.1.1", 0))]
-    assert str(approved_address("files.pythonhosted.org", 443, ["*.pythonhosted.org"], {443}, set(), resolve)) == "1.1.1.1"
+    route = resolve_route(
+        "files.pythonhosted.org",
+        443,
+        allowed_domains=["*.pythonhosted.org"],
+        ports={443},
+        denied=set(),
+        resolve=resolve,
+    )
+    assert str(route.ip) == "1.1.1.1"
     for port in (17890, 17891, 7890):
         with pytest.raises(PermissionError):
-            approved_address("pypi.org", port, ["pypi.org"], {port}, set(), resolve)
+            resolve_route("pypi.org", port, allowed_domains=["pypi.org"], ports={port}, denied=set(), resolve=resolve)
 
 
 def test_private_boundary_rejects_export_and_bind_alias():
@@ -474,6 +489,147 @@ def test_egress_smart_split_routing_and_security_wall(tmp_path):
                 assert client_sock.recv(256).startswith(b"HTTP/1.1 403")
     rows = [json.loads(line) for line in audit_path.read_text().splitlines() if line.strip()]
     assert rows and rows[0]["host"] == "blocked.test" and rows[0]["route"] == "denied" and rows[0]["status"] == 403
+
+
+def test_egress_default_telemetry_blocklist_skips_on_error_while_real_errors_report(tmp_path):
+    import socket as sock_mod
+    from integrations.gen2_thin.egress_gate import DEFAULT_DIRECT_DOMAINS, EgressGate
+
+    def send_raw(sock_path: Path, payload: bytes) -> str:
+        with sock_mod.socket(sock_mod.AF_UNIX) as client_sock:
+            client_sock.connect(str(sock_path))
+            client_sock.sendall(payload)
+            return client_sock.recv(4096).decode("utf-8")
+
+    def fake_resolve(host, port, **kw):
+        if host == "dns-fail.example.com":
+            raise OSError("dns timeout")
+        return [(None, None, None, None, ("101.6.15.130", 0))]
+
+    # Grab an unused loopback port to deterministically trigger upstream proxy 502
+    with sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_proxy_port = probe.getsockname()[1]
+
+    errors = []
+
+    def on_error(tool, code, msg, http_status=None):
+        errors.append((tool, code, msg, http_status))
+
+    audit_path = tmp_path / "egress-audit.jsonl"
+    with TemporaryDirectory(prefix="g2e391-", dir="/tmp") as sock_dir:
+        sock_path = Path(sock_dir) / "e.sock"
+        gate = EgressGate(
+            sock_path,
+            domains=("pypi.org", "dns-fail.example.com"),
+            allow_public=False,
+            blocked_domains=("forbidden-nist.example.com",),
+            direct_domains=DEFAULT_DIRECT_DOMAINS,
+            denied=frozenset(),
+            resolve=fake_resolve,
+            upstream=("127.0.0.1", closed_proxy_port),
+            audit_log=audit_path,
+            on_error=on_error,
+        )
+        with serve(gate):
+            # (a) Default silent telemetry blocklist: returns 403 + writes audit log, but NEVER triggers on_error
+            for req in (
+                b"CONNECT mobile.events.data.microsoft.com:443 HTTP/1.1\r\nHost: mobile.events.data.microsoft.com:443\r\n\r\n",
+                b"CONNECT MOBILE.EVENTS.DATA.MICROSOFT.COM.:443 HTTP/1.1\r\nHost: MOBILE.EVENTS.DATA.MICROSOFT.COM.:443\r\n\r\n",
+                b"GET http://mobile.events.data.microsoft.com/OneCollector/1.0/ HTTP/1.1\r\nHost: mobile.events.data.microsoft.com\r\n\r\n",
+                b"HEAD http://mobile.events.data.microsoft.com/ HTTP/1.1\r\nHost: mobile.events.data.microsoft.com\r\n\r\n",
+            ):
+                resp = send_raw(sock_path, req)
+                assert resp.startswith("HTTP/1.1 403")
+                body = json.loads(resp.split("\r\n\r\n", 1)[1])
+                assert body["http_status"] == 403 and body["error_code"] == "egress_policy_denied"
+            assert errors == []
+
+            # (b) Custom competition blocked_domains MUST still return 403 and trigger on_error
+            resp = send_raw(
+                sock_path,
+                b"CONNECT forbidden-nist.example.com:443 HTTP/1.1\r\nHost: forbidden-nist.example.com:443\r\n\r\n",
+            )
+            assert resp.startswith("HTTP/1.1 403")
+            assert len(errors) == 1
+            assert errors[-1][0] == "egress" and errors[-1][1] == "egress_policy_denied" and errors[-1][3] == 403
+            assert "forbidden-nist.example.com:443" in errors[-1][2]
+
+            # (c) Other real denials / failures MUST still trigger on_error
+            # Non-allowlisted domain
+            resp = send_raw(
+                sock_path,
+                b"CONNECT unlisted.example.org:443 HTTP/1.1\r\nHost: unlisted.example.org:443\r\n\r\n",
+            )
+            assert resp.startswith("HTTP/1.1 403")
+            assert len(errors) == 2 and errors[-1][3] == 403
+
+            # Internal / loopback host
+            resp = send_raw(
+                sock_path,
+                b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n",
+            )
+            assert resp.startswith("HTTP/1.1 403")
+            assert len(errors) == 3 and errors[-1][3] == 403
+
+            # Refused port even when host is in DEFAULT_BLOCKED_DOMAINS
+            resp = send_raw(
+                sock_path,
+                b"CONNECT mobile.events.data.microsoft.com:22 HTTP/1.1\r\nHost: mobile.events.data.microsoft.com:22\r\n\r\n",
+            )
+            assert resp.startswith("HTTP/1.1 403")
+            assert len(errors) == 4 and "destination port refused" in errors[-1][2]
+
+            # DNS failure (fail-closed 403)
+            resp = send_raw(
+                sock_path,
+                b"CONNECT dns-fail.example.com:443 HTTP/1.1\r\nHost: dns-fail.example.com:443\r\n\r\n",
+            )
+            assert resp.startswith("HTTP/1.1 403")
+            assert len(errors) == 5 and "DNS" in errors[-1][2]
+
+            # Upstream proxy unreachable (502)
+            resp = send_raw(
+                sock_path,
+                b"CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n",
+            )
+            assert resp.startswith("HTTP/1.1 502")
+            assert len(errors) == 6 and errors[-1][3] == 502
+
+    # Also verify allow_public=True mode keeps default telemetry silent while custom blocked triggers on_error
+    public_errors = []
+    with TemporaryDirectory(prefix="g2e391p-", dir="/tmp") as sock_dir:
+        sock_path = Path(sock_dir) / "ep.sock"
+        gate_pub = EgressGate(
+            sock_path,
+            allow_public=True,
+            blocked_domains=("forbidden-nist.example.com",),
+            denied=frozenset(),
+            resolve=fake_resolve,
+            audit_log=audit_path,
+            on_error=lambda tool, code, msg, http_status=None: public_errors.append((tool, code, msg, http_status)),
+        )
+        with serve(gate_pub):
+            assert send_raw(
+                sock_path,
+                b"CONNECT mobile.events.data.microsoft.com:443 HTTP/1.1\r\nHost: mobile.events.data.microsoft.com:443\r\n\r\n",
+            ).startswith("HTTP/1.1 403")
+            assert public_errors == []
+            assert send_raw(
+                sock_path,
+                b"CONNECT forbidden-nist.example.com:443 HTTP/1.1\r\nHost: forbidden-nist.example.com:443\r\n\r\n",
+            ).startswith("HTTP/1.1 403")
+            assert len(public_errors) == 1 and public_errors[0][3] == 403
+
+    # Audit log retained 100% of telemetry-blocked and real-error requests
+    rows = [json.loads(line) for line in audit_path.read_text().splitlines() if line.strip()]
+    telemetry_rows = [
+        r for r in rows
+        if r["host"].rstrip(".") == "mobile.events.data.microsoft.com" and r["port"] in (80, 443)
+    ]
+    assert len(telemetry_rows) == 5
+    assert all(r["route"] == "denied" and r["status"] == 403 and r["error"] == "destination host blocked" for r in telemetry_rows)
+    assert any(r["host"] == "forbidden-nist.example.com" and r["status"] == 403 for r in rows)
 
 
 def test_docker_tmp_mounts_multicore_blas_and_vllm_profile(tmp_path):

@@ -313,7 +313,7 @@ class Pi:
                 "---\n"
                 f"name: {self.subagent_name}\n"
                 f"description: 通用编码、EDA 与实验执行子代理（绑定 {self.subagent_model}，共享 /work、/scratch、GPU 与 Host CLI）\n"
-                "tools: read, bash, edit, write, find, grep, ls\n"
+                "tools: read, bash, edit, write, grep, ls\n"
                 f"model: {model_spec}\n"
                 "---\n\n"
                 f"{short_card}\n\n"
@@ -330,7 +330,7 @@ class Pi:
                 f"name: {self.alt_worker_name}\n"
                 f"description: Director 专属异构专家顾问（绑定 {self.alt_worker_model}，单场硬上限 {cap_note} 次；仅限选方向、破局构想或关键挑刺）\n"
                 "caller_scope: director_only\n"
-                "tools: read, find, grep, ls\n"
+                "tools: read, grep, ls\n"
                 f"model: {alt_spec}\n"
                 "---\n\n"
                 f"你是 Director 专属限次异构智囊（`{self.alt_worker_model}`，单场硬上限 {cap_note} 次，仅主控可调用）。\n"
@@ -362,7 +362,7 @@ class Pi:
             cmd.extend(["--session", str(session_file)])
         else:
             cmd.extend(["--session-id", session])
-        selected_tools = list(tools) if tools is not None else ["read", "bash", "edit", "write", "find", "grep", "ls"]
+        selected_tools = list(tools) if tools is not None else ["read", "bash", "edit", "write", "grep", "ls"]
         extra_tools: list[str] = []
         for ext in self.extensions:
             ext_name = Path(ext).name

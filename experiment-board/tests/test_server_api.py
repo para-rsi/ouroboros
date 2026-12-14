@@ -100,7 +100,6 @@ class ServerApiTests(unittest.TestCase):
             mlebench_source_dir=None,
             mlebench_data_dir=None,
             shared_gpu_sched_path=None,
-            legacy_gpu_sched_path=None,
             enable_live_kaggle=False,
             enable_auto_summary=False,
             operator_token="test-operator-token-api",
@@ -250,7 +249,7 @@ class ServerApiTests(unittest.TestCase):
         # Static index and path traversal rejection
         st, html = self._get("/")
         self.assertEqual(st, 200)
-        self.assertIn("RSI Experiment Board", html)
+        self.assertIn("<title>Ouroboros</title>", html)
 
         st, trav = self._get("/web/../../board/config.py")
         self.assertEqual(st, 403)
@@ -316,7 +315,6 @@ class ServerApiTests(unittest.TestCase):
             mlebench_source_dir=None,
             mlebench_data_dir=None,
             shared_gpu_sched_path=None,
-            legacy_gpu_sched_path=None,
             enable_live_kaggle=False,
             enable_auto_summary=False,
             operator_token="test-operator-token-api",

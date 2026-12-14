@@ -20,7 +20,7 @@ RESEARCH_HOST = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host")
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
 from integrations.gen2_ops import kaggle_account
-from integrations.gen2_ops.kaggle_account import KaggleProcess, _sdk
+from integrations.gen2_ops.kaggle_account import BUILTIN_KAGGLE_DELIVERY_SRC, KaggleProcess, _sdk
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge, PlatformUnavailable
 from integrations.gen2_ops.subscription_auth import SubscriptionAuthError
 from integrations.gen2_thin.model_budget import Pricing, RequestBudget
@@ -318,8 +318,8 @@ def test_type_c_visibility_timeout_then_second_tick_recovers_to_dataset_wait(tmp
     binding = fixture_task(tmp_path, kind="type_c")
     run, identity = setup_delivery(tmp_path, binding)
     real_stage = KaggleProcess(
-        FIXTURE_HOST / ".venv/bin/python",
-        FIXTURE_HOST,
+        sys.executable,
+        BUILTIN_KAGGLE_DELIVERY_SRC,
         tmp_path / "unused",
         outbox=run / "kaggle-outbox",
     )
@@ -373,8 +373,8 @@ def test_type_c_legacy_half_baked_queued_row_recovers_without_keyerror(tmp_path,
     binding = fixture_task(tmp_path, kind="type_c")
     run, identity = setup_delivery(tmp_path, binding)
     real_stage = KaggleProcess(
-        FIXTURE_HOST / ".venv/bin/python",
-        FIXTURE_HOST,
+        sys.executable,
+        BUILTIN_KAGGLE_DELIVERY_SRC,
         tmp_path / "unused",
         outbox=run / "kaggle-outbox",
     )
@@ -416,8 +416,7 @@ def test_kaggle_bridge_preserves_failure_detail_on_value_error(tmp_path):
 
 
 def test_visibility_concurrent_multitype_sources_dedup_retry_and_timeout(tmp_path, monkeypatch):
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     real_sleep = time.sleep
     sleeps = []
     monkeypatch.setattr(kaggle_account.time, "sleep", sleeps.append)

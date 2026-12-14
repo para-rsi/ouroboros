@@ -19,12 +19,19 @@ from typing import Any, Dict
 
 
 def _step_job(payload: Dict[str, Any]) -> Dict[str, Any]:
-    item, settings, rr = dict(payload["item"]), dict(payload.get("settings") or {}), str(Path(__file__).resolve().parent.parent); (sys.path.insert(0, rr) if rr not in sys.path else None); from board.config import BoardConfig; from board.late_writeback import MainAccountPromotionError, validate_main_account_promotion
+    item, settings, rr = dict(payload["item"]), dict(payload.get("settings") or {}), str(Path(__file__).resolve().parent.parent); (sys.path.insert(0, rr) if rr not in sys.path else None); from board.config import BUILTIN_KAGGLE_DELIVERY_SRC, BoardConfig, _resolve_host_src_path; from board.late_writeback import MainAccountPromotionError, validate_main_account_promotion
     trusted_pri, promo = (BoardConfig.from_env().kaggle_owner.strip().lower() or "zhitaoz"), (dict(payload["promotion_meta"]) if isinstance(payload.get("promotion_meta"), dict) else dict(item)); tgt, tpath = (str(item.get("kaggle_owner") or settings.get("kaggle_owner") or "").strip().lower() or trusted_pri), (Path(promo["tree_path"]) if promo.get("tree_path") else (Path(settings["tree_path"]) if settings.get("tree_path") else None))
     _guard = lambda acct: (str(item.get("phase") or "") != "score_wait") and validate_main_account_promotion(promo, target_account=acct, primary_account=trusted_pri, baseline_score=promo.get("primary_public", settings.get("baseline_score")), direction=promo.get("direction") or settings.get("direction"), tree_path=tpath, calibration_mode=bool(settings.get("calibration_mode"))); (tgt == trusted_pri and _guard(tgt))
-    host_src = str(payload.get("host_src") or "").strip()
-    if host_src and host_src not in sys.path:
-        sys.path.insert(0, host_src)
+    host_src = _resolve_host_src_path(payload.get("host_src"))
+    candidates = (host_src,) if host_src == BUILTIN_KAGGLE_DELIVERY_SRC else (host_src, BUILTIN_KAGGLE_DELIVERY_SRC)
+    for candidate_src in candidates:
+        if (Path(candidate_src) / "rsi_ml").is_dir():
+            if candidate_src not in sys.path:
+                sys.path.insert(0, candidate_src)
+            break
+    else:
+        if host_src and host_src not in sys.path:
+            sys.path.insert(0, host_src)
 
     # Redirect noisy Kaggle SDK stdout/stderr warnings during execution so stdout stays pure JSON.
     captured_out = io.StringIO()

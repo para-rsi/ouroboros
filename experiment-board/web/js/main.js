@@ -18,14 +18,17 @@ import {
   getLauncherBundle,
   getLauncherBundleFile,
   getLauncherCatalog,
+  getLauncherContextResetStatus,
   getLauncherJobs,
   getMleBench,
   getOverview,
+  getPhanthyQuota,
   getRunAiSummary,
   getRunDetail,
   getRunLogs,
   getRunResearchReport,
   markLauncherAlertsRead,
+  postLauncherContextReset,
   postLauncherNote,
   postLauncherPreflight,
   postLauncherStart,
@@ -61,7 +64,7 @@ import {
   patchOverviewSummaryContent,
   patchOverviewSummaryToggle,
   renderOverview,
-} from "./overview.js?v=20261213-336-337";
+} from "./overview.js?v=20261213-lonelypixel";
 
 // Save the experiment view before the main hashchange handler replaces it.
 bindExperimentNavigation();
@@ -102,6 +105,99 @@ const focusDrawerRootEl = document.getElementById("focus-drawer-root");
 const notesDrawerRootEl = document.getElementById("notes-drawer-root");
 const bundleDrawerRootEl = document.getElementById("bundle-drawer-root");
 const lineCtlEl = document.getElementById("line-ctl");
+const phanthyQuotaPillEl = document.getElementById("phanthy-quota-pill");
+const phanthyQuotaLblEl = document.getElementById("phanthy-quota-lbl");
+const phanthyQuotaValEl = document.getElementById("phanthy-quota-val");
+const phanthyQuotaDetailEl = document.getElementById("phanthy-quota-detail");
+
+function fmtCreditsShort(n) {
+  if (typeof n !== "number" || !Number.isFinite(n)) return "—";
+  if (n >= 1000000) {
+    const m = n / 1000000;
+    const s = Number.isInteger(m) ? String(m) : m.toFixed(2).replace(/\.?0+$/, "");
+    return `${s}M`;
+  }
+  if (n >= 1000) {
+    const k = n / 1000;
+    const s = n % 1000 === 0 ? String(Math.round(k)) : k.toFixed(1).replace(/\.0$/, "");
+    return `${s}k`;
+  }
+  return String(Math.round(n));
+}
+
+function renderPhanthyQuotaPill(snap) {
+  if (!phanthyQuotaPillEl || !phanthyQuotaValEl) return;
+  phanthyQuotaPillEl.classList.remove("is-warn", "is-crit", "is-offline");
+  if (!snap || !snap.available) {
+    phanthyQuotaPillEl.classList.add("is-offline");
+    if (phanthyQuotaLblEl) phanthyQuotaLblEl.textContent = "8789 积分池";
+    phanthyQuotaValEl.textContent = "离线 / 不可达";
+    if (phanthyQuotaDetailEl) phanthyQuotaDetailEl.textContent = "";
+    phanthyQuotaPillEl.title = `个人 PhanthyCode (8789) 配额不可达${snap && snap.error ? ` (${snap.error})` : ""}；双池模式将自动回退至备池。`;
+    return;
+  }
+  const wk = String(snap.window_kind || "").trim().toLowerCase();
+  const isMonthly = wk === "monthly";
+  const isDaily = wk === "daily";
+  const poolLbl = isMonthly ? "8789 月池" : (isDaily ? "8789 日池" : "8789 积分池");
+  const scopeLbl = isMonthly ? "月池合计" : (isDaily ? "日池合计" : "积分合计");
+  const resetLbl = isMonthly ? "月底重置" : (isDaily ? "次日重置" : "周期重置");
+  if (phanthyQuotaLblEl) phanthyQuotaLblEl.textContent = poolLbl;
+
+  const rem = Number(snap.total_remaining_credits);
+  const rawLim = snap.total_credits != null ? snap.total_credits : snap.total_limit_credits;
+  const lim = Number(rawLim || 0);
+  const util = typeof snap.utilization_pct === "number" ? snap.utilization_pct.toFixed(1) : "—";
+  const reserve = Number(snap.default_reserve_credits != null ? snap.default_reserve_credits : (isMonthly ? 150000 : 8000));
+  const warnBuf = isMonthly ? Math.max(4000, Math.round(reserve * 0.25)) : 4000;
+  const cd = snap.cloud_desktop || {};
+  const nc = snap.non_cloud || {};
+  if (rem <= reserve) {
+    phanthyQuotaPillEl.classList.add("is-crit");
+  } else if (rem <= reserve + warnBuf) {
+    phanthyQuotaPillEl.classList.add("is-warn");
+  }
+  const limTxt = lim > 0 ? fmtCreditsShort(lim) : "—";
+  phanthyQuotaValEl.textContent = `剩 ${fmtCreditsShort(rem)}/${limTxt} (${util}% 已用)`;
+  if (phanthyQuotaDetailEl) {
+    const cdTxt = typeof cd.remaining === "number"
+      ? `云桌面 ${fmtCreditsShort(cd.remaining)}${typeof cd.limit === "number" && cd.limit > 0 ? `/${fmtCreditsShort(cd.limit)}` : ""}`
+      : "";
+    const ncTxt = typeof nc.remaining === "number"
+      ? `非云 ${fmtCreditsShort(nc.remaining)}${typeof nc.limit === "number" && nc.limit > 0 ? `/${fmtCreditsShort(nc.limit)}` : ""}`
+      : "";
+    phanthyQuotaDetailEl.textContent = [cdTxt, ncTxt].filter(Boolean).join(" · ");
+  }
+  const resetStr = snap.resets_at ? ` · ${resetLbl} ${snap.resets_at}` : "";
+  const dp = snap.daily_pacing && typeof snap.daily_pacing === "object" ? snap.daily_pacing : null;
+  let pacingLine = "";
+  if (dp) {
+    if (dp.in_sprint) {
+      pacingLine = `月末冲刺期（剩 ${dp.days_left} 天 ≤ ${dp.sprint_days} 天）：单日软限速不限速（今日已耗 ${Number(dp.today_spent || 0).toLocaleString()} 分）`;
+    } else if (dp.enabled && typeof dp.daily_soft_cap === "number") {
+      pacingLine = `单日节奏（剩 ${dp.days_left} 天 · ${dp.multiplier}x）：今日已耗 ${Number(dp.today_spent || 0).toLocaleString()} / 软限 ${dp.daily_soft_cap.toLocaleString()} 分${dp.soft_capped ? "（已达软限，双池自动溢流备池）" : ""}`;
+    }
+  }
+  const tipParts = [
+    `个人 PhanthyCode (8789) ${scopeLbl}：剩 ${rem.toLocaleString()} / ${lim > 0 ? lim.toLocaleString() : "—"} 分（利用率 ${util}%）`,
+    typeof cd.remaining === "number" ? `cloud_desktop：${cd.remaining.toLocaleString()} / ${typeof cd.limit === "number" ? cd.limit.toLocaleString() : "—"}` : "",
+    typeof nc.remaining === "number" ? `non_cloud：${nc.remaining.toLocaleString()} / ${typeof nc.limit === "number" ? nc.limit.toLocaleString() : "—"}` : "",
+    pacingLine,
+    `默认留底线：${reserve.toLocaleString()} 分（跌破自动切备池${resetStr}）`,
+  ].filter(Boolean);
+  phanthyQuotaPillEl.title = tipParts.join("\n");
+}
+
+async function refreshPhanthyQuota(force = false) {
+  if (!phanthyQuotaPillEl) return;
+  try {
+    const snap = await getPhanthyQuota(force);
+    uiState.phanthyQuota = snap;
+    renderPhanthyQuotaPill(snap);
+  } catch {
+    renderPhanthyQuotaPill({ available: false, error: "fetch_failed" });
+  }
+}
 const LINE_IDS = new Set(["all", "kaggle", "darvin", "research"]);
 const LINE_STORAGE_KEY = "rsi-board-line-v1";
 
@@ -115,6 +211,7 @@ function loadActiveLine() {
 }
 
 const STYLE_IDS = new Set([
+  "lonelypixel",
   "louielouie",
   "basement",
   "paper",
@@ -127,8 +224,10 @@ const STYLE_IDS = new Set([
   "data",
   "hmi",
   "receipt",
+  "ardor",
 ]);
 const STYLE_LABELS = {
+  lonelypixel: "瓷白",
   louielouie: "白墙",
   basement: "方阵",
   paper: "报纸",
@@ -141,11 +240,14 @@ const STYLE_LABELS = {
   data: "数新",
   hmi: "仪表",
   receipt: "小票",
+  ardor: "Ardor",
 };
 const STYLE_STORAGE_VER_KEY = "rsi-board-style-v";
-const STYLE_STORAGE_VER = "3";
+const STYLE_STORAGE_VER = "4";
 const STYLE_MANUAL_KEY = "rsi-board-style-manual";
+const LP_MODE_KEY = "rsi-board-lp-mode";
 const LEGACY_STYLE_MAP = {
+  "lonelypixel-dark": "lonelypixel",
   light: "paper",
   "studio-light": "swiss",
   "editorial-paper": "paper",
@@ -500,9 +602,9 @@ window.addEventListener(
     const cols = window.innerWidth <= 560 ? 1 : window.innerWidth <= 960 ? 2 : 3;
     if (cols !== lastGridCols) {
       lastGridCols = cols;
-      const curTh = document.documentElement.getAttribute("data-theme") || "louielouie";
+      const curTh = document.documentElement.getAttribute("data-theme") || "lonelypixel";
       if (
-        (curTh === "basement" || curTh === "louielouie") &&
+        (curTh === "basement" || curTh === "louielouie" || curTh === "lonelypixel") &&
         parseRoute().view === "overview" &&
         uiState.lastOverview &&
         uiState.openSummarySlugs.size > 0
@@ -575,6 +677,23 @@ function normalizeStyle(raw) {
   const k = String(raw).trim().toLowerCase();
   if (STYLE_IDS.has(k)) return k;
   return LEGACY_STYLE_MAP[k] || "";
+}
+
+function normalizeLpMode(raw) {
+  return String(raw || "").trim().toLowerCase() === "dark" ? "dark" : "light";
+}
+
+function getQueryLpMode() {
+  try {
+    const params = new URLSearchParams(window.location.search || "");
+    const rawStyle = String(params.get("style") || params.get("theme") || "").trim().toLowerCase();
+    const rawMode = String(params.get("mode") || "").trim().toLowerCase();
+    if (rawStyle === "lonelypixel-dark" || rawMode === "dark") return "dark";
+    if (rawMode === "light") return "light";
+    return "";
+  } catch {
+    return "";
+  }
 }
 
 function getQueryStyle() {
@@ -1144,23 +1263,37 @@ function updateBasementChrome(ov) {
   }
 }
 
-function applyStyle(style, isAuto) {
-  const eff = STYLE_IDS.has(style) ? style : "louielouie";
+function applyStyle(style, isAuto, lpModeOverride) {
+  const eff = STYLE_IDS.has(style) ? style : "lonelypixel";
+  const curLp = document.documentElement.getAttribute("data-lp-mode") || "light";
+  const lpMode = lpModeOverride === "dark" || lpModeOverride === "light" ? lpModeOverride : normalizeLpMode(curLp);
   document.documentElement.setAttribute("data-theme", eff);
+  document.documentElement.setAttribute("data-lp-mode", lpMode);
   document.documentElement.setAttribute("data-style-auto", isAuto ? "1" : "0");
   document.documentElement.setAttribute("data-host-dark", detectHostDark() ? "1" : "0");
   if (styleCtlEl) {
     styleCtlEl.querySelectorAll("button[data-style]").forEach((btn) => {
-      btn.setAttribute("aria-pressed", String(btn.getAttribute("data-style") === eff));
+      const btnStyle = btn.getAttribute("data-style");
+      const btnLp = btn.getAttribute("data-lp-pick");
+      const pressed = btnLp
+        ? eff === "lonelypixel" && btnLp === lpMode
+        : btnStyle === eff;
+      btn.setAttribute("aria-pressed", String(pressed));
     });
   }
   if (modeToggleEl) {
     modeToggleEl.querySelectorAll("button[data-mode-pick]").forEach((btn) => {
-      btn.setAttribute("aria-pressed", String(btn.getAttribute("data-mode-pick") === eff));
+      const mp = btn.getAttribute("data-mode-pick");
+      const pressed =
+        eff === "lonelypixel"
+          ? (mp === "louielouie" && lpMode === "light") || (mp === "basement" && lpMode === "dark")
+          : mp === eff;
+      btn.setAttribute("aria-pressed", String(pressed));
     });
   }
   if (bsSkinLabelEl) {
-    bsSkinLabelEl.textContent = STYLE_LABELS[eff] || eff;
+    bsSkinLabelEl.textContent =
+      eff === "lonelypixel" ? (lpMode === "dark" ? "丝绒黑" : "瓷白") : STYLE_LABELS[eff] || eff;
   }
   closeSkinPopover();
 }
@@ -1179,18 +1312,25 @@ function rerenderActiveRouteForTheme() {
   updateScrollProgress();
 }
 
-function pickUserStyle(pick) {
+function pickUserStyle(pick, lpModePick) {
   if (!STYLE_IDS.has(pick)) return;
   const prev = document.documentElement.getAttribute("data-theme") || "";
+  const nextLpMode =
+    lpModePick === "dark" || lpModePick === "light"
+      ? lpModePick
+      : normalizeLpMode(document.documentElement.getAttribute("data-lp-mode"));
   try {
     localStorage.setItem(STYLE_STORAGE_VER_KEY, STYLE_STORAGE_VER);
     localStorage.setItem("rsi-board-style", pick);
     localStorage.setItem(STYLE_MANUAL_KEY, "1");
+    if (pick === "lonelypixel") {
+      localStorage.setItem(LP_MODE_KEY, nextLpMode);
+    }
     localStorage.removeItem("rsi-board-theme");
   } catch {
     // ignore
   }
-  applyStyle(pick, false);
+  applyStyle(pick, false, nextLpMode);
   if (prev !== pick) {
     rerenderActiveRouteForTheme();
   } else {
@@ -1210,36 +1350,41 @@ function applyFontScale(level) {
 
 function initTheme() {
   const queryStyle = getQueryStyle();
+  const queryLpMode = getQueryLpMode();
   let savedStyle = "";
   let savedVer = "";
   let savedManual = "";
+  let savedLpMode = "light";
   try {
     savedStyle = normalizeStyle(
       localStorage.getItem("rsi-board-style") || localStorage.getItem("rsi-board-theme")
     );
     savedVer = localStorage.getItem(STYLE_STORAGE_VER_KEY) || "";
     savedManual = localStorage.getItem(STYLE_MANUAL_KEY) || "";
+    savedLpMode = normalizeLpMode(localStorage.getItem(LP_MODE_KEY));
   } catch {
     // ignore storage errors
   }
 
   if (queryStyle) {
-    applyStyle(queryStyle, false);
+    applyStyle(queryStyle, false, queryLpMode || savedLpMode);
   } else if (savedVer !== STYLE_STORAGE_VER) {
-    const keepExplicit = savedManual === "1" && savedStyle && savedStyle !== "paper" && savedStyle !== "basement";
-    const next = keepExplicit ? savedStyle : "louielouie";
+    const next = "lonelypixel";
+    const nextLp = "light";
     try {
       localStorage.setItem(STYLE_STORAGE_VER_KEY, STYLE_STORAGE_VER);
       localStorage.setItem("rsi-board-style", next);
+      localStorage.setItem(STYLE_MANUAL_KEY, "0");
+      localStorage.setItem(LP_MODE_KEY, nextLp);
       localStorage.removeItem("rsi-board-theme");
     } catch {
       // ignore storage errors
     }
-    applyStyle(next, next === "louielouie");
+    applyStyle(next, true, nextLp);
   } else if (savedStyle) {
-    applyStyle(savedStyle, savedManual !== "1" && savedStyle === "louielouie");
+    applyStyle(savedStyle, savedManual !== "1" && savedStyle === "lonelypixel", savedLpMode);
   } else {
-    applyStyle("louielouie", true);
+    applyStyle("lonelypixel", true, "light");
   }
 
   const queryFs = getQueryFs();
@@ -1254,7 +1399,7 @@ function initTheme() {
   if (styleCtlEl) {
     styleCtlEl.querySelectorAll("button[data-style]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        pickUserStyle(btn.getAttribute("data-style"));
+        pickUserStyle(btn.getAttribute("data-style"), btn.getAttribute("data-lp-pick"));
       });
     });
   }
@@ -1262,7 +1407,13 @@ function initTheme() {
   if (modeToggleEl) {
     modeToggleEl.querySelectorAll("button[data-mode-pick]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        pickUserStyle(btn.getAttribute("data-mode-pick"));
+        const curTh = document.documentElement.getAttribute("data-theme") || "lonelypixel";
+        const mp = btn.getAttribute("data-mode-pick");
+        if (curTh === "lonelypixel") {
+          pickUserStyle("lonelypixel", mp === "basement" ? "dark" : "light");
+        } else {
+          pickUserStyle(mp);
+        }
       });
     });
   }
@@ -2187,6 +2338,81 @@ function renderLauncherFromCache() {
         }
         if (parseRoute().view === "launcher") renderLauncherFromCache();
       },
+      refreshContextResetStatus: async (runId) => {
+        if (!st.contextResetModal || st.contextResetModal.runId !== runId) return;
+        st.contextResetModal.loading = true;
+        st.contextResetModal.error = null;
+        renderLauncherFromCache();
+        try {
+          const data = await getLauncherContextResetStatus(runId);
+          if (st.contextResetModal && st.contextResetModal.runId === runId) {
+            st.contextResetModal.loading = false;
+            st.contextResetModal.statusData = data;
+            st.contextResetModal.canReset = Boolean(data.can_context_reset);
+            if (data.disabled_reason) st.contextResetModal.disabledReason = data.disabled_reason;
+          }
+        } catch (err) {
+          if (st.contextResetModal && st.contextResetModal.runId === runId) {
+            st.contextResetModal.loading = false;
+            st.contextResetModal.error = (err && err.message) || String(err);
+          }
+        }
+        if (parseRoute().view === "launcher") renderLauncherFromCache();
+      },
+      requestContextReset: async (runId) => {
+        if (!st.contextResetModal || st.contextResetModal.sending || !st.contextResetModal.canReset) return;
+        st.contextResetModal.sending = true;
+        st.contextResetModal.error = null;
+        renderLauncherFromCache();
+        try {
+          const data = await postLauncherContextReset({ run_id: runId, action: "request" });
+          if (st.contextResetModal && st.contextResetModal.runId === runId) {
+            st.contextResetModal.sending = false;
+            st.contextResetModal.statusData = data;
+          }
+          st.toast = { kind: "ok", text: `已为 ${runId} 登记安全清空对话请求（当前状态：${data.state || "pending"}）` };
+          const jSeq = ++launcherJobsSeq;
+          const jobs = await getLauncherJobs().catch(() => st.jobsData);
+          if (jSeq === launcherJobsSeq) st.jobsData = jobs;
+        } catch (err) {
+          if (err && err.status === 401) {
+            st.auth.unlocked = false;
+            st.auth.error = "清空对话需要操作口令，请先在顶部解锁";
+          }
+          if (st.contextResetModal && st.contextResetModal.runId === runId) {
+            st.contextResetModal.sending = false;
+            st.contextResetModal.error = (err && err.message) || String(err);
+          }
+        }
+        if (parseRoute().view === "launcher") renderLauncherFromCache();
+      },
+      cancelContextReset: async (runId, requestId) => {
+        if (!st.contextResetModal || st.contextResetModal.sending) return;
+        st.contextResetModal.sending = true;
+        st.contextResetModal.error = null;
+        renderLauncherFromCache();
+        try {
+          const data = await postLauncherContextReset({ run_id: runId, action: "cancel", request_id: requestId });
+          if (st.contextResetModal && st.contextResetModal.runId === runId) {
+            st.contextResetModal.sending = false;
+            st.contextResetModal.statusData = data;
+          }
+          st.toast = { kind: "ok", text: `已撤回 ${runId} 的待生效清空对话请求` };
+          const jSeq = ++launcherJobsSeq;
+          const jobs = await getLauncherJobs().catch(() => st.jobsData);
+          if (jSeq === launcherJobsSeq) st.jobsData = jobs;
+        } catch (err) {
+          if (err && err.status === 401) {
+            st.auth.unlocked = false;
+            st.auth.error = "撤回清空需要操作口令，请先在顶部解锁";
+          }
+          if (st.contextResetModal && st.contextResetModal.runId === runId) {
+            st.contextResetModal.sending = false;
+            st.contextResetModal.error = (err && err.message) || String(err);
+          }
+        }
+        if (parseRoute().view === "launcher") renderLauncherFromCache();
+      },
     },
     nowEpoch
   );
@@ -2622,6 +2848,7 @@ async function refreshNow(userInitiated = false) {
     uiState.standingsGroup = route.standingsGroup;
   }
   updateNav(route);
+  refreshPhanthyQuota(false);
 
   try {
     if (route.view === "experiments") {
@@ -2759,7 +2986,7 @@ async function refreshNow(userInitiated = false) {
         st.pendingPrefill = null;
       }
       const mustRender = routeChanged || !appEl.querySelector(".ln-page");
-      if (mustRender || (!st.drawerOpen && !st.noteModal && !st.stopModal && !st.mainAckModal)) {
+      if (mustRender || (!st.drawerOpen && !st.noteModal && !st.stopModal && !st.mainAckModal && !st.contextResetModal)) {
         renderLauncherFromCache();
       }
       if (routeChanged) restoreExperimentOrigin();
@@ -2805,10 +3032,11 @@ window.addEventListener("keydown", (e) => {
     closeFocusDrawer();
     closeNotesDrawer();
     closeBundleDrawer();
-    if (uiState.launcher.drawerOpen || uiState.launcher.noteModal || uiState.launcher.stopModal) {
+    if (uiState.launcher.drawerOpen || uiState.launcher.noteModal || uiState.launcher.stopModal || uiState.launcher.contextResetModal) {
       uiState.launcher.drawerOpen = false;
       uiState.launcher.noteModal = null;
       uiState.launcher.stopModal = null;
+      uiState.launcher.contextResetModal = null;
       if (parseRoute().view === "launcher") renderLauncherFromCache();
     }
     if (uiState.harvestModal && !uiState.harvestModal.submitting) {

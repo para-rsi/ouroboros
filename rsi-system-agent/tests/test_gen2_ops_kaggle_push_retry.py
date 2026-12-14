@@ -18,7 +18,7 @@ sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
 from integrations.gen2_ops import kaggle_account
 from integrations.gen2_ops._host import read_object, write_object
-from integrations.gen2_ops.kaggle_account import KaggleProcess, _sdk
+from integrations.gen2_ops.kaggle_account import BUILTIN_KAGGLE_DELIVERY_SRC, KaggleProcess, _sdk
 from integrations.gen2_ops.kaggle_bridge import (
     CREATE_DATASET_RETRY_BASE_SEC,
     KaggleBridge,
@@ -42,8 +42,8 @@ def _setup_type_c_bridge(tmp_path, monkeypatch, platform, *, now=None):
     binding = fixture_task(tmp_path, kind="type_c")
     run, identity = setup_delivery(tmp_path, binding)
     real_stage = KaggleProcess(
-        FIXTURE_HOST / ".venv/bin/python",
-        FIXTURE_HOST,
+        sys.executable,
+        BUILTIN_KAGGLE_DELIVERY_SRC,
         tmp_path / "unused",
         outbox=run / "kaggle-outbox",
     )
@@ -398,8 +398,7 @@ def test_legacy_outbox_json_without_retry_fields_rescues_stuck_shell(tmp_path, m
 
 
 def test_sdk_kernel_status_distinguishes_404_403_draft_shell_absent_v1_and_transient(monkeypatch):
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     sleeps = []
     monkeypatch.setattr(kaggle_account.time, "sleep", sleeps.append)
 
@@ -540,8 +539,7 @@ def test_sdk_kernel_status_distinguishes_404_403_draft_shell_absent_v1_and_trans
 
 
 def test_sdk_push_kernel_error_and_null_version_and_subprocess_timeout(tmp_path, monkeypatch):
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
 
     # 1) Explicit Kaggle push error surfaces structured unavailable message instead of opaque crash
     fake_api_err = SimpleNamespace(
@@ -700,8 +698,7 @@ def test_create_dataset_retry_adopt_and_exhaustion_and_sdk_dataset_status(tmp_pa
     assert plat_fail.create_calls == MAX_CREATE_DATASET_ATTEMPTS
 
     # D) _sdk('dataset_status', ...) distinguishes 404/403 absent vs present-in-list vs transient SSL
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     sleeps = []
     monkeypatch.setattr(kaggle_account.time, "sleep", sleeps.append)
     ds_row = {"account": "lilac1996", "competition": "name-that-llm", "dataset_ref": "lilac1996/gen2-ds-assets"}
@@ -737,8 +734,7 @@ def test_create_dataset_retry_adopt_and_exhaustion_and_sdk_dataset_status(tmp_pa
 
 
 def test_codex_review_c1_pagination_anonymous_draft_and_403_ambiguity(monkeypatch):
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     monkeypatch.setattr(kaggle_account.time, "sleep", lambda _s: None)
     import rsi_ml.mid_publisher as mid_pub
 
@@ -831,8 +827,7 @@ def test_codex_review_c1_pagination_anonymous_draft_and_403_ambiguity(monkeypatc
 
 
 def test_codex_review_c2_create_dataset_single_rpc_no_hidden_sdk_retry_and_strict_precheck(monkeypatch):
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
 
     # 1) CreateDataset RPC called via api.with_retry MUST execute only ONCE even when it raises ConnectionResetError,
     #    while upload_blob helper via api.with_retry keeps normal retries!
@@ -967,8 +962,7 @@ def test_codex_review_c3_restart_preserves_backoff_and_positive_evidence_never_o
     assert bridge_ds.submission_status()["items"][0]["phase"] == "kernel_wait"
 
     # C) Kernel v1 found by GetKernel -> subsequent verify_private SSL error still preserves v1 lock!
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     monkeypatch.setattr(kaggle_account.time, "sleep", lambda _s: None)
     import rsi_ml.mid_publisher as mid_pub
 
@@ -1186,7 +1180,7 @@ def test_codex_review_c6_stage_deadline_crossing_and_stalled_settlement_and_dedu
     run, identity = setup_delivery(tmp_path / "cross", binding)
     clock = [time.time()]
     plat = SlowQuotaPlatform(clock)
-    plat.real_stage = KaggleProcess(FIXTURE_HOST / ".venv/bin/python", FIXTURE_HOST, tmp_path / "u", outbox=run / "kaggle-outbox")
+    plat.real_stage = KaggleProcess(sys.executable, BUILTIN_KAGGLE_DELIVERY_SRC, tmp_path / "u", outbox=run / "kaggle-outbox")
     bridge = KaggleBridge(run, binding, plat, clock=lambda: clock[0])
     bridge.enqueue("candidate", "mid", identity)
     bridge.tick()  # queued -> dataset_wait
@@ -1249,8 +1243,7 @@ def test_codex_review_c7_c8_and_general_items(tmp_path, monkeypatch):
     import importlib.util
 
     # C8) kernels_push does NOT pass local timeout='120' to remote session_timeout_seconds
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     push_kwargs_seen = []
 
     def fake_kernels_push(folder, **kwargs):
@@ -1382,8 +1375,7 @@ def test_codex_review_c7_c8_and_general_items(tmp_path, monkeypatch):
 def test_create_dataset_403_precheck_distinguishes_absent_list_error_and_existing(monkeypatch):
     from requests.exceptions import HTTPError, ReadTimeout
 
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     monkeypatch.setattr(kaggle_account.time, "sleep", lambda _s: None)
 
     def _make_403():
@@ -1530,8 +1522,7 @@ def test_create_dataset_403_precheck_distinguishes_absent_list_error_and_existin
 
 
 def test_dataset_wait_recovers_from_precheck_403_and_guards_post_create_403(tmp_path, monkeypatch):
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     monkeypatch.setattr(kaggle_account.time, "sleep", lambda _s: None)
 
     class _RealSdkStatusDatasetPlatform(MockKaggle):
@@ -1656,8 +1647,7 @@ def test_dataset_wait_recovers_from_precheck_403_and_guards_post_create_403(tmp_
 def test_codex_review_item144_cross_attempt_unknown_write_and_precheck_exists_persistence(tmp_path, monkeypatch):
     from requests.exceptions import HTTPError
 
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     monkeypatch.setattr(kaggle_account.time, "sleep", lambda _s: None)
 
     def _http_err(code):

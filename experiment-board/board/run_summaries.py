@@ -27,6 +27,7 @@ import math
 import os
 import re
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
@@ -37,7 +38,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from .config import DEFAULT_RUN_SUMMARY_ENV_PATH
 
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 
 DEFAULT_RUN_SUMMARY_URL = "http://172.28.4.3:4000/v1/chat/completions"
 DEFAULT_RUN_SUMMARY_MODEL = "qwen4-35b-a3b"
@@ -46,12 +47,15 @@ DEFAULT_PHANTHY_KEY_PATH = Path.home() / ".config/phanthy-local-api/api-key"
 DEFAULT_FALLBACK_PRIMARY_MODEL = "phanthy.com/deepseek-v4"
 DEFAULT_FALLBACK_SECONDARY_MODEL = "deepseek-v4.1-flash-1017"
 
-MAX_LLM_TIMEOUT_SECONDS = 25.0
-MAX_EVIDENCE_CHARS = 8000
-MAX_NOTES_CHARS = 2000
-MAX_FALSIFIED_CHARS = 1500
-MAX_PROGRESS_LOG_CHARS = 2500
-MAX_PROGRESS_LOG_LINES = 50
+MAX_LLM_TIMEOUT_SECONDS = 45.0
+MAX_EVIDENCE_CHARS = 36000
+MAX_NOTES_CHARS = 16000
+MAX_FALSIFIED_CHARS = 6000
+MAX_PROGRESS_LOG_CHARS = 8000
+MAX_PROGRESS_LOG_LINES = 120
+MAX_WORK_LOG_CHARS = 4000
+ACTIVE_WORK_LOG_WINDOW_SECONDS = 300.0
+CONTAINER_PROC_TIMEOUT_SECONDS = 2.0
 MAX_RECEIPTS = 10
 MAX_ACTIVE_OVERVIEW_RUNS = 8
 
@@ -80,7 +84,10 @@ SINGLE_RUN_SYSTEM_PROMPT = """你是面向科研/竞赛负责人的「AI 实验�
 2. 严格基于证据作答，绝对不要编造证据中没有出现的分数、公榜排名或实验结论；若信息不足请如实说明。
 3. 清晰区分本地验证分（dev_score/case_mean_score/proxy_score）与公榜分（public_lb_verified），不要混为一谈。
 4. 若 `phase` 为 `sealed`/`completed`，`health` 应优先为 `"finished"`（除非明确因故障中断为 `"error"`）。`open_help` 字段是未关闭宿主求助的权威来源：仅当 `open_help` 非空时才标为 `有待答复求助`；若 `open_help` 为空或不存在，说明当前没有待答复求助，禁止把已过期求助或历史笔记中的旧提问当成当前阻塞项。若多次评测/工具报错或 `last_error` 非空且阻断进展，设为 `"error"`；若长时间无新进展或空转，设为 `"stalled"`。
-5. 中文字符串内部如需引号请使用 `「」`，避免使用未转义的英文双引号。"""
+5. 防误判规则（必须遵守）：
+   - 当 GPU 利用率瞬时为 0%，但容器内存在活跃 CPU 计算进程（`container_active_processes` 非空）或最近 5 分钟 `work/` 后台日志持续更新（`active_work_logs` 非空）时，属于正常的 CPU 检索、特征工程、评测或后处理，不得判定为「疑似空转」（`stalled`）。
+   - 当 `subscription_quota` 中 `quota_limit=0`（且 `policy="pause"`、`low=false`）时，即使 `used_percent` 显示 100%，也属于自动续跑模式，不得报告「暂停风险」或「配额耗尽」。
+6. 中文字符串内部如需引号请使用 `「」`，避免使用未转义的英文双引号。"""
 
 OVERVIEW_RUNNING_SYSTEM_PROMPT = """你是面向科研/竞赛负责人的「在跑实验总览分析师」。
 你的任务：将当前所有运行中的 Gen 2 实验证据，汇总为一份简洁、一眼看懂的大白话中文全局简报。
@@ -94,7 +101,8 @@ OVERVIEW_RUNNING_SYSTEM_PROMPT = """你是面向科研/竞赛负责人的「在�
      - `health_label`: 4~8 字中文状态徽章
      - `headline`: 1 句大白话（<=60字）概括该实验当前进展与关键分/开销
      - `watch_next`: 1 句极简观察点（<=40字）
-2. 严格依据输入证据，绝不编造分数或不存在的报错。"""
+2. 严格依据输入证据，绝不编造分数或不存在的报错。
+3. GPU 利用率为 0% 但容器有活跃 CPU 进程或近 5 分钟 `work/` 日志持续更新时，属正常 CPU 计算，不得误判为「疑似空转」；`subscription_quota` 中 `quota_limit=0`（且 `policy="pause"`、`low=false`）显示 100% 属自动续跑，不得报告暂停风险。"""
 
 
 def validate_run_id(run_id: str) -> Optional[str]:
@@ -496,6 +504,201 @@ def compute_run_evidence_signature(run_dir: Path, *, now: Optional[float] = None
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
+_PROGRESS_NOISE_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*)?\[(?:SUMMARY|TELEMETRY|HEARTBEAT|METRICS?|KEEPALIVE|PING)\](?:\s|$)",
+    re.IGNORECASE,
+)
+_PROGRESS_TELEMETRY_EGRESS_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*)?\[EGRESS\].*(?:telemetry|silent[_-]?block|heartbeat)",
+    re.IGNORECASE,
+)
+_SAFE_CONTAINER_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_CMD_SECRET_RE = re.compile(
+    r"((?:--?(?:api[-_]?key|token|secret|password)|(?:API_KEY|TOKEN|SECRET|PASSWORD))\s*[=:]\s*)\S+",
+    re.IGNORECASE,
+)
+_TERMINAL_RUN_PHASES = frozenset({"sealed", "completed", "exited", "expired", "aborted", "failed", "finished"})
+_SKIP_WORK_SCAN_DIRS = frozenset({"__pycache__", "node_modules", ".git", ".pi", ".venv", "venv"})
+
+
+def _is_progress_noise_line(line: str) -> bool:
+    s = (line or "").strip()
+    if not s:
+        return True
+    if _PROGRESS_NOISE_RE.match(s):
+        return True
+    if _PROGRESS_TELEMETRY_EGRESS_RE.match(s):
+        return True
+    return False
+
+
+def filter_progress_log_lines(lines: Sequence[str]) -> List[str]:
+    """Filter out pure [SUMMARY] heartbeat and telemetry noise lines before truncation."""
+    non_empty = [ln.rstrip() for ln in lines if ln and ln.strip()]
+    if not non_empty:
+        return []
+    filtered = [ln for ln in non_empty if not _is_progress_noise_line(ln)]
+    if filtered:
+        return filtered
+    return non_empty[-3:]
+
+
+def _sanitize_proc_cmd(cmd: str, max_len: int = 120) -> str:
+    cleaned = _CMD_SECRET_RE.sub(r"\1<redacted>", (cmd or "").strip())
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3].rstrip() + "..."
+    return cleaned
+
+
+def _query_container_active_processes(
+    container_ref: Optional[str],
+    *,
+    timeout: float = CONTAINER_PROC_TIMEOUT_SECONDS,
+    max_procs: int = 12,
+) -> List[Dict[str, Any]]:
+    """Read-only lightweight snapshot of non-zero CPU processes inside a running container.
+
+    Silently degrades to [] if the container is not running, docker is unavailable, or the
+    query times out.
+    """
+    ref = str(container_ref or "").strip()
+    if not ref or not _SAFE_CONTAINER_REF_RE.match(ref):
+        return []
+    try:
+        proc = subprocess.run(
+            ["docker", "top", ref, "-eo", "pid,pcpu,etime,stat,args"],
+            capture_output=True,
+            text=True,
+            timeout=max(0.5, float(timeout)),
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, subprocess.SubprocessError, OSError):
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+
+    rows: List[Dict[str, Any]] = []
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    for ln in lines[1:]:
+        parts = ln.split(None, 4)
+        if len(parts) < 5:
+            continue
+        pid_s, pcpu_s, etime_s, stat_s, args_s = parts
+        try:
+            cpu_pct = float(pcpu_s)
+        except ValueError:
+            continue
+        if not math.isfinite(cpu_pct) or cpu_pct <= 0.0:
+            continue
+        rows.append(
+            {
+                "pid": pid_s[:16],
+                "cpu_pct": round(cpu_pct, 1),
+                "elapsed": etime_s[:24],
+                "stat": stat_s[:16],
+                "cmd": _sanitize_proc_cmd(args_s),
+            }
+        )
+    rows.sort(key=lambda item: float(item.get("cpu_pct") or 0.0), reverse=True)
+    return rows[:max_procs]
+
+
+def _collect_active_work_logs(
+    run_dir: Path,
+    *,
+    now: Optional[float] = None,
+    window_seconds: float = ACTIVE_WORK_LOG_WINDOW_SECONDS,
+    max_total_chars: int = MAX_WORK_LOG_CHARS,
+    max_files: int = 4,
+    max_depth: int = 3,
+    max_scan_entries: int = 2000,
+) -> List[Dict[str, Any]]:
+    """Collect tails of work/**/*.log files modified within the last `window_seconds`.
+
+    Uses breadth-first traversal so top-level work/*.log files are always discovered before
+    deep subdirectories. Strictly read-only; skips hidden/forbidden dirs and validates every
+    file via `_safe_resolve_file` so lockbox/truth/escaping symlinks are always excluded.
+    """
+    work_dir = _safe_resolve_dir(run_dir, "work")
+    if work_dir is None:
+        return []
+
+    now_ts = time.time() if now is None else float(now)
+    cutoff = now_ts - max(1.0, float(window_seconds))
+    candidates: List[Tuple[float, int, str, Path]] = []
+    visited = 0
+    queue: List[Tuple[Path, str, int]] = [(work_dir, "", 0)]
+    head = 0
+
+    while head < len(queue) and visited < max_scan_entries:
+        cur_dir, rel_prefix, depth = queue[head]
+        head += 1
+        try:
+            entries = list(os.scandir(cur_dir))
+        except OSError:
+            continue
+        for entry in entries:
+            if visited >= max_scan_entries:
+                break
+            visited += 1
+            name = entry.name
+            if not name or name.startswith("."):
+                continue
+            low = name.lower()
+            if low in _FORBIDDEN_RELATIVE_PARTS or low in _FORBIDDEN_ABSOLUTE_PARTS:
+                continue
+            rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if depth < max_depth and low not in _SKIP_WORK_SCAN_DIRS:
+                        queue.append((Path(entry.path), rel_path, depth + 1))
+                    continue
+            except OSError:
+                continue
+            if not low.endswith(".log"):
+                continue
+            resolved = _safe_resolve_file(run_dir, f"work/{rel_path}")
+            if resolved is None:
+                continue
+            try:
+                st = resolved.stat()
+            except OSError:
+                continue
+            if st.st_size <= 0 or st.st_mtime < cutoff:
+                continue
+            candidates.append((st.st_mtime, int(st.st_size), f"work/{rel_path}", resolved))
+
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    selected = candidates[:max_files]
+    per_file_budget = max(300, int(max_total_chars) // max(1, len(selected)))
+    remaining_budget = max(300, int(max_total_chars))
+
+    out: List[Dict[str, Any]] = []
+    for mtime, size_bytes, rel_path, resolved in selected:
+        if remaining_budget < 200:
+            break
+        raw_tail = _read_text_tail(resolved, max_bytes=32 * 1024)
+        if not raw_tail.strip():
+            continue
+        cap = min(per_file_budget, remaining_budget)
+        clipped = _clip_tail(raw_tail, cap)
+        if not clipped:
+            continue
+        remaining_budget -= len(clipped)
+        out.append(
+            {
+                "path": rel_path,
+                "age_sec": max(0, int(round(now_ts - mtime))),
+                "size_bytes": size_bytes,
+                "tail": clipped,
+            }
+        )
+    return out
+
+
 def build_run_evidence_digest(
     run_dir: Path,
     *,
@@ -587,10 +790,12 @@ def build_run_evidence_digest(
                 evidence["cost"] = cost_block
 
         sub_quota = live.get("subscription_quota") or board.get("subscription_quota")
-        if isinstance(sub_quota, dict) and any(sub_quota.get(k) is not None for k in ("used_percent", "low", "pause_until")):
+        if isinstance(sub_quota, dict) and any(
+            sub_quota.get(k) is not None for k in ("used_percent", "quota_limit", "low", "pause_until")
+        ):
             evidence["subscription_quota"] = {
                 k: sub_quota.get(k)
-                for k in ("policy", "used_percent", "low", "pause_until")
+                for k in ("policy", "used_percent", "quota_limit", "low", "pause_until")
                 if sub_quota.get(k) is not None
             }
 
@@ -696,28 +901,51 @@ def build_run_evidence_digest(
         if receipts:
             evidence["eval_receipts"] = receipts
 
-    # work/NOTES.md (fallback trajectory/NOTES.md) <= 2,000 chars
+    # work/NOTES.md (fallback trajectory/NOTES.md) <= MAX_NOTES_CHARS (16,000)
     notes_file = _safe_resolve_file(run_dir, "work/NOTES.md") or _safe_resolve_file(run_dir, "trajectory/NOTES.md")
     if notes_file is not None:
-        notes_raw = _read_text_bounded(notes_file, max_bytes=128 * 1024)
+        notes_raw = _read_text_bounded(notes_file, max_bytes=256 * 1024)
         if notes_raw.strip():
             evidence["notes_excerpt"] = _clip_head_tail(notes_raw, MAX_NOTES_CHARS)
 
-    # work/FALSIFIED.md tail <= 1,500 chars
+    # work/FALSIFIED.md tail <= MAX_FALSIFIED_CHARS (6,000)
     falsified_file = _safe_resolve_file(run_dir, "work/FALSIFIED.md")
     if falsified_file is not None:
-        fals_raw = _read_text_tail(falsified_file, max_bytes=64 * 1024)
+        fals_raw = _read_text_tail(falsified_file, max_bytes=128 * 1024)
         if fals_raw.strip():
             evidence["falsified_tail"] = _clip_tail(fals_raw, MAX_FALSIFIED_CHARS)
 
-    # LIVE_PROGRESS.log last 50 lines, trimmed <= 2,500 chars
+    # LIVE_PROGRESS.log filtered of pure [SUMMARY]/telemetry noise, trimmed <= MAX_PROGRESS_LOG_CHARS (8,000)
     prog_file = _safe_resolve_file(run_dir, "LIVE_PROGRESS.log")
     if prog_file is not None:
-        prog_raw = _read_text_tail(prog_file, max_bytes=64 * 1024)
-        lines = [ln.rstrip() for ln in prog_raw.splitlines() if ln.strip()]
+        prog_raw = _read_text_tail(prog_file, max_bytes=256 * 1024)
+        lines = filter_progress_log_lines(prog_raw.splitlines())
         if lines:
             tail_joined = "\n".join(lines[-MAX_PROGRESS_LOG_LINES:])
             evidence["live_progress_tail"] = _clip_tail(tail_joined, MAX_PROGRESS_LOG_CHARS)
+
+    # Optional: recently written background work/**/*.log files (last 5 minutes, <= 4,000 chars total)
+    work_logs = _collect_active_work_logs(run_dir, now=now)
+    if work_logs:
+        evidence["active_work_logs"] = work_logs
+
+    # Optional: lightweight container active CPU process snapshot (read-only, silent fallback on failure)
+    eff_phase = str(evidence.get("phase") or "").strip().lower()
+    if eff_phase not in _TERMINAL_RUN_PHASES:
+        gpu_lease = board.get("gpu_lease") if isinstance(board.get("gpu_lease"), dict) else {}
+        container_ref = (
+            meta.get("container_id")
+            or meta.get("container_name")
+            or live.get("container_id")
+            or live.get("container_name")
+            or board.get("container_id")
+            or board.get("container_name")
+            or gpu_lease.get("container_id")
+            or gpu_lease.get("container_name")
+        )
+        active_procs = _query_container_active_processes(container_ref)
+        if active_procs:
+            evidence["container_active_processes"] = active_procs
 
     # Optional: dev_bridge_audit.jsonl line count only
     audit_file = _safe_resolve_file(run_dir, "dev_bridge_audit.jsonl")
@@ -753,11 +981,27 @@ def _enforce_evidence_budget(evidence: Dict[str, Any], *, max_chars: int = MAX_E
         return evidence
 
     trimmed = dict(evidence)
+
+    def _trim_work_logs(max_tail_per_log: int, max_items: int) -> None:
+        raw_wl = trimmed.get("active_work_logs")
+        if not isinstance(raw_wl, list) or not raw_wl:
+            return
+        shrunk: List[Dict[str, Any]] = []
+        for entry in raw_wl[:max_items]:
+            if not isinstance(entry, dict):
+                continue
+            item = dict(entry)
+            if isinstance(item.get("tail"), str) and len(item["tail"]) > max_tail_per_log:
+                item["tail"] = _clip_tail(item["tail"], max_tail_per_log)
+            shrunk.append(item)
+        trimmed["active_work_logs"] = shrunk
+
+    # Tier 1: proportional shrink preserving large single-run budgets while respecting tight caps
     for key, limit in (
-        ("live_progress_tail", 1400),
-        ("notes_excerpt", 1200),
-        ("falsified_tail", 900),
-        ("board_md_tail", 900),
+        ("live_progress_tail", min(5000, max(1200, int(cap * 0.20)))),
+        ("notes_excerpt", min(10000, max(1000, int(cap * 0.35)))),
+        ("falsified_tail", min(4000, max(700, int(cap * 0.15)))),
+        ("board_md_tail", min(2000, max(700, int(cap * 0.12)))),
     ):
         if _size(trimmed) <= cap:
             return trimmed
@@ -765,13 +1009,17 @@ def _enforce_evidence_budget(evidence: Dict[str, Any], *, max_chars: int = MAX_E
         if isinstance(val, str) and len(val) > limit:
             trimmed[key] = _clip_tail(val, limit) if key != "notes_excerpt" else _clip_head_tail(val, limit)
 
+    if _size(trimmed) > cap and "active_work_logs" in trimmed:
+        _trim_work_logs(min(900, max(300, int(cap * 0.08))), 3)
+
     if _size(trimmed) > cap and isinstance(trimmed.get("eval_receipts"), list) and len(trimmed["eval_receipts"]) > 5:
         trimmed["eval_receipts"] = trimmed["eval_receipts"][:5]
 
+    # Tier 2: tighter fallback for compact budgets (e.g., multi-run overview mode)
     for key, limit in (
-        ("live_progress_tail", 700),
-        ("notes_excerpt", 700),
-        ("falsified_tail", 500),
+        ("live_progress_tail", min(1800, max(400, int(cap * 0.12)))),
+        ("notes_excerpt", min(3000, max(400, int(cap * 0.18)))),
+        ("falsified_tail", min(1200, max(300, int(cap * 0.08)))),
     ):
         if _size(trimmed) <= cap:
             return trimmed
@@ -779,8 +1027,18 @@ def _enforce_evidence_budget(evidence: Dict[str, Any], *, max_chars: int = MAX_E
         if isinstance(val, str) and len(val) > limit:
             trimmed[key] = _clip_tail(val, limit)
 
+    if _size(trimmed) > cap and "active_work_logs" in trimmed:
+        _trim_work_logs(300, 2)
+
     if _size(trimmed) > cap:
-        for drop_key in ("live_progress_tail", "falsified_tail", "notes_excerpt", "eval_receipts"):
+        for drop_key in (
+            "active_work_logs",
+            "container_active_processes",
+            "live_progress_tail",
+            "falsified_tail",
+            "notes_excerpt",
+            "eval_receipts",
+        ):
             if drop_key in trimmed:
                 del trimmed[drop_key]
             if _size(trimmed) <= cap:

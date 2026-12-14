@@ -2,92 +2,13 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import json
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import tempfile
 
-BASE_SKIP_NAMES = frozenset({"pip", "setuptools", "wheel", "distribute", "pkg-resources"})
 EXTRA_REQ_REL = Path(".gen2/extra-requirements.txt")
-
-
-def _norm_pkg(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", str(name or "").strip()).lower()
-
-
-def _is_local_editable(dist: importlib.metadata.Distribution) -> bool:
-    try:
-        raw = dist.read_text("direct_url.json")
-    except OSError:
-        return False
-    if not raw:
-        return False
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return False
-    if not isinstance(doc, dict):
-        return False
-    dir_info = doc.get("dir_info")
-    url = str(doc.get("url") or "")
-    if isinstance(dir_info, dict) and dir_info.get("editable") is True:
-        return True
-    if url.startswith("file://") and ("/scratch/" in url or "/tmp/" in url):
-        return True
-    return False
-
-
-def _scan_site_packages(paths: list[Path]) -> dict[str, tuple[str, str, bool]]:
-    found: dict[str, tuple[str, str, bool]] = {}
-    valid_paths = [str(p) for p in paths if Path(p).is_dir()]
-    if not valid_paths:
-        return found
-    for dist in importlib.metadata.distributions(path=valid_paths):
-        name = dist.metadata.get("Name") if dist.metadata else None
-        version = dist.version
-        if not name or not version:
-            continue
-        norm = _norm_pkg(name)
-        found[norm] = (str(name).strip(), str(version).strip(), _is_local_editable(dist))
-    return found
-
-
-def compute_extra_requirements(venv_site_dirs: list[Path], base_site_dirs: list[Path]) -> list[str]:
-    """Return sorted deterministic pkg==version lines installed in venv beyond base runtime."""
-    base = _scan_site_packages(base_site_dirs)
-    venv = _scan_site_packages(venv_site_dirs)
-    lines = []
-    for norm, (orig_name, version, is_editable) in sorted(venv.items()):
-        if norm in BASE_SKIP_NAMES:
-            continue
-        if is_editable:
-            continue
-        base_entry = base.get(norm)
-        if base_entry is not None and base_entry[1] == version:
-            continue
-        lines.append(f"{orig_name}=={version}")
-    return lines
-
-
-def write_extra_requirements(work_dir: Path, lines: list[str]) -> Path:
-    dest = Path(work_dir) / EXTRA_REQ_REL
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    header = "# Auto-frozen extra packages installed in /scratch/venv beyond base runtime\n"
-    body = header + ("".join(f"{line}\n" for line in lines))
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, prefix=".extra-req-", delete=False) as fh:
-        tmp = Path(fh.name)
-        try:
-            fh.write(body)
-            fh.flush()
-            fh.close()
-            tmp.chmod(0o644)
-            tmp.replace(dest)
-        finally:
-            tmp.unlink(missing_ok=True)
-    return dest
 
 
 CONTAINER_FREEZE_PY = r"""

@@ -17,9 +17,8 @@ Agent 的默认执行底座是 **CC＋DeepSeek**，DSH 和 Pi 为可选执行器
 | 中途候选与本组反馈 | `stage_mid / mid_status` 客户端 | 依赖已授权 MID 名额与交付服务；stage 仅暂存，不能冒充提交回执 |
 | Notebook 源码、调试上传、状态和输出 | `KAGGLE_AUTO_TOOLS` | kaggle-auto 的任务网关与 socket |
 | 正式文件/Notebook 提交和查分 | 外层控制器 / submissions 工具 | [Kaggle 使用说明](kaggle.md)；平台账号留在外层 |
-| 原生 Codex 对比执行 | 可选辅助程序 | [Codex 接入](../../integrations/codex/README.md)，需本机登录态和资源配置 |
 
-结构化目录见 [catalog.json](catalog.json)。3LC 等比赛插件由对应任务部署，不作为通用 Skill 的内置功能。旧固定批次调度、比赛专用 scorer、旧版本 P 包与发布特例不在当前主入口。
+3LC 等比赛插件由对应任务部署，不作为通用 Skill 的内置功能。旧固定批次调度、比赛专用 scorer、旧版本 P 包与发布特例不在当前主入口。
 
 ## 部署本仓研究服务
 

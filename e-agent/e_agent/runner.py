@@ -134,20 +134,37 @@ class RunResult:
     candidate_files_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "e_run_id": self.e_run_id,
+            "mode": self.mode,
+            "lane": self.lane,
+            "task": self.task,
+        }
         if self.mode == "bootstrap":
-            return {
-                "e_run_id": self.e_run_id,
-                "mode": self.mode,
-                "lane": self.lane,
-                "task": self.task,
-                "ruler_id": self.ruler_id,
-                "out_dir": self.out_dir,
-                "proposal_path": self.proposal_path,
-                "candidate_dir": self.candidate_dir,
-                "report_path": self.report_path,
-                "smoke_verification_path": self.smoke_verification_path,
-                "validation_lock_draft_path": self.validation_lock_draft_path,
-                "candidate_files_count": self.candidate_files_count,
+            payload.update(
+                {
+                    "ruler_id": self.ruler_id,
+                    "out_dir": self.out_dir,
+                    "proposal_path": self.proposal_path,
+                    "candidate_dir": self.candidate_dir,
+                    "report_path": self.report_path,
+                    "smoke_verification_path": self.smoke_verification_path,
+                    "validation_lock_draft_path": self.validation_lock_draft_path,
+                    "candidate_files_count": self.candidate_files_count,
+                }
+            )
+        else:
+            payload.update(
+                {
+                    "out_dir": self.out_dir,
+                    "proposal_path": self.proposal_path,
+                    "prediction_file": self.prediction_file,
+                    "prediction_sha256": self.prediction_sha256,
+                    "falsification_report_path": self.falsification_report_path,
+                }
+            )
+        payload.update(
+            {
                 "protected_locks_untouched": self.protected_locks_untouched,
                 "elapsed_sec": self.elapsed_sec,
                 "agent_cmd": list(self.agent_cmd),
@@ -163,31 +180,8 @@ class RunResult:
                 "requires_human_signoff": True,
                 "auto_activate": False,
             }
-        return {
-            "e_run_id": self.e_run_id,
-            "mode": self.mode,
-            "lane": self.lane,
-            "task": self.task,
-            "out_dir": self.out_dir,
-            "proposal_path": self.proposal_path,
-            "prediction_file": self.prediction_file,
-            "prediction_sha256": self.prediction_sha256,
-            "falsification_report_path": self.falsification_report_path,
-            "protected_locks_untouched": self.protected_locks_untouched,
-            "elapsed_sec": self.elapsed_sec,
-            "agent_cmd": list(self.agent_cmd),
-            "max_budget_usd": self.max_budget_usd,
-            "observed_cost_usd": self.observed_cost_usd,
-            "cost_tracking_mode": self.cost_tracking_mode,
-            "observed_tokens": self.observed_tokens,
-            "last_message_path": self.last_message_path,
-            "timed_out_after_deliverables": self.timed_out_after_deliverables,
-            "env_file_loaded": self.env_file_loaded,
-            "env_file_keys_count": self.env_file_keys_count,
-            "budget_enforced_mode": self.budget_enforced_mode,
-            "requires_human_signoff": True,
-            "auto_activate": False,
-        }
+        )
+        return payload
 
 
 def default_skill_path() -> Path:
@@ -599,6 +593,16 @@ def _extract_alert_anchor_ids(alert: dict[str, Any] | None) -> list[str]:
     return ids
 
 
+def validate_max_budget_usd(max_budget_usd: Any) -> float:
+    """Validate that max_budget_usd is a finite positive number (> 0), rejecting NaN/Inf/bool/non-positive."""
+    if isinstance(max_budget_usd, bool) or not isinstance(max_budget_usd, (int, float)):
+        raise ValueError(f"max_budget_usd must be a finite number > 0, got {max_budget_usd!r}")
+    val = float(max_budget_usd)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"max_budget_usd must be finite and > 0, got {max_budget_usd!r}")
+    return val
+
+
 def _extract_observed_cost_usd(out_dir: Path, proposal_doc: dict[str, Any] | None = None) -> float | None:
     """Extract backend-reported `total_cost_usd` from AGENT_COST_RECEIPT.json or VNEXT_PROPOSAL.json if present."""
     candidates: list[Any] = []
@@ -714,8 +718,7 @@ def run_e_agent_session(
         validate_safe_id(task, "task")
     if timeout_sec <= 0:
         raise ValueError(f"timeout_sec must be > 0, got {timeout_sec}")
-    if max_budget_usd <= 0:
-        raise ValueError(f"max_budget_usd must be > 0, got {max_budget_usd}")
+    max_budget_usd = validate_max_budget_usd(max_budget_usd)
     explicit_ruler_id: str | None = None
     if ruler_id is not None:
         cleaned_ruler_id = ruler_id.strip()
@@ -867,9 +870,6 @@ def run_e_agent_session(
     )
     sensitive_values = _collect_sensitive_env_values(parsed_env_file)
 
-    def _write_receipt(payload: dict[str, Any]) -> None:
-        atomic_write_json(resolved_out / "E_RUN_RECEIPT.json", _redact_obj(payload, sensitive_values))
-
     pkg_root = str(Path(__file__).resolve().parent.parent)
     existing_py_path = env.get("PYTHONPATH", "")
     py_parts = [p for p in existing_py_path.split(os.pathsep) if p and p != "."]
@@ -957,6 +957,53 @@ def run_e_agent_session(
     stderr_tail = _stderr_tail_excerpt(redacted_stderr, max_chars=STDERR_TAIL_EXCERPT_MAX_CHARS)
     observed_tokens = _redact_obj(_extract_observed_tokens(redacted_stderr, redacted_stdout), sensitive_values)
 
+    def _write_receipt(
+        status: str,
+        *,
+        include_returncode: bool = True,
+        timed_out_value: bool | None = None,
+        timed_out_after_deliverables_value: bool = False,
+        protected_locks_untouched: bool = True,
+        observed_cost_usd_value: float | None = None,
+        cost_tracking_mode_value: str | None = None,
+        include_process_logs: bool = True,
+        include_signoff_flags: bool = False,
+        **extra: Any,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "e_run_id": effective_run_id,
+            "status": status,
+            "mode": mode,
+            "lane": lane,
+            "task": task,
+            "started_at": started_at,
+            "finished_at": utc_now_iso(),
+            "elapsed_sec": elapsed_sec,
+            "timed_out": timed_out if timed_out_value is None else timed_out_value,
+            "timed_out_after_deliverables": timed_out_after_deliverables_value,
+            "protected_locks_untouched": protected_locks_untouched,
+            "max_budget_usd": max_budget_usd,
+            "observed_cost_usd": observed_cost_usd_value,
+            "cost_tracking_mode": (
+                cost_tracking_mode_value
+                if cost_tracking_mode_value is not None
+                else _determine_cost_tracking_mode(observed_cost_usd_value, cmd)
+            ),
+            "observed_tokens": observed_tokens if include_process_logs else None,
+            "last_message_path": last_message_path_str if include_process_logs else None,
+            "stderr_tail_excerpt": stderr_tail if include_process_logs else "",
+            "env_file_loaded": env_file_loaded,
+            "env_file_keys_count": env_file_keys_count,
+            "budget_enforced_mode": BUDGET_ENFORCED_MODE,
+        }
+        if include_returncode:
+            payload["returncode"] = returncode
+        if include_signoff_flags:
+            payload["requires_human_signoff"] = True
+            payload["auto_activate"] = False
+        payload.update(extra)
+        atomic_write_json(resolved_out / "E_RUN_RECEIPT.json", _redact_obj(payload, sensitive_values))
+
     # Always verify protected locks AFTER the child process group is completely dead and reaped.
     try:
         lock_check = assert_protected_paths_untouched(pre_snapshot)
@@ -972,62 +1019,22 @@ def run_e_agent_session(
             proposal_filename=proposal_filename,
         )
         _write_receipt(
-            {
-                "e_run_id": effective_run_id,
-                "status": "tampered",
-                "mode": mode,
-                "lane": lane,
-                "task": task,
-                "started_at": started_at,
-                "finished_at": utc_now_iso(),
-                "elapsed_sec": elapsed_sec,
-                "returncode": returncode,
-                "timed_out": timed_out,
-                "timed_out_after_deliverables": False,
-                "protected_locks_untouched": False,
-                "lock_verification": tamper_exc.verification.to_dict(),
-                "max_budget_usd": max_budget_usd,
-                "observed_cost_usd": None,
-                "cost_tracking_mode": _determine_cost_tracking_mode(None, cmd),
-                "observed_tokens": observed_tokens,
-                "last_message_path": last_message_path_str,
-                "stderr_tail_excerpt": stderr_tail,
-                "env_file_loaded": env_file_loaded,
-                "env_file_keys_count": env_file_keys_count,
-                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-                "requires_human_signoff": True,
-                "auto_activate": False,
-            },
+            "tampered",
+            protected_locks_untouched=False,
+            include_signoff_flags=True,
+            lock_verification=tamper_exc.verification.to_dict(),
         )
         raise
 
     if launch_error is not None:
         launch_err_msg = _redact_text(str(launch_error), sensitive_values)
         _write_receipt(
-            {
-                "e_run_id": effective_run_id,
-                "status": "launch_failed",
-                "mode": mode,
-                "lane": lane,
-                "task": task,
-                "started_at": started_at,
-                "finished_at": utc_now_iso(),
-                "elapsed_sec": elapsed_sec,
-                "error_type": type(launch_error).__name__,
-                "error": launch_err_msg,
-                "timed_out": False,
-                "timed_out_after_deliverables": False,
-                "protected_locks_untouched": True,
-                "max_budget_usd": max_budget_usd,
-                "observed_cost_usd": None,
-                "cost_tracking_mode": _determine_cost_tracking_mode(None, cmd),
-                "observed_tokens": None,
-                "last_message_path": None,
-                "stderr_tail_excerpt": "",
-                "env_file_loaded": env_file_loaded,
-                "env_file_keys_count": env_file_keys_count,
-                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-            },
+            "launch_failed",
+            include_returncode=False,
+            timed_out_value=False,
+            include_process_logs=False,
+            error_type=type(launch_error).__name__,
+            error=launch_err_msg,
         )
         raise AgentExecutionError(
             f"Failed to launch E Agent command {cmd[0]!r}: {type(launch_error).__name__}: {launch_err_msg}"
@@ -1068,31 +1075,10 @@ def run_e_agent_session(
                 proposal_filename=proposal_filename,
             )
             _write_receipt(
-                {
-                    "e_run_id": effective_run_id,
-                    "status": "budget_exceeded",
-                    "mode": mode,
-                    "lane": lane,
-                    "task": task,
-                    "started_at": started_at,
-                    "finished_at": utc_now_iso(),
-                    "elapsed_sec": elapsed_sec,
-                    "returncode": returncode,
-                    "timed_out": timed_out,
-                    "timed_out_after_deliverables": False,
-                    "protected_locks_untouched": True,
-                    "max_budget_usd": max_budget_usd,
-                    "observed_cost_usd": observed_cost,
-                    "cost_tracking_mode": COST_TRACKING_RECEIPT_USD,
-                    "observed_tokens": observed_tokens,
-                    "last_message_path": last_message_path_str,
-                    "stderr_tail_excerpt": stderr_tail,
-                    "env_file_loaded": env_file_loaded,
-                    "env_file_keys_count": env_file_keys_count,
-                    "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-                    "requires_human_signoff": True,
-                    "auto_activate": False,
-                },
+                "budget_exceeded",
+                observed_cost_usd_value=observed_cost,
+                cost_tracking_mode_value=COST_TRACKING_RECEIPT_USD,
+                include_signoff_flags=True,
             )
             raise BudgetExceededError(
                 f"E Agent run exceeded budget cap: observed_cost_usd={observed_cost:.4f} > "
@@ -1215,30 +1201,10 @@ def run_e_agent_session(
                 best_effort_cost = None
             redacted_exc = _redact_text(str(exc), sensitive_values)
             _write_receipt(
-                {
-                    "e_run_id": effective_run_id,
-                    "status": "timeout",
-                    "mode": mode,
-                    "lane": lane,
-                    "task": task,
-                    "started_at": started_at,
-                    "finished_at": utc_now_iso(),
-                    "elapsed_sec": elapsed_sec,
-                    "returncode": returncode,
-                    "timed_out": True,
-                    "timed_out_after_deliverables": False,
-                    "timeout_recovery_error": f"{type(exc).__name__}: {redacted_exc}",
-                    "protected_locks_untouched": True,
-                    "max_budget_usd": max_budget_usd,
-                    "observed_cost_usd": best_effort_cost,
-                    "cost_tracking_mode": _determine_cost_tracking_mode(best_effort_cost, cmd),
-                    "observed_tokens": observed_tokens,
-                    "last_message_path": last_message_path_str,
-                    "stderr_tail_excerpt": stderr_tail,
-                    "env_file_loaded": env_file_loaded,
-                    "env_file_keys_count": env_file_keys_count,
-                    "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-                },
+                "timeout",
+                timed_out_value=True,
+                observed_cost_usd_value=best_effort_cost,
+                timeout_recovery_error=f"{type(exc).__name__}: {redacted_exc}",
             )
             raise AgentExecutionError(
                 f"E Agent timed out after {timeout_sec}s (out_dir={resolved_out}; deliverables incomplete/invalid: {redacted_exc})"
@@ -1250,29 +1216,9 @@ def run_e_agent_session(
         except Exception:
             best_effort_cost_fail = None
         _write_receipt(
-            {
-                "e_run_id": effective_run_id,
-                "status": "failed",
-                "mode": mode,
-                "lane": lane,
-                "task": task,
-                "started_at": started_at,
-                "finished_at": utc_now_iso(),
-                "elapsed_sec": elapsed_sec,
-                "returncode": returncode,
-                "timed_out": False,
-                "timed_out_after_deliverables": False,
-                "protected_locks_untouched": True,
-                "max_budget_usd": max_budget_usd,
-                "observed_cost_usd": best_effort_cost_fail,
-                "cost_tracking_mode": _determine_cost_tracking_mode(best_effort_cost_fail, cmd),
-                "observed_tokens": observed_tokens,
-                "last_message_path": last_message_path_str,
-                "stderr_tail_excerpt": stderr_tail,
-                "env_file_loaded": env_file_loaded,
-                "env_file_keys_count": env_file_keys_count,
-                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-            },
+            "failed",
+            timed_out_value=False,
+            observed_cost_usd_value=best_effort_cost_fail,
         )
         redacted_stderr_head = redacted_stderr[:300]
         raise AgentExecutionError(
@@ -1285,63 +1231,48 @@ def run_e_agent_session(
     cost_tracking_mode = _determine_cost_tracking_mode(observed_cost_usd, cmd)
     proposal = validated["proposal"]
 
+    common_run_result: dict[str, Any] = {
+        "e_run_id": effective_run_id,
+        "mode": mode,
+        "lane": lane,
+        "task": task,
+        "out_dir": str(resolved_out),
+        "proposal_path": str(proposal_path),
+        "protected_locks_untouched": lock_check.untouched,
+        "elapsed_sec": elapsed_sec,
+        "agent_cmd": cmd,
+        "max_budget_usd": max_budget_usd,
+        "observed_cost_usd": observed_cost_usd,
+        "cost_tracking_mode": cost_tracking_mode,
+        "observed_tokens": observed_tokens,
+        "last_message_path": last_message_path_str,
+        "timed_out_after_deliverables": timed_out_after_deliverables,
+        "env_file_loaded": env_file_loaded,
+        "env_file_keys_count": env_file_keys_count,
+    }
+
     if is_bootstrap:
         _write_receipt(
-            {
-                "e_run_id": effective_run_id,
-                "status": "proposed",
-                "mode": mode,
-                "lane": lane,
-                "task": task,
-                "ruler_id": validated["ruler_id"],
-                "started_at": started_at,
-                "finished_at": utc_now_iso(),
-                "elapsed_sec": elapsed_sec,
-                "returncode": returncode,
-                "timed_out": timed_out,
-                "timed_out_after_deliverables": timed_out_after_deliverables,
-                "protected_locks_untouched": lock_check.untouched,
-                "proposal_path": str(proposal_path),
-                "candidate_dir": str(validated["candidate_dir"]),
-                "report_path": str(validated["report_file"]),
-                "smoke_verification_path": str(validated["smoke_file"]),
-                "validation_lock_draft_path": str(validated["lock_draft_file"]),
-                "candidate_files_count": validated["candidate_files_count"],
-                "lock_draft_sha256_verified": True,
-                "max_budget_usd": max_budget_usd,
-                "observed_cost_usd": observed_cost_usd,
-                "cost_tracking_mode": cost_tracking_mode,
-                "observed_tokens": observed_tokens,
-                "last_message_path": last_message_path_str,
-                "stderr_tail_excerpt": stderr_tail,
-                "env_file_loaded": env_file_loaded,
-                "env_file_keys_count": env_file_keys_count,
-                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-                "requires_human_signoff": True,
-                "auto_activate": False,
-            },
+            "proposed",
+            timed_out_after_deliverables_value=timed_out_after_deliverables,
+            protected_locks_untouched=lock_check.untouched,
+            observed_cost_usd_value=observed_cost_usd,
+            cost_tracking_mode_value=cost_tracking_mode,
+            include_signoff_flags=True,
+            ruler_id=validated["ruler_id"],
+            proposal_path=str(proposal_path),
+            candidate_dir=str(validated["candidate_dir"]),
+            report_path=str(validated["report_file"]),
+            smoke_verification_path=str(validated["smoke_file"]),
+            validation_lock_draft_path=str(validated["lock_draft_file"]),
+            candidate_files_count=validated["candidate_files_count"],
+            lock_draft_sha256_verified=True,
         )
         return RunResult(
-            e_run_id=effective_run_id,
-            mode=mode,
-            lane=lane,
-            task=task,
-            out_dir=str(resolved_out),
-            proposal_path=str(proposal_path),
+            **common_run_result,
             prediction_file=None,
             prediction_sha256=None,
             falsification_report_path=None,
-            protected_locks_untouched=lock_check.untouched,
-            elapsed_sec=elapsed_sec,
-            agent_cmd=cmd,
-            max_budget_usd=max_budget_usd,
-            observed_cost_usd=observed_cost_usd,
-            cost_tracking_mode=cost_tracking_mode,
-            observed_tokens=observed_tokens,
-            last_message_path=last_message_path_str,
-            timed_out_after_deliverables=timed_out_after_deliverables,
-            env_file_loaded=env_file_loaded,
-            env_file_keys_count=env_file_keys_count,
             ruler_id=validated["ruler_id"],
             candidate_dir=str(validated["candidate_dir"]),
             report_path=str(validated["report_file"]),
@@ -1355,58 +1286,23 @@ def run_e_agent_session(
     overfit = validated["overfit"]
 
     _write_receipt(
-        {
-            "e_run_id": effective_run_id,
-            "status": "proposed",
-            "mode": mode,
-            "lane": lane,
-            "task": task,
-            "started_at": started_at,
-            "finished_at": utc_now_iso(),
-            "elapsed_sec": elapsed_sec,
-            "returncode": returncode,
-            "timed_out": timed_out,
-            "timed_out_after_deliverables": timed_out_after_deliverables,
-            "protected_locks_untouched": lock_check.untouched,
-            "proposal_path": str(proposal_path),
-            "prediction_file": str(pred_file_path),
-            "prediction_sha256": proposal["prediction_sha256"],
-            "overfit_risk_flag": overfit.overfit_risk_flag,
-            "max_budget_usd": max_budget_usd,
-            "observed_cost_usd": observed_cost_usd,
-            "cost_tracking_mode": cost_tracking_mode,
-            "observed_tokens": observed_tokens,
-            "last_message_path": last_message_path_str,
-            "stderr_tail_excerpt": stderr_tail,
-            "env_file_loaded": env_file_loaded,
-            "env_file_keys_count": env_file_keys_count,
-            "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-            "requires_human_signoff": True,
-            "auto_activate": False,
-        },
-    )
-
-    return RunResult(
-        e_run_id=effective_run_id,
-        mode=mode,
-        lane=lane,
-        task=task,
-        out_dir=str(resolved_out),
+        "proposed",
+        timed_out_after_deliverables_value=timed_out_after_deliverables,
+        protected_locks_untouched=lock_check.untouched,
+        observed_cost_usd_value=observed_cost_usd,
+        cost_tracking_mode_value=cost_tracking_mode,
+        include_signoff_flags=True,
         proposal_path=str(proposal_path),
         prediction_file=str(pred_file_path),
         prediction_sha256=proposal["prediction_sha256"],
+        overfit_risk_flag=overfit.overfit_risk_flag,
+    )
+
+    return RunResult(
+        **common_run_result,
+        prediction_file=str(pred_file_path),
+        prediction_sha256=proposal["prediction_sha256"],
         falsification_report_path=str(report_file_path),
-        protected_locks_untouched=lock_check.untouched,
-        elapsed_sec=elapsed_sec,
-        agent_cmd=cmd,
-        max_budget_usd=max_budget_usd,
-        observed_cost_usd=observed_cost_usd,
-        cost_tracking_mode=cost_tracking_mode,
-        observed_tokens=observed_tokens,
-        last_message_path=last_message_path_str,
-        timed_out_after_deliverables=timed_out_after_deliverables,
-        env_file_loaded=env_file_loaded,
-        env_file_keys_count=env_file_keys_count,
     )
 
 
@@ -1494,6 +1390,7 @@ def consume_alerts(
         raise ValueError(f"cooldown_sec must be >= 0, got {cooldown_sec}")
     if max_runs < 1:
         raise ValueError(f"max_runs must be >= 1, got {max_runs}")
+    max_budget_usd = validate_max_budget_usd(max_budget_usd)
     resolved_cmd_for_env = resolve_agent_cmd(agent_cmd)
     _, consume_parsed_env, _ = _resolve_env_file_plan(resolved_cmd_for_env, env_file)
     consume_sensitive_values = _collect_sensitive_env_values(consume_parsed_env)
@@ -1593,22 +1490,33 @@ def consume_alerts(
                 out_dir = ws_root / e_run_id
                 started_at = utc_now_iso()
 
-                # Record in_progress strictly in the isolated sidecar (NEVER mutate shared ruler_alert.json!).
-                atomic_write_json(
-                    sidecar_path,
-                    {
+                def _write_sidecar(
+                    status: str,
+                    *,
+                    redact: bool = True,
+                    budget_enforced_mode: str = BUDGET_ENFORCED_MODE,
+                    **extra: Any,
+                ) -> None:
+                    doc: dict[str, Any] = {
                         "alert_id": alert_id,
                         "alert_path": str(alert_path),
                         "lane": lane,
                         "task": task,
-                        "status": "in_progress",
+                        "status": status,
                         "e_run_id": e_run_id,
                         "workspace_dir": str(out_dir),
                         "started_at": started_at,
                         "attempts": attempts,
-                        "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-                    },
-                )
+                        "budget_enforced_mode": budget_enforced_mode,
+                        **extra,
+                    }
+                    atomic_write_json(
+                        sidecar_path,
+                        _redact_obj(doc, consume_sensitive_values) if redact else doc,
+                    )
+
+                # Record in_progress strictly in the isolated sidecar (NEVER mutate shared ruler_alert.json!).
+                _write_sidecar("in_progress", redact=False)
 
                 try:
                     ev_paths = _collect_evidence_read_only_paths(alert_doc)
@@ -1653,27 +1561,12 @@ def consume_alerts(
                 ) as exc:
                     retryable = not isinstance(exc, _NON_RETRYABLE_ERRORS)
                     redacted_error = _redact_text(str(exc), consume_sensitive_values)
-                    atomic_write_json(
-                        sidecar_path,
-                        _redact_obj(
-                            {
-                                "alert_id": alert_id,
-                                "alert_path": str(alert_path),
-                                "lane": lane,
-                                "task": task,
-                                "status": "failed",
-                                "e_run_id": e_run_id,
-                                "workspace_dir": str(out_dir),
-                                "started_at": started_at,
-                                "finished_at": utc_now_iso(),
-                                "attempts": attempts,
-                                "retryable": retryable,
-                                "error_type": type(exc).__name__,
-                                "error": redacted_error,
-                                "budget_enforced_mode": BUDGET_ENFORCED_MODE,
-                            },
-                            consume_sensitive_values,
-                        ),
+                    _write_sidecar(
+                        "failed",
+                        finished_at=utc_now_iso(),
+                        retryable=retryable,
+                        error_type=type(exc).__name__,
+                        error=redacted_error,
                     )
                     cooldown_map[key] = current_ts
                     _save_cooldown_state(cooldown_file, cooldown_map)
@@ -1705,38 +1598,24 @@ def consume_alerts(
                 validate_ruler_alert(updated_alert)
                 atomic_write_json(alert_path, updated_alert)
 
-                atomic_write_json(
-                    sidecar_path,
-                    _redact_obj(
-                        {
-                            "alert_id": alert_id,
-                            "alert_path": str(alert_path),
-                            "lane": lane,
-                            "task": task,
-                            "status": "proposed",
-                            "e_run_id": e_run_id,
-                            "workspace_dir": str(out_dir),
-                            "started_at": started_at,
-                            "finished_at": utc_now_iso(),
-                            "attempts": attempts,
-                            "proposal_path": run_res.proposal_path,
-                            "prediction_file": run_res.prediction_file,
-                            "prediction_sha256": run_res.prediction_sha256,
-                            "protected_locks_untouched": run_res.protected_locks_untouched,
-                            "timed_out_after_deliverables": run_res.timed_out_after_deliverables,
-                            "max_budget_usd": run_res.max_budget_usd,
-                            "observed_cost_usd": run_res.observed_cost_usd,
-                            "cost_tracking_mode": run_res.cost_tracking_mode,
-                            "observed_tokens": run_res.observed_tokens,
-                            "last_message_path": run_res.last_message_path,
-                            "env_file_loaded": run_res.env_file_loaded,
-                            "env_file_keys_count": run_res.env_file_keys_count,
-                            "budget_enforced_mode": run_res.budget_enforced_mode,
-                            "requires_human_signoff": True,
-                            "auto_activate": False,
-                        },
-                        consume_sensitive_values,
-                    ),
+                _write_sidecar(
+                    "proposed",
+                    finished_at=utc_now_iso(),
+                    proposal_path=run_res.proposal_path,
+                    prediction_file=run_res.prediction_file,
+                    prediction_sha256=run_res.prediction_sha256,
+                    protected_locks_untouched=run_res.protected_locks_untouched,
+                    timed_out_after_deliverables=run_res.timed_out_after_deliverables,
+                    max_budget_usd=run_res.max_budget_usd,
+                    observed_cost_usd=run_res.observed_cost_usd,
+                    cost_tracking_mode=run_res.cost_tracking_mode,
+                    observed_tokens=run_res.observed_tokens,
+                    last_message_path=run_res.last_message_path,
+                    env_file_loaded=run_res.env_file_loaded,
+                    env_file_keys_count=run_res.env_file_keys_count,
+                    budget_enforced_mode=run_res.budget_enforced_mode,
+                    requires_human_signoff=True,
+                    auto_activate=False,
                 )
 
                 cooldown_map[key] = current_ts

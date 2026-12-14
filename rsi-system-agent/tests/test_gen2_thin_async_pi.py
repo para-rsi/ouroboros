@@ -378,10 +378,11 @@ def test_extensions_staged_readonly_and_wired_in_pi_argv_and_opening(tmp_path):
         assert ext in argv
     tools = set(argv[argv.index("--tools") + 1].split(","))
     assert {
-        "read", "bash", "edit", "write", "find", "grep", "ls",
+        "read", "bash", "edit", "write", "grep", "ls",
         "subagent_start", "subagent_status", "subagent_send", "subagent_stop",
         "bg_start", "bg_status", "bg_stop",
     }.issubset(tools)
+    assert "find" not in tools
     assert "subagent" not in tools
 
     # Legacy curated subagent still maps cleanly if explicitly configured

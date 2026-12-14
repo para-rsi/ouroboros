@@ -3,14 +3,16 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>RSI Experiment Board</title>
+  <title>Ouroboros</title>
   <script>
     (function () {
       var VALID = {
-        louielouie: 1, basement: 1, paper: 1, term: 1, riso: 1,
-        glass: 1, swiss: 1, blueprint: 1, jp: 1, data: 1, hmi: 1, receipt: 1
+        lonelypixel: 1, louielouie: 1, basement: 1, paper: 1, term: 1, riso: 1,
+        glass: 1, swiss: 1, blueprint: 1, jp: 1, data: 1, hmi: 1, receipt: 1,
+        ardor: 1
       };
       var LEGACY = {
+        "lonelypixel-dark": "lonelypixel",
         light: "paper", "studio-light": "swiss", "editorial-paper": "paper",
         dark: "glass", "obsidian-dark": "glass", "emerald-matrix": "term",
         synthwave: "glass", "sunset-warm": "glass"
@@ -21,54 +23,64 @@
         return VALID[k] ? k : (LEGACY[k] || "");
       }
       var qStyle = "";
+      var qLpMode = "";
       var qFs = "";
       try {
         var sp = new URLSearchParams(window.location.search || "");
-        qStyle = norm(sp.get("style") || sp.get("theme"));
+        var rawStyle = String(sp.get("style") || sp.get("theme") || "").trim().toLowerCase();
+        qStyle = norm(rawStyle);
+        var rawMode = String(sp.get("mode") || "").trim().toLowerCase();
+        if (rawStyle === "lonelypixel-dark" || rawMode === "dark") qLpMode = "dark";
+        else if (rawMode === "light") qLpMode = "light";
         var rawFs = (sp.get("fs") || "").trim().toLowerCase();
         if (FS[rawFs]) qFs = rawFs;
       } catch (e) {}
       var savedStyle = "";
       var savedVer = "";
       var savedManual = "";
+      var savedLpMode = "";
       var savedFs = "";
       try {
         savedStyle = norm(localStorage.getItem("rsi-board-style") || localStorage.getItem("rsi-board-theme"));
         savedVer = localStorage.getItem("rsi-board-style-v") || "";
         savedManual = localStorage.getItem("rsi-board-style-manual") || "";
+        savedLpMode = (localStorage.getItem("rsi-board-lp-mode") || "").trim().toLowerCase();
         savedFs = (localStorage.getItem("rsi-board-fs") || "").trim().toLowerCase();
       } catch (e) {}
-      var eff = "louielouie";
+      var eff = "lonelypixel";
+      var lpMode = "light";
       var isAuto = "1";
       if (qStyle) {
         eff = qStyle;
         isAuto = "0";
-      } else if (savedVer === "3" && savedStyle) {
+        lpMode = qLpMode || (savedLpMode === "dark" ? "dark" : "light");
+      } else if (savedVer === "4" && savedStyle) {
         eff = savedStyle;
-        isAuto = savedManual === "1" ? "0" : (eff === "louielouie" ? "1" : "0");
-      } else if (savedStyle && savedManual === "1" && savedStyle !== "paper" && savedStyle !== "basement") {
-        eff = savedStyle;
-        isAuto = "0";
+        isAuto = savedManual === "1" ? "0" : (eff === "lonelypixel" ? "1" : "0");
+        lpMode = savedLpMode === "dark" ? "dark" : "light";
       }
       var root = document.documentElement;
       root.setAttribute("data-theme", eff);
+      root.setAttribute("data-lp-mode", lpMode);
       root.setAttribute("data-style-auto", isAuto);
       root.setAttribute("data-fs", FS[qFs] ? qFs : (FS[savedFs] ? savedFs : "m"));
     })();
   </script>
-  <link rel="stylesheet" href="/web/experiments.css?v=20261213-336-337" />
+  <link rel="stylesheet" href="/web/experiments.css?v=20261213-lonelypixel" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23111111'/%3E%3Ctext x='5' y='23' font-family='Helvetica,Arial,sans-serif' font-weight='800' font-size='20' fill='%23ffffff'%3Er%3C/text%3E%3Crect x='20' y='19' width='6' height='6' fill='%23D8F56B'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/web/styles.css?v=20261213-336-337" />
-  <link rel="stylesheet" href="/web/basement.css?v=20261213-336-337" />
-  <link rel="stylesheet" href="/web/louielouie.css?v=20261213-336-337" />
+  <link rel="stylesheet" href="/web/styles.css?v=20261213-lonelypixel" />
+  <link rel="stylesheet" href="/web/basement.css?v=20261213-lonelypixel" />
+  <link rel="stylesheet" href="/web/louielouie.css?v=20261213-lonelypixel" />
+  <link rel="stylesheet" href="/web/ardor.css?v=20261213-lonelypixel" />
+  <link rel="stylesheet" href="/web/lonelypixel.css?v=20261213-lonelypixel" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-row">
       <div class="topbar-left">
         <a class="brand" href="#/">
-          <span class="brand-text">RSI 战报</span>
-          <span class="brand-bs" aria-hidden="true">rsi.</span>
+          <span class="brand-text">Ouroboros</span>
+          <span class="brand-bs" aria-hidden="true">Ouroboros</span>
         </a>
         <nav class="nav-tabs" role="tablist" aria-label="主视图">
           <a id="tab-overview" class="nav-tab" href="#/">总览<sup class="nav-sup" id="sup-overview"></sup></a>
@@ -112,8 +124,8 @@
           <span class="fc-trig-caret" aria-hidden="true">▾</span>
         </button>
         <div class="ll-mode-toggle mono" id="mode-toggle" role="group" aria-label="亮暗主模式切换">
-          <button type="button" data-mode-pick="louielouie" aria-pressed="true" title="纯 LouieLouie 白墙亮色">亮色</button>
-          <button type="button" data-mode-pick="basement" aria-pressed="false" title="Basement 纯黑方阵暗色">暗色</button>
+          <button type="button" data-mode-pick="louielouie" aria-pressed="true" title="亮色模式（瓷白 / 白墙）">亮色</button>
+          <button type="button" data-mode-pick="basement" aria-pressed="false" title="暗色模式（丝绒暗黑 / 方阵）">暗色</button>
         </div>
         <button id="btn-pause" class="util-status" type="button" title="点击暂停或恢复自动刷新">
           <span id="live-dot" class="live-dot pulsing" aria-hidden="true"></span>
@@ -123,7 +135,7 @@
           <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
         </button>
         <button id="btn-bs-skin" class="bs-skin-toggle mono" type="button" aria-expanded="false" aria-controls="skin-bar-wrap" title="切换皮肤与字号">
-          <span id="bs-skin-label">白墙</span>
+          <span id="bs-skin-label">瓷白</span>
           <span class="bs-skin-caret" aria-hidden="true">▾</span>
         </button>
         <button id="btn-bs-cta" class="bs-cta-link hidden" type="button"></button>
@@ -139,12 +151,20 @@
           <button type="button" data-line="darvin" aria-pressed="false">Darvin</button>
           <button type="button" data-line="research" aria-pressed="false">RSI 研究</button>
         </div>
+        <div id="phanthy-quota-pill" class="phanthy-quota-pill mono" tabindex="0" aria-label="个人 PhanthyCode 积分配额" title="正在读取个人 PhanthyCode (8789) 积分配额…">
+          <span class="pq-dot" aria-hidden="true"></span>
+          <span id="phanthy-quota-lbl" class="pq-lbl">8789 积分池</span>
+          <span id="phanthy-quota-val" class="pq-val">读取中…</span>
+          <span id="phanthy-quota-detail" class="pq-detail"></span>
+        </div>
       </div>
     </div>
 
     <div class="skin-bar" id="skin-bar-wrap">
       <div class="stylectl" id="style-ctl" role="group" aria-label="版式风格">
-        <button type="button" data-style="louielouie" title="00L 白墙画廊（默认）：纯白零卡片、Stabilo 荧光笔语义色块与聚光灯聚焦">白墙</button>
+        <button type="button" data-style="lonelypixel" data-lp-pick="light" title="00P 瓷白 (Lonely Pixel)（默认）：温润瓷白微点阵 + 虚线轨道弧 + 柔和胶囊，右上角可一键切丝绒暗黑">瓷白</button>
+        <button type="button" data-style="lonelypixel" data-lp-pick="dark" title="00D 丝绒暗黑 (Lonely Pixel Dark)：丝绒炭黑微点阵 + 暖白文字 + 极轻浮层">丝绒黑</button>
+        <button type="button" data-style="louielouie" title="00L 白墙画廊：纯白零卡片、Stabilo 荧光笔语义色块与聚光灯聚焦">白墙</button>
         <button type="button" data-style="basement" title="00 暴力方阵：纯黑直角建筑网格、悬停反白与信号橙强调">方阵</button>
         <button type="button" data-style="paper" title="01 报纸头版：米纸衬线与规则线（暗色宿主自动转夜纸）">报纸</button>
         <button type="button" data-style="term" title="02 交易终端：黑底等宽与青红高亮">终端</button>
@@ -156,6 +176,7 @@
         <button type="button" data-style="data" title="08 数据新闻：NYT/Pudding白底、行内排位底纹条与蓝红双色">数新</button>
         <button type="button" data-style="hmi" title="09 工业仪表：SCADA石板灰、安全黄与高对比色块">仪表</button>
         <button type="button" data-style="receipt" title="10 热敏小票：Courier等宽、虚线清单与条码">小票</button>
+        <button type="button" data-style="ardor" title="11 Ardor：RD Cockpit 同款亮色——纯白浮层、黑药丸选中态、赭橙强调与珍珠母贝柔光边">Ardor</button>
       </div>
       <div class="fsctl" id="fs-ctl" role="group" aria-label="字号档位">
         <button type="button" data-fs="s" title="小字号">A</button>
@@ -168,13 +189,13 @@
   </header>
 
   <main id="app" class="main-container">
-    <div class="loading-box">正在连接 RSI 实时遥测…</div>
+    <div class="loading-box">正在连接 Ouroboros 实时遥测…</div>
   </main>
   <div id="focus-drawer-root"></div>
   <div id="notes-drawer-root"></div>
   <div id="bundle-drawer-root"></div>
 
-  <script type="module" src="/web/js/main.js?v=20261213-336-337"></script>
+  <script type="module" src="/web/js/main.js?v=20261213-lonelypixel"></script>
   <!-- Trusted local loopback TM telemetry widget (same operator host 127.0.0.1:18920; board write APIs remain loopback/Host/Origin/operator-token gated) -->
   <script src="http://127.0.0.1:18920/widget.js" data-project="rsi-board" defer></script>
 </body>

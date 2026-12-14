@@ -876,7 +876,9 @@ def main() -> int:
         u_local_info = {{
             "attempted": False, "engine": "trajectory_ops_scheme_a", "status": "skipped",
             "u_local_dir": None, "dev_brief_next_path": None, "published_brief_path": None,
-            "prior_u_local_dir": None, "tree_next_path": None, "tree_apply_status": "skipped",
+            "prior_u_local_dir": None, "prior_u_local_dirs": [], "tree_next_path": None,
+            "tree_apply_status": "skipped", "save_assets": bool(CFG.get("save_assets", True) and CFG.get("auto_u_local")),
+            "assets_status": "skipped",
         }}
         if status == "completed" and CFG.get("auto_u_local") and run_dir.is_dir():
             tops_dir = Path(CFG["trajectory_ops_dir"])
@@ -897,10 +899,21 @@ def main() -> int:
                                 pass
 
                 output_root = Path(CFG["output_root"])
-                source = Path(CFG["tree_path"]) if CFG.get("tree_path") else None
-                prior_dir = (source.parent if source and source.name == "TREE_NEXT.md"
-                             and source.parent.name == "u-local" and source.is_relative_to(output_root.resolve())
-                             and source.parent.parent != run_dir else None)
+                prior_dirs = []
+                explicit_priors = CFG.get("prior_u_local_dirs") if isinstance(CFG.get("prior_u_local_dirs"), list) else []
+                for raw_pd in explicit_priors:
+                    p_cand = Path(str(raw_pd))
+                    if p_cand.is_dir() and not p_cand.is_symlink() and p_cand.name == "u-local" and p_cand.is_relative_to(output_root.resolve()) and p_cand.parent != run_dir:
+                        ps = str(p_cand.resolve())
+                        if ps not in prior_dirs:
+                            prior_dirs.append(ps)
+                if not prior_dirs and not CFG.get("explicit_memory_mode"):
+                    source = Path(CFG["tree_path"]) if CFG.get("tree_path") else None
+                    prior_dir = (source.parent if source and source.name == "TREE_NEXT.md"
+                                 and source.parent.name == "u-local" and source.is_relative_to(output_root.resolve())
+                                 and source.parent.parent != run_dir else None)
+                    if prior_dir is not None:
+                        prior_dirs.append(str(prior_dir.resolve()))
                 tech_mode = os.environ.get("TRAJECTORY_OPS_TECH_MEMORY_MODE", "").strip() or CFG["tech_memory_mode"]
                 cmd = [
                     str(py_bin), "-B", "-m", "trajectory_ops.cli", "u-local",
@@ -908,9 +921,27 @@ def main() -> int:
                     "--state-root", str(CFG["state_root"]), "--lane", "live",
                     "--tech-memory-mode", tech_mode,
                 ]
-                if prior_dir is not None:
-                    cmd.extend(["--prior-u-local-dir", str(prior_dir), "--allowed-prior-root", str(output_root.resolve())])
-                    u_local_info["prior_u_local_dir"] = str(prior_dir)
+                if prior_dirs:
+                    for pd_s in prior_dirs:
+                        cmd.extend(["--prior-u-local-dir", pd_s])
+                    cmd.extend(["--allowed-prior-root", str(output_root.resolve())])
+                    u_local_info["prior_u_local_dir"] = prior_dirs[0]
+                    u_local_info["prior_u_local_dirs"] = list(prior_dirs)
+                cli_src = ""
+                try:
+                    cli_src = (tops_dir / "trajectory_ops" / "cli.py").read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    cli_src = ""
+                if "--explicit-prior-mode" in cli_src:
+                    if CFG.get("explicit_memory_mode"):
+                        cmd.append("--explicit-prior-mode")
+                    if CFG.get("tree_path") and Path(str(CFG["tree_path"])).is_file():
+                        cmd.extend(["--frozen-tree-path", str(CFG["tree_path"])])
+                    if CFG.get("frozen_memory_manifest_path") and Path(str(CFG["frozen_memory_manifest_path"])).is_file():
+                        cmd.extend(["--frozen-memory-manifest", str(CFG["frozen_memory_manifest_path"])])
+                    cmd.append("--save-assets" if bool(CFG.get("save_assets", True)) else "--no-save-assets")
+                    if CFG.get("attempt_id"):
+                        cmd.extend(["--attempt-id", str(CFG["attempt_id"])])
 
                 env = dict(os.environ)
                 existing_pp = env.get("PYTHONPATH") or ""
@@ -971,16 +1002,22 @@ def main() -> int:
                                 tree_present and CFG.get("update_tree_if_uncontested") and CFG.get("tree_writeback_reserved")
                                 and (not agent_requested or agent_verified)
                             )
+                            save_assets_auth = bool(CFG.get("save_assets", True) and CFG.get("auto_u_local"))
                             pub_meta = {{
                                 "schema": "u-local-publish-meta-v1", "run_id": CFG["run_id"], "line": CFG["line"],
                                 "target_id": CFG["target_id"], "target_slug": CFG["target_slug"], "competition": CFG["target_slug"],
                                 "sealed": bool(verified_sealed), "phase": phase, "writer_exited_at": writer_exited_at,
                                 "publish_authorized": pub_auth,
+                                "save_assets": save_assets_auth,
                                 "metric": k_meta.get("metric") or d_meta.get("metric"), "competition_type": k_meta.get("type"),
                                 "round_id": k_meta.get("round_id"), "fixed_split": k_meta.get("fixed_split"),
                                 "tree_next_present": tree_present,
                                 "published_at": round(time.time(), 3),
                             }}
+                            if not save_assets_auth:
+                                u_local_info["assets_status"] = "disabled_by_policy"
+                            else:
+                                u_local_info["assets_status"] = "indexed" if (stage_out / "REUSABLE_ASSETS_MANIFEST.json").is_file() else "none"
                             _atomic_write(stage_out / "PUBLISH_META.json", pub_meta)
                             tmp_pub = run_dir / f".u-local.tmp.{{os.getpid()}}.{{uuid.uuid4().hex[:6]}}"
                             old_pub = run_dir / f".u-local.old.{{os.getpid()}}.{{uuid.uuid4().hex[:6]}}"
@@ -1049,6 +1086,20 @@ def main() -> int:
                     u_local_info["status"] = f"error:{{type(exc).__name__}}"
                 finally:
                     shutil.rmtree(stage_out, ignore_errors=True)
+
+        post_receipt = {{
+            "schema": "rsi-post-run-receipt-v1",
+            "attempt_id": CFG["attempt_id"],
+            "run_id": CFG["run_id"],
+            "status": status,
+            "phase": phase,
+            "summary": {{"enabled": bool(CFG.get("auto_u_local")), "status": u_local_info["status"]}},
+            "tree_writeback": {{"enabled": bool(CFG.get("update_tree_if_uncontested")), "status": u_local_info["tree_apply_status"]}},
+            "save_assets": {{"enabled": bool(CFG.get("save_assets", True) and CFG.get("auto_u_local")), "status": u_local_info["assets_status"]}},
+            "notify": {{"enabled": bool(CFG.get("notify_on_complete")), "status": "sent" if CFG.get("notify_on_complete") else "skipped"}},
+            "recorded_at": round(time.time(), 3),
+        }}
+        _atomic_write(meta_dir / "post_run_receipt.json", post_receipt)
 
         if CFG.get("notify_on_complete"):
             event = {{

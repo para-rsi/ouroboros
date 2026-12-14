@@ -715,8 +715,8 @@ def test_bug3b_async_subagent_ts_and_profile_contract(tmp_path):
 
 
 def _install_fake_kaggle(monkeypatch, fake_api):
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    from integrations.gen2_ops.kaggle_account import BUILTIN_KAGGLE_DELIVERY_SRC
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=fake_api))
 
 

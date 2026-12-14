@@ -22,10 +22,6 @@ from trajectory_ops.memory_merge import (
     merge_memory_sources,
     verify_merged_memory_bundle,
 )
-from trajectory_ops.pipeline import (
-    _index_candidate_decision_events,
-    build_or_load_l1_cache,
-)
 from trajectory_ops.post_run_ledger import (
     list_selectable_reusable_assets,
     read_publish_state,
@@ -473,21 +469,23 @@ def test_multi_gen_over_5000_lines_traceability_no_double_read_and_missing_gen(t
     assert plan.incomplete is False
     assert len(plan.files) == 1 and plan.files[0].name == "pi-session.jsonl"
 
-    # 1. Decision event index traces BOTH gen 0 (line < 10) AND gen 2 (line > 5800)!
-    dec_idx = _index_candidate_decision_events(run_path, expected_run_id=run_id)
-    assert t0_eid in dec_idx and best_eid in dec_idx
-    assert dec_idx[t0_eid] < 10
-    assert dec_idx[best_eid] > 5800
+    # 1. Chunked session reader ingests ALL 5,820 records across 3 generations with zero double-read!
+    all_items = []
+    for chunk_items, bad_count in iter_parent_session_chunks(run_path, expected_run_id=run_id):
+        assert bad_count == 0
+        all_items.extend(chunk_items)
+    assert len(all_items) == len(lines)
+    t0_line = next(it.global_line_no for it in all_items if t0_eid in json.dumps(it.record))
+    best_line = next(it.global_line_no for it in all_items if best_eid in json.dumps(it.record))
+    assert t0_line < 10
+    assert best_line > 5800
+    assert not any("DECOY_SENTINEL" in json.dumps(it.record) for it in all_items)
 
-    # 2. L1 cache ingests ALL 5,820 records without truncation and preserves numeric reset_context_tokens!
-    l1_res = build_or_load_l1_cache(run_id, lane="live", l1_root=tmp_path / "l1", state_root=state_root)
-    assert l1_res["status"] == "passed"
-    assert l1_res["parent_record_count"] == len(lines)
-    assert l1_res["parent_generations_count"] == 3
-    assert l1_res["parent_incomplete"] is False
-    cached_parent = (tmp_path / "l1" / "live" / run_id / "parent_session.redacted.jsonl").read_text(encoding="utf-8")
-    assert "DECOY_SENTINEL" not in cached_parent
-    assert '"reset_context_tokens": 120000' in cached_parent or '"reset_context_tokens":120000' in cached_parent
+    # 2. G2 redaction preserves numeric reset_context_tokens on gen 0 records!
+    ctx = ChainRedactionContext(lane="live", lane_salt="multi-gen-salt-01", chain_root=run_id)
+    red = redact_batch([all_items[1].record], context=ctx)
+    assert red["status"] == "passed"
+    assert red["published_records"][0]["context"]["reset_context_tokens"] == 120000
 
     # 3. U-Local writes GENERATION_LEDGER.json covering gen 0 failure & gen 2 winner, with zero raw conversation dump
     u_out = tmp_path / "u_out"

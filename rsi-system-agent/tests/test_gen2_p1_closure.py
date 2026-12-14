@@ -16,7 +16,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
-from integrations.gen2_ops.gpu_ledger import GpuContract
+from integrations.gen2_thin._gpu import GpuContract
 from integrations.gen2_ops.kaggle_account import KaggleProcess, _sdk
 from integrations.gen2_ops.kaggle_bridge import PlatformRejected
 from integrations.gen2_thin.boundary import private_directory_readonly
@@ -25,6 +25,7 @@ from integrations.gen2_thin.model_relay import serve
 from integrations.gen2_thin.platform import Submissions, closeout_platform
 from integrations.gen2_thin.profile import parse_profile
 from integrations.gen2_thin.snapshot import create_host_snapshot
+from integrations.gen2_ops import kaggle_runtime
 from scripts import gen2_run
 
 
@@ -499,14 +500,14 @@ def test_ntl_route_b_uses_ordered_pool_and_rejects_unavailable_accounts(tmp_path
         {"owner": "alias_main", "role": "main", "token_file": str(test_paths["aodiwang"])},
     ]}))
     pool_path.chmod(0o600)
-    monkeypatch.setattr(gen2_run, "DEFAULT_KAGGLE_POOL_PATH", pool_path)
+    monkeypatch.setattr(kaggle_runtime, "DEFAULT_KAGGLE_POOL_PATH", pool_path)
     checked_paths = []
 
     def private_file(path):
         checked_paths.append(Path(path))
         return Path(path)
 
-    monkeypatch.setattr(gen2_run, "private_file", private_file)
+    monkeypatch.setattr(kaggle_runtime, "private_file", private_file)
     legacy_platform = {"allowed_accounts": ["lilac1996"]}
     requested = ["maqiancheng93", "aodiwang"]
     selected = gen2_run._submission_pool(legacy_platform, requested, "name-that-llm")

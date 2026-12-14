@@ -449,12 +449,51 @@ def discover_gen2_run_dirs(
                     continue
                 cname = child.name
                 if cname in _SKIP_DIRS or cname.startswith(
-                    (".", "state-", "kaggle-submit-staging-", "gen2-unified-alias-")
+                    (".", "_", "state-", "kaggle-submit-staging-", "gen2-unified-alias-")
                 ):
                     continue
                 queue.append((child, depth + 1))
 
     return list(seen.items())
+
+
+def _normalize_pool_routing_stats(raw: Any) -> Optional[Dict[str, Any]]:
+    """Align real ModelRelay COST_SUMMARY.json pool_routing_stats (by_pool/by_role) for UI & API consumers."""
+    if not isinstance(raw, dict):
+        return None
+    out = dict(raw)
+    calls_by_pool: Dict[str, int] = {}
+    by_pool = raw.get("by_pool")
+    if isinstance(by_pool, dict):
+        for pool_id, pdoc in by_pool.items():
+            if isinstance(pdoc, dict):
+                calls_by_pool[str(pool_id)] = int(pdoc.get("requests") or 0)
+    elif isinstance(raw.get("calls_by_pool"), dict):
+        for pool_id, cnt in raw["calls_by_pool"].items():
+            calls_by_pool[str(pool_id)] = int(cnt or 0)
+
+    by_role = raw.get("by_role")
+    total_fallbacks = 0
+    last_reason = raw.get("last_fallback_reason")
+    if isinstance(by_role, dict):
+        for rdoc in by_role.values():
+            if not isinstance(rdoc, dict):
+                continue
+            total_fallbacks += int(rdoc.get("fallbacks") or 0)
+            if not last_reason and rdoc.get("last_fallback_reason"):
+                last_reason = rdoc.get("last_fallback_reason")
+            if not calls_by_pool and isinstance(rdoc.get("calls_by_pool"), dict):
+                for pid, cnt in rdoc["calls_by_pool"].items():
+                    calls_by_pool[str(pid)] = calls_by_pool.get(str(pid), 0) + int(cnt or 0)
+    else:
+        total_fallbacks = int(raw.get("fallbacks") or raw.get("total_fallbacks") or 0)
+
+    out["calls_by_pool"] = calls_by_pool
+    out["fallbacks"] = total_fallbacks
+    out["total_fallbacks"] = total_fallbacks
+    if last_reason is not None:
+        out["last_fallback_reason"] = last_reason
+    return out
 
 
 def parse_gen2_run(
@@ -629,12 +668,33 @@ def parse_gen2_run(
         )
     )
 
+    run_deadline = (
+        live.get("submission_end")
+        or board.get("submission_end")
+        or live.get("research_end")
+        or board.get("research_end")
+    )
+    if not isinstance(run_deadline, (int, float)) or isinstance(run_deadline, bool):
+        if (
+            isinstance(updated_at, (int, float))
+            and not isinstance(updated_at, bool)
+            and isinstance(remaining_sec, (int, float))
+            and not isinstance(remaining_sec, bool)
+        ):
+            run_deadline = float(updated_at) + max(0.0, float(remaining_sec))
+        else:
+            run_deadline = None
+
     writer_exited_at = (run_state or {}).get("writer_exited_at")
     eff_status = _effective_status(phase, last_error)
     if eff_status == "running":
         pid_alive = _pid_is_alive(controller_pid)
         writer_alive = _writer_lock_is_held(private_dir, held_locks=held_locks)
-        heartbeat_age = (now_ts - float(updated_at)) if isinstance(updated_at, (int, float)) else None
+        heartbeat_age = (
+            (now_ts - float(updated_at))
+            if isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool)
+            else None
+        )
         if writer_exited_at is not None and writer_alive is not True:
             eff_status = "crashed"
             phase = "exited"
@@ -665,6 +725,7 @@ def parse_gen2_run(
         elif (
             writer_alive is not True
             and isinstance(lease_until, (int, float))
+            and not isinstance(lease_until, bool)
             and now_ts > float(lease_until) + 120.0
             and heartbeat_age is not None
             and heartbeat_age > 600.0
@@ -677,6 +738,22 @@ def parse_gen2_run(
             remaining_sec = None
             if not last_error:
                 last_error = "gpu_lease expired without sealing"
+        elif (
+            writer_alive is not True
+            and pid_alive is not True
+            and isinstance(run_deadline, (int, float))
+            and now_ts > float(run_deadline) + 120.0
+            and heartbeat_age is not None
+            and heartbeat_age > 600.0
+        ):
+            eff_status = "crashed"
+            phase = "expired"
+            gpu_lease = None
+            container_id = None
+            container_name = None
+            remaining_sec = None
+            if not last_error:
+                last_error = "run deadline expired without sealing"
 
     elapsed_sec = live.get("elapsed_sec")
     if elapsed_sec is None and manifest.get("created_at") and updated_at:
@@ -689,9 +766,17 @@ def parse_gen2_run(
 
     low_id = run_id.lower()
     low_task = task_name.lower()
+    low_dir = str(run_dir).lower()
     if "darvin" in low_id or "darvin" in low_task or "ppt322" in low_id or "word" in low_id:
         inferred_line = "darvin"
-    elif "traffic" in low_id or "traffic" in low_task or "mlebench" in low_id or "rsi-research" in low_id or "research" in low_id:
+    elif (
+        "traffic" in low_id
+        or "traffic" in low_task
+        or "mlebench" in low_id
+        or "rsi-research" in low_id
+        or "research" in low_id
+        or "/rsi-research/" in low_dir
+    ):
         inferred_line = "research"
     else:
         inferred_line = "kaggle"
@@ -736,6 +821,20 @@ def parse_gen2_run(
             "cached_tokens": cost.get("cached_tokens"),
             "rate_limit_headers": cost.get("rate_limit_headers") or {},
         },
+        "pool_routing": (
+            manifest.get("pool_routing")
+            if isinstance(manifest.get("pool_routing"), dict)
+            else None
+        ),
+        "pool_routing_stats": _normalize_pool_routing_stats(
+            cost.get("pool_routing_stats")
+            if isinstance(cost.get("pool_routing_stats"), dict)
+            else (
+                live.get("pool_routing_stats")
+                if isinstance(live.get("pool_routing_stats"), dict)
+                else None
+            )
+        ),
         "subscription_quota": {
             "policy": sub_quota.get("policy"),
             "used_percent": sub_quota.get("used_percent"),

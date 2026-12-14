@@ -105,7 +105,7 @@ def file_event(path, *args, **kwargs):
     return item
 
 
-def legacy(row):
+def legacy(row, confirmed=None):
     data, path = row["_data"], row["_path"]
     events, warnings = [], set()
     usage = resources(data, data.get("elapsed_seconds"), data.get("cost_usd"))
@@ -141,13 +141,29 @@ def legacy(row):
             mids = read(path/"control/MID_LEDGER.json", warnings)
             for m in obj(mids.get("items")).values():
                 m = obj(m)
-                events.append(event("platform", m.get("phase"), "MID_LEDGER.json",
+                score = number(m.get("public_score")) if m.get("phase")=="scored" else None
+                phase = m.get("phase")
+                if confirmed is not None:
+                    proof = confirmed.get(str(m.get("submission_ref"))) or {}
+                    if m.get("kaggle_owner") and m["kaggle_owner"] != proof.get("account"):
+                        proof = {}
+                    score = number(proof.get("score"))
+                    if score is not None:
+                        phase = "completed"
+                    elif proof.get("status") == "failed":
+                        phase = "failed"
+                    elif phase == "scored":
+                        phase = "unknown"
+                        warnings.add("旧提交缺少已核平台回执，暂不展示分数")
+                events.append(event("platform", phase, "MID_LEDGER.json",
                                     ident(m.get("candidate_record_id")), m.get("updated_epoch"),
                                     metric="Public LB", version="本轮公开榜", direction=data.get("metric_mode") if data.get("metric_mode") in ("min","max") else None,
                                     baseline=number(data.get("t0_public_score")),
-                                    score=number(m.get("public_score")) if m.get("phase")=="scored" else None))
+                                    score=score))
     for stage, key, who in [("acceptance","best_local_score","best_local_candidate_id"),
                             ("platform","best_public_score","best_public_candidate_id")]:
+        if stage == "platform" and confirmed is not None:
+            continue
         if not any(e["stage"] == stage and e.get("score") is not None for e in events) and number(data.get(key)) is not None:
             events.append(event(stage, "completed", "第一代归档", ident(data.get(who)), score=data[key],
                                 label="仅存最优摘要", metric=ident(data.get("metric_name")) if stage=="acceptance" else "Public LB"))
@@ -249,7 +265,7 @@ def work_records(root, warnings, known, created):
     return names, events
 
 
-def gen2(row):
+def gen2(row, confirmed=None):
     root, host, state = row["_path"], row["_host"], row["_state"]
     warnings = set()
     def bound(name):
@@ -353,6 +369,23 @@ def gen2(row):
                             n=number(measured.get("sample_count")), score=score, baseline=baseline,
                             resources=dict(elapsed_s=number(measured.get("eval_wall_sec")),
                                            wait_s=started-queued if None not in (queued, started) and started>=queued else None)))
+    registered = {r["submission_ref"]:r for r in row.get("_registered", [])}
+    if host and confirmed and not host.is_symlink():
+        outbox = host.parent/"kaggle-outbox"
+        if not outbox.is_symlink():
+            for path in children(outbox/"items", warnings, "*.json"):
+                item = read(path, warnings)
+                ref = str(item.get("ref") or item.get("submission_ref") or "")
+                proof = obj(confirmed.get(ref))
+                eid = ident(item.get("candidate_id"))
+                identity = obj(obj(records.get(eid)).get("identity"))
+                artifact = item.get("artifact_sha")
+                if (number(proof.get("score")) is None or not eid or not artifact or item.get("competition") != row["target"]
+                        or proof.get("account") != str(item.get("account") or "").lower()
+                        or artifact not in (identity.get("entry_sha256"), identity.get("sha256"))):
+                    continue
+                registered.setdefault(ref, dict(eval_id=eid, observed_at=proof.get("observed_at"),
+                                               public_score=proof["score"], outbox=True))
     for eid, record in public.items():
         if not ident(eid):
             continue
@@ -363,9 +396,30 @@ def gen2(row):
         if verified.get("artifact_sha") and ref and verified["artifact_sha"] not in (ref.get("sha256"),ref.get("entry_sha256")):
             warnings.add("平台回执制品不匹配，未关联")
             continue
+        if verified:
+            proof = obj((confirmed or {}).get(str(verified.get("ref"))))
+            if proof.get("status") == "failed":
+                warnings.add("原回执与平台终态冲突，已排除")
+                continue
+            registered.pop(str(verified.get("ref")), None)
+        elif str(obj(record.get("public_lb_pending")).get("ref")) in registered:
+            continue
         events.append(event("platform", "completed" if verified else "pending", "PUBLIC_LB.json",
                             candidate(eid), verified.get("observed_at"), eval_id=eid, direction=direction,
                             score=number(verified.get("score")), metric="Public LB", version="本轮公开榜",
+                            baseline=number(anchor.get("t0_verified_lb"))))
+    for submission_ref, receipt in registered.items():
+        eid = receipt["eval_id"]
+        if not receipt.get("outbox"):
+            if obj(final.get("artifact_sha256s")).get(eid) != receipt["artifact_sha"]:
+                continue
+            if eid in records and records[eid].get("identity") != obj(final.get("seats")).get(eid):
+                warnings.add("封箱与评测制品不匹配，未关联")
+                continue
+        label = "轮内提交后续回执" if receipt.get("outbox") else "封箱制品提交"
+        events.append(event("platform", "completed", f"Kaggle 公榜回执 #{submission_ref}", candidate(eid),
+                            receipt["observed_at"], eval_id=eid, direction=direction, label=label,
+                            score=receipt["public_score"], metric="Public LB", version="本轮公开榜",
                             baseline=number(anchor.get("t0_verified_lb"))))
     if obj(final.get("delivery")).get("delivery_ready") is True:
         events.append(event("activity", "completed", "封箱回执", at=final.get("sealed_at"),

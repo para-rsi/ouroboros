@@ -17,7 +17,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
-from integrations.gen2_ops import control_plane as ops_control_plane
+from integrations.gen2_ops import control_plane as ops_control_plane, run_preflight
 from integrations.gen2_thin import _control_plane as thin_control_plane
 from integrations.gen2_thin._host import read_object, write_object
 from integrations.gen2_thin.box import Docker
@@ -26,7 +26,6 @@ from integrations.gen2_thin.model_relay import serve
 from integrations.gen2_thin.platform import Submissions
 from integrations.gen2_thin.runner import Runner
 from integrations.gen2_thin.service import Host
-from integrations.gen2_thin.traffic import format_probe_delivery
 
 
 # ==============================================================================
@@ -405,7 +404,7 @@ def _make_runner(
                 "state": "scored",
                 "dev_score": 0.91,
                 "proxy_score": None,
-                "delivery": format_probe_delivery({"probe_ok": True, "queue_prefix_invariant": True, "blackout_rows_checked": 5}),
+                "delivery": {"probe_ok": True, "delivery_probe_ok": True, "delivery_ready": True},
                 "identity": {"sha256": "sha1"},
             }
         ],
@@ -452,7 +451,7 @@ def _make_runner(
     runner = Runner(
         host,
         docker,
-        "traffic",
+        "kaggle",
         pi,
         sockets or Path("/tmp/gen2-box.INIT0000"),
         tunnel_up or (lambda: True),
@@ -1114,7 +1113,7 @@ def test_late_ssh_recovery_outer_verifier_releases_gpu_lease_and_preserves_stop_
     assert fault_state["container_name"] and fault_state["container_id"] and fault_state["lease"]
 
     # Fail-closed check if outer verifier runs while SSH is still down
-    monkeypatch.setattr(gen2_run, "_verify_container_stopped_and_removed", lambda d, c: ssh_recovered[0])
+    monkeypatch.setattr(run_preflight, "_verify_container_stopped_and_removed", lambda d, c: ssh_recovered[0])
     still_fault = gen2_run._finalize_outer_container_cleanup(
         docker=docker,
         ledger=ledger,

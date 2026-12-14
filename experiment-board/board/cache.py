@@ -536,17 +536,10 @@ class BoardStateStore:
                         "run_name": r.get("name"),
                         "competition": r.get("competition"),
                     }
-        # Authoritative GPU scheduler: prefer shared_gpu_sched_path; fallback to legacy only if primary missing
+        # Authoritative GPU scheduler: read global shared_gpu_sched_path when present
         primary_sched = self.config.shared_gpu_sched_path
-        sched_candidates = (
-            [primary_sched]
-            if primary_sched and primary_sched.is_file()
-            else ([self.config.legacy_gpu_sched_path] if self.config.legacy_gpu_sched_path else [])
-        )
-        for sched_p in sched_candidates:
-            if not sched_p:
-                continue
-            for w in parse_shared_gpu_waiters(str(sched_p), now=now):
+        if primary_sched and primary_sched.is_file():
+            for w in parse_shared_gpu_waiters(str(primary_sched), now=now):
                 jid = str(w.get("job_id") or "")
                 if jid and jid not in waiter_by_job:
                     waiter_by_job[jid] = dict(w)

@@ -299,7 +299,7 @@ def test_inherited_t0_remains_floor_at_seal(tmp_path):
 def test_live_director_in_one_offline_cpu_box(tmp_path):
     import os
     import subprocess
-    from scripts.gen2_native_precheck import fake_gateway
+    from tests._gateway_fixture import fake_gateway
     from integrations.gen2_thin.runner import Runner
     from integrations.gen2_thin.platform import Submissions
     if os.getenv("RUN_357_CPU_BOX") != "1":

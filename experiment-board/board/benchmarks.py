@@ -33,8 +33,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+
+from board.owned_submissions import complete, document, registered, matches_submission, platform_records
 
 KAGGLE_BASE = "https://www.kaggle.com"
 EGGUO_BASE = "https://kaggle.egguo.com"
@@ -49,6 +51,8 @@ _SLUG_ALIASES: Dict[str, str] = {
     "squares": "squares-in-squares",
     "3lc": "the-3lc-low-light-detection-challenge",
     "memecoins": "memecoins-pump-or-dump",
+    "rogii2": "rogii-2-wellbore-curve-tracing",
+    "rogii-wellbore": "rogii-2-wellbore-curve-tracing",
 }
 
 _NON_KAGGLE_SLUGS = {"unknown", "archive", "phase1", "phase2", "rsi"}
@@ -877,148 +881,158 @@ def _estimate_rank_from_rows(
     return len(rows) + 1
 
 
-_POOL_OWNERSHIP_SCHEMA_VERSION = 2
-_OWN_POOL_DESC_PREFIXES: Tuple[str, ...] = (
-    "rsi-mid ",
-    "gen2-",
-    "harvest ",
-    "rsi-pb-",
-    "rsi-u3",
-    "rsi-v3",
-)
-_FOREIGN_POOL_DESC_MARKERS: Tuple[str, ...] = (
-    "[rsi-opt:",
-    "[medal-gold:",
-    "kaggle-auto:",
-    "medal-gpu2",
-    "overnight rsi-gpu4",
-)
+_POOL_OWNERSHIP_SCHEMA_VERSION = 3
 
 
-def _is_owned_pool_submission(
-    sub: Dict[str, Any],
-    owned_refs: Optional[set[str]],
-) -> bool:
-    """Fail-closed check attributing shared test-pool submissions to Zeng Zhitao only."""
-    if owned_refs is None:
-        return True
-    ref = str(sub.get("ref") or "").strip()
-    if ref and ref in owned_refs:
-        return True
-    dl = str(sub.get("description") or "").strip().lower()
-    if any(m in dl for m in _FOREIGN_POOL_DESC_MARKERS):
-        return False
-    return any(dl.startswith(p) for p in _OWN_POOL_DESC_PREFIXES)
+def _scan_owned(roots, gen2_state_dir, harvest_jobs_path):
+    """Claims identify submissions. Even an old ledger marked scored cannot supply a pool score."""
+    from board.discovery import discover_disk_runs
+    owned = {}
 
+    def add(slug, owner, ref):
+        ref = str(ref or "").strip()
+        if not (slug and re.fullmatch(r"[A-Za-z0-9-]+", str(slug)) and re.fullmatch(r"\d{6,}", ref)):
+            return
+        key = canonical_comp_slug(str(slug)), str(owner or "").strip().lower(), ref
+        owned[key] = None
 
-def _collect_refs_from_obj(obj: Any, keys: Tuple[str, ...], out: set[str]) -> None:
-    if isinstance(obj, dict):
-        for k in keys:
-            val = obj.get(k)
-            if val is not None and not isinstance(val, bool):
-                s = str(val).strip()
-                if re.fullmatch(r"\d{6,}", s):
-                    out.add(s)
-        for v in obj.values():
-            _collect_refs_from_obj(v, keys, out)
-    elif isinstance(obj, list):
-        for v in obj:
-            _collect_refs_from_obj(v, keys, out)
+    def ledger(item, slug):
+        if not isinstance(item, dict):
+            return
+        add(slug, item.get("kaggle_owner"), item.get("submission_ref"))
 
-
-def scan_owned_submission_refs(
-    roots: List[str],
-    *,
-    gen2_state_dir: Optional[Path] = None,
-    harvest_jobs_path: Optional[Path] = None,
-) -> set[str]:
-    """Collect Zeng Zhitao's own submission refs from local ledgers, outboxes, and receipts."""
-    owned: set[str] = set()
-
-    # 1. Gen 1 MID_LEDGER.json in discovered run dirs
-    if roots:
-        try:
-            from board.discovery import discover_disk_runs
-
-            for rd in discover_disk_runs(list(roots)):
-                mp = Path(rd) / "control" / "MID_LEDGER.json"
-                try:
-                    if not mp.is_file():
-                        continue
-                    data = json.loads(mp.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError, ValueError):
-                    continue
-                items = data.get("items") if isinstance(data, dict) else None
-                if isinstance(items, dict):
-                    for it in items.values():
-                        if isinstance(it, dict) and it.get("submission_ref") is not None:
-                            s = str(it["submission_ref"]).strip()
-                            if re.fullmatch(r"\d{6,}", s):
-                                owned.add(s)
-        except Exception:
-            pass
-
-    # 2. Gen 2 state directory (PUBLIC_LB.json, kaggle-outbox/items/*.json, BOARD_SUMMARY.json)
-    if gen2_state_dir is not None:
-        try:
-            g2 = Path(gen2_state_dir).expanduser()
-            if g2.is_dir():
-                for pat in ("*/host/PUBLIC_LB.json", "*/kaggle-outbox/items/*.json", "*/BOARD_SUMMARY.json"):
-                    for p in g2.glob(pat):
-                        try:
-                            if not p.is_file() or p.stat().st_size > 500_000:
-                                continue
-                            data = json.loads(p.read_text(encoding="utf-8"))
-                        except (OSError, json.JSONDecodeError, ValueError):
-                            continue
-                        _collect_refs_from_obj(data, ("submission_ref", "ref"), owned)
-        except OSError:
-            pass
-
-    # 3. Harvest jobs JSON
-    if harvest_jobs_path is not None:
-        try:
-            hp = Path(harvest_jobs_path).expanduser()
-            if hp.is_file():
-                data = json.loads(hp.read_text(encoding="utf-8"))
-                jobs = data.get("jobs") if isinstance(data, dict) else None
-                if isinstance(jobs, dict):
-                    for j in jobs.values():
-                        if isinstance(j, dict) and j.get("submission_ref") is not None:
-                            s = str(j["submission_ref"]).strip()
-                            if re.fullmatch(r"\d{6,}", s):
-                                owned.add(s)
-        except (OSError, json.JSONDecodeError, ValueError):
-            pass
-
-    # 4. Shallow manual submit/push receipts under workspace roots (never scrape TREE.md)
-    skip_parts = {"venv", ".venv", "archive", "archive-gpu81", "cache", ".cache", "node_modules"}
-    for root in roots or []:
-        if not root:
+    for rd in discover_disk_runs(roots):
+        if "rsi-research" in Path(rd).parts:
             continue
-        try:
-            rp = Path(root)
-            if not rp.is_dir():
-                continue
-        except OSError:
-            continue
-        for pat in ("*/*receipt*.json", "*/*/*receipt*.json"):
-            try:
-                matches = rp.glob(pat)
-            except OSError:
-                continue
-            for p in matches:
-                try:
-                    if any(part in skip_parts for part in p.parts):
-                        continue
-                    if not p.is_file() or p.stat().st_size > 200_000:
-                        continue
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError, ValueError):
-                    continue
-                _collect_refs_from_obj(data, ("submission_ref",), owned)
+        data = document(Path(rd)/"control/MID_LEDGER.json")
+        if isinstance(data.get("items"), dict):
+            for item in data["items"].values():
+                ledger(item, data.get("competition"))
 
+    if harvest_jobs_path:
+        jobs = document(Path(harvest_jobs_path)).get("jobs")
+        if isinstance(jobs, dict):
+            for item in jobs.values():
+                if isinstance(item, dict):
+                    ledger(item, item.get("competition"))
+
+    if gen2_state_dir:
+        for path in Path(gen2_state_dir).glob("*/kaggle-outbox/items/*.json"):
+            item = document(path)
+            add(item.get("competition"), item.get("account"), item.get("ref") or item.get("submission_ref"))
+        for path in Path(gen2_state_dir).glob("*/host/PUBLIC_LB.json"):
+            judge = document(path.parents[1]/"JUDGE.json").get("kaggle")
+            if not isinstance(judge, dict):
+                continue
+            for item in document(path).values():
+                if not isinstance(item, dict):
+                    continue
+                for field in ("public_lb_verified","public_lb_pending"):
+                    rec = item.get(field)
+                    if isinstance(rec, dict):
+                        add(judge.get("competition"), rec.get("account"), rec.get("ref"))
+
+    # Legacy clean pushes: exact submission receipt plus matching kernel metadata.
+    # Only the authenticated platform list can supply the score for these claims.
+    for root in roots:
+        for path in Path(root).glob("*-clean-push-????????/arm*/submit_receipt.json"):
+            rec = document(path)
+            meta = document(path.parent/"kernel/kernel-metadata.json")
+            kernel = rec.get("kernel_ref")
+            comps = meta.get("competition_sources")
+            if (isinstance(kernel, str) and kernel == meta.get("id")
+                    and kernel.partition("/")[0] == rec.get("account")
+                    and isinstance(comps, list) and len(comps) == 1):
+                add(comps[0], rec["account"], rec.get("submission_ref"))
+
+        for path in Path(root).glob("*-rescue-????????/push_receipts.json"):
+            kernels = {}
+            for meta_path in path.parent.glob("stage/*_kernel/kernel-metadata.json"):
+                meta = document(meta_path)
+                comps = meta.get("competition_sources")
+                if isinstance(comps, list) and len(comps) == 1 and isinstance(meta.get("id"), str):
+                    kernels[meta["id"]] = comps[0]
+            for rec in document(path).values():
+                if isinstance(rec, dict):
+                    kernel = str(rec.get("kernel_ref") or "")
+                    if kernel in kernels and kernel.partition("/")[0] == rec.get("owner"):
+                        add(kernels[kernel], rec["owner"], rec.get("submission_ref"))
+
+    for rec in registered(roots, gen2_state_dir):
+        key = canonical_comp_slug(rec["competition"]), rec["account"].lower(), rec["submission_ref"]
+        owned.setdefault(key, rec)
     return owned
+
+
+def scan_owned_submission_refs(roots, *, gen2_state_dir=None, harvest_jobs_path=None):
+    """Inventory only. Score attribution always uses the scoped index."""
+    return {ref for _, _, ref in _scan_owned(roots, gen2_state_dir, harvest_jobs_path)}
+
+
+def _is_owned_pool_submission(sub, owned_refs, slug, owner):
+    ref = str(sub.get("ref") or "").strip()
+    return bool(owned_refs and (canonical_comp_slug(slug), owner.lower(), ref) in owned_refs)
+
+
+def _merge_pool(row, accounts, direction):
+    """Preserve each account's best independently; never reuse a rank for a different score."""
+    merged = {}
+    for source in (row.get("pool_accounts") or {}, accounts):
+        for owner, item in source.items():
+            if not isinstance(item, dict) or not _is_finite_num(item.get("score")):
+                continue
+            key = owner.lower()
+            rank = item.get("rank")
+            if type(rank) is not int or rank < 1:
+                rank = None
+            old = merged.get(key)
+            if (not old or is_better_score(item["score"], old["score"], direction)
+                    or (old["score"] == item["score"] and rank and not old["rank"])):
+                merged[key] = {"score":item["score"], "rank":rank}
+    if merged:
+        sign = 1 if direction == "min" else -1
+        winner = min(merged, key=lambda k:(sign*merged[k]["score"], merged[k]["rank"] or math.inf, k))
+        row.update(pool_accounts=merged, pool_public=merged[winner]["score"],
+                   pool_account=winner, pool_rank=merged[winner]["rank"])
+
+
+def _merge_lb(old: Optional[Dict[str, Any]], new: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(new)
+    if isinstance(old, dict):
+        if not merged.get("subs_ok"):
+            if old.get("recent_submissions") is not None:
+                merged["recent_submissions"] = old["recent_submissions"]
+                merged["subs_fetched_at"] = old.get("subs_fetched_at") or old.get("fetched_at")
+            if merged.get("subs") is None and old.get("subs") is not None:
+                merged["subs"] = old["subs"]
+            if merged.get("my_public") is None and old.get("my_public") is not None:
+                merged["my_public"] = old["my_public"]
+        if (int(old.get("pool_ownership_v") or 0) >= 2 and new.get("direction")
+                and new.get("direction") == old.get("direction")):
+            # Authenticated refusals override the old aggregate even when it was the best.
+            failed = {x["account"] for x in (new.get("owned_confirmed") or {}).values()
+                      if x.get("status") == "failed"}
+            prior = {owner:rec for owner,rec in (old.get("pool_accounts") or {}).items()
+                     if owner.lower() not in failed and (old.get("pool_ownership_v") == 2
+                     or any(p.get("account") == owner.lower() and p.get("score") == rec.get("score")
+                            for p in (new.get("owned_confirmed") or {}).values()))}
+            _merge_pool(merged, prior, new["direction"])
+        if merged.get("lb_top1") is None and old.get("lb_top1") is not None:
+            for k in (
+                "lb_top1",
+                "lb_top10",
+                "lb_gold",
+                "lb_silver",
+                "lb_bronze",
+                "lb_gold_rank",
+                "lb_silver_rank",
+                "lb_bronze_rank",
+                "rank",
+                "total_teams",
+            ):
+                if merged.get(k) is None and old.get(k) is not None:
+                    merged[k] = old[k]
+    return merged
 
 
 def scan_competition_score_latencies(
@@ -1443,6 +1457,35 @@ def scan_local_public_manifests(roots: List[str]) -> Dict[str, Dict[str, Any]]:
     return {slug: {"fetched_at": ts, "candidates": srcs} for slug, (ts, srcs) in found.items()}
 
 
+_HOST_SEGMENT_TO_CATEGORY: Dict[int, str] = {
+    1: "Featured",
+    2: "Research",
+    3: "Recruitment",
+    4: "Getting Started",
+    5: "Masters",
+    6: "Playground",
+    8: "Playground",
+    10: "Community",
+}
+
+
+def _format_kaggle_reward(raw_reward: Any) -> Optional[str]:
+    """Normalize Kaggle GetCompetition reward object/string into display text (e.g. '10,001 Usd')."""
+    if isinstance(raw_reward, str):
+        text = raw_reward.strip()
+        return text or None
+    if isinstance(raw_reward, dict):
+        rid = str(raw_reward.get("id") or "").strip()
+        qty = raw_reward.get("quantity")
+        if _is_finite_num(qty) and float(qty) > 0:
+            fv = float(qty)
+            q_str = f"{int(round(fv)):,}" if abs(fv - round(fv)) < 1e-6 else f"{fv:,.2f}"
+            unit = "Usd" if rid.upper() == "USD" else (rid.title() if rid else "Usd")
+            return f"{q_str} {unit}"
+        return rid or None
+    return None
+
+
 def fetch_kaggle_public_notebooks(
     slug: str,
     direction: str,
@@ -1512,6 +1555,14 @@ def fetch_kaggle_public_notebooks(
         deadline_meta = str(meta.get("deadline") or "").strip() or None
         if deadline_meta and "T" in deadline_meta:
             deadline_meta = deadline_meta.replace("T", " ")[:16]
+        reward_meta = _format_kaggle_reward(meta.get("reward"))
+        awards_points_meta = bool(meta.get("medalsAllowed"))
+        seg_id_raw = meta.get("competitionHostSegmentId")
+        category_meta = (
+            _HOST_SEGMENT_TO_CATEGORY.get(seg_id_raw)
+            if isinstance(seg_id_raw, int) and not isinstance(seg_id_raw, bool)
+            else None
+        )
 
         page: Dict[str, Any] = {}
         kernels_ok = False
@@ -1579,7 +1630,130 @@ def fetch_kaggle_public_notebooks(
         "only_allow_kernel_submissions": only_allow_kernel_submissions,
         "submissions_disabled": submissions_disabled,
         "deadline": deadline_meta,
+        "reward": reward_meta,
+        "awards_points": awards_points_meta,
+        "category": category_meta,
     }
+
+
+def fetch_kaggle_competition_metadata(
+    slugs: List[str],
+    proxy_url: Optional[str] = None,
+    timeout: float = 15.0,
+) -> Dict[str, Dict[str, Any]]:
+    """Read-only official Kaggle REST v1 metadata fetch (reward, awardsPoints, category).
+
+    Uses bulk /api/v1/competitions/list (general + entered) first, then targeted search
+    for any requested active competition slugs not present in those bulk pages.
+    """
+    auth_header = _load_kaggle_auth_header()
+    if not auth_header:
+        return {}
+
+    handlers: List[Any] = []
+    if proxy_url:
+        handlers.append(ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    opener = build_opener(*handlers)
+    headers = {
+        "Authorization": auth_header,
+        "Accept": "application/json",
+        "User-Agent": "rsi-board/0.1",
+    }
+
+    now_ts = time.time()
+    out: Dict[str, Dict[str, Any]] = {}
+    out_lower: Dict[str, str] = {}
+
+    def _ingest_item(it: Any) -> Optional[str]:
+        if not isinstance(it, dict):
+            return None
+        ref = str(it.get("ref") or "").strip().rstrip("/")
+        raw_slug = ref.split("/")[-1] if ref else ""
+        slug = canonical_comp_slug(raw_slug)
+        if not slug:
+            return None
+        ap_raw = it.get("awardsPoints")
+        awards_points = ap_raw if isinstance(ap_raw, bool) else None
+        reward = str(it.get("reward") or "").strip() or None
+        category = str(it.get("category") or "").strip() or None
+        title = str(it.get("title") or "").strip() or None
+        dl = str(it.get("deadline") or "").strip() or None
+        if dl and "T" in dl:
+            dl = dl.replace("T", " ")[:16]
+        tc_raw = it.get("teamCount")
+        team_count = (
+            int(tc_raw)
+            if isinstance(tc_raw, int) and not isinstance(tc_raw, bool) and tc_raw > 0
+            else None
+        )
+        md_raw = it.get("maxDailySubmissions")
+        max_daily = (
+            int(md_raw)
+            if isinstance(md_raw, int) and not isinstance(md_raw, bool) and md_raw > 0
+            else None
+        )
+        out[slug] = {
+            "fetched_at": now_ts,
+            "reward": reward,
+            "awards_points": awards_points,
+            "category": category,
+            "title": title,
+            "deadline": dl,
+            "team_count": team_count,
+            "max_daily_submissions": max_daily,
+        }
+        out_lower[slug.lower()] = slug
+        return slug
+
+    for group, max_pages in (("general", 2), ("entered", 3)):
+        for page in range(1, max_pages + 1):
+            url = f"{KAGGLE_BASE}/api/v1/competitions/list?group={group}&sortBy=latestDeadline&page={page}"
+            try:
+                raw = _open_bytes_with_retry(opener, Request(url, headers=headers), timeout)
+                items = json.loads(raw.decode("utf-8"))
+            except Exception:
+                break
+            if not isinstance(items, list) or not items:
+                break
+            for it in items:
+                _ingest_item(it)
+            if len(items) < 20:
+                break
+
+    missing_slugs: List[str] = []
+    seen_missing: set[str] = set()
+    for raw_s in slugs or []:
+        slug = canonical_comp_slug(str(raw_s or ""))
+        low = slug.lower()
+        if (
+            not slug
+            or low in out_lower
+            or low in seen_missing
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]+", slug)
+        ):
+            continue
+        seen_missing.add(low)
+        missing_slugs.append(slug)
+
+    for slug in missing_slugs[:30]:
+        url = f"{KAGGLE_BASE}/api/v1/competitions/list?search={quote(slug, safe='')}"
+        try:
+            raw = _open_bytes_with_retry(opener, Request(url, headers=headers), timeout)
+            items = json.loads(raw.decode("utf-8"))
+        except Exception:
+            continue
+        if not isinstance(items, list):
+            continue
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            ref = str(it.get("ref") or "").strip().rstrip("/")
+            item_slug = canonical_comp_slug(ref.split("/")[-1] if ref else "")
+            if item_slug.lower() == slug.lower():
+                _ingest_item(it)
+                break
+
+    return out
 
 
 def fetch_kaggle_live_standings(
@@ -1590,7 +1764,8 @@ def fetch_kaggle_live_standings(
     *,
     pool_path: Any = _UNSET_POOL_PATH,
     primary_owner: str = "zhitaoz",
-    owned_refs: Optional[set[str]] = None,
+    owned_refs: Optional[dict] = None,
+    previous_confirmed: Optional[dict] = None,
 ) -> Optional[Dict[str, Any]]:
     """Read-only official Kaggle REST v1 fetch for my + test-pool submissions + Public LB standings.
 
@@ -1621,6 +1796,38 @@ def fetch_kaggle_live_standings(
     if proxy_url:
         handlers.append(ProxyHandler({"http": proxy_url, "https": proxy_url}))
     opener = build_opener(*handlers)
+
+    # Early MID ledgers omitted owner. Only the primary account's own response can bind them.
+    owned_refs = dict(owned_refs or {})
+    for competition, owner, ref in list(owned_refs):
+        if competition == slug and not owner:
+            owned_refs.setdefault((slug, primary_owner.lower(), ref), None)
+    confirmed = {}
+    for ref, proof in (previous_confirmed or {}).items():
+        key = canonical_comp_slug(slug), proof.get("account"), ref
+        if key in owned_refs:
+            claim = owned_refs[key]
+            if not claim or (claim["public_score"] == proof.get("score") and
+                             all(claim.get(k)==proof.get(k) for k in ("run_id","eval_id","artifact_sha"))):
+                confirmed[ref] = proof
+
+    def confirm(sub, owner):
+        ref = str(sub.get("ref") or "").strip()
+        score = _parse_float(sub.get("publicScore"))
+        claim = owned_refs.get((canonical_comp_slug(slug), owner, ref))
+        if (not _is_owned_pool_submission(sub, owned_refs, slug, owner)
+                or str(sub.get("submittedBy") or owner).strip().lower() != owner):
+            return None
+        if str(sub.get("status")).lower() in ("error","failed","submissionstatus.error"):
+            confirmed[ref] = dict(account=owner, status="failed", observed_at=time.time())
+            return None
+        if not complete(sub.get("status")) or score is None or not matches_submission(claim, sub, score):
+            return None
+        proof = dict(account=owner, score=score, observed_at=time.time())
+        if isinstance(claim, dict):
+            proof.update({k:claim[k] for k in ("run_id","eval_id","artifact_sha") if k in claim})
+        confirmed[ref] = proof
+        return score
 
     my_public: Optional[float] = None
     subs_count: Optional[int] = None
@@ -1658,7 +1865,8 @@ def fetch_kaggle_live_standings(
                     if sb:
                         team_names.add(sb)
                     ps = _parse_float(s.get("publicScore"))
-                    if is_better_score(ps, my_public, direction):
+                    confirm(s, primary_owner.lower())
+                    if complete(s.get("status")) and is_better_score(ps, my_public, direction):
                         my_public = ps
                     raw_date = str(s.get("date") or "").strip() or None
                     utc_day, sub_epoch = _parse_submission_timestamp(raw_date)
@@ -1710,13 +1918,13 @@ def fetch_kaggle_live_standings(
             continue
         pool_success += 1
         got_any = True
-        acct_score: Optional[float] = None
         acct_names: set[str] = set()
         owner_low = str(acc["owner"]).strip().lower()
         for s in psubs:
             if not isinstance(s, dict):
                 continue
-            if not _is_owned_pool_submission(s, owned_refs):
+            score = confirm(s, owner_low)
+            if score is None:
                 continue
             if owner_low and owner_low != pri_low:
                 acct_names.add(owner_low)
@@ -1726,18 +1934,27 @@ def fetch_kaggle_live_standings(
             sb = str(s.get("submittedBy") or "").strip().lower()
             if sb and sb != pri_low:
                 acct_names.add(sb)
-            ps = _parse_float(s.get("publicScore"))
-            if is_better_score(ps, acct_score, direction):
-                acct_score = ps
+
         pool_accts_state.append(
             {
                 "owner": acc["owner"],
                 "priority": acc["priority"],
-                "score": acct_score,
+                "scores": [],
                 "names": acct_names,
                 "rank": None,
             }
         )
+
+    # Also rank verified historical receipts outside the submissions window, even on partial fetch.
+    by_owner = {p["owner"].lower():p for p in pool_accts_state}
+    for proof in confirmed.values():
+        owner, score = proof["account"], proof.get("score")
+        if not owner or owner == pri_low or not _is_finite_num(score):
+            continue
+        if owner not in by_owner:
+            by_owner[owner] = dict(owner=owner, names={owner}, scores=[], rank=None)
+            pool_accts_state.append(by_owner[owner])
+        by_owner[owner]["scores"].append(score)
 
     # 2. Download Public Leaderboard CSV zip (GET /api/v1/competitions/{slug}/leaderboard/download)
     lb_top1: Optional[float] = None
@@ -1799,16 +2016,10 @@ def fetch_kaggle_live_standings(
                                     my_public = lb_sc
                             for pa in pool_accts_state:
                                 if pa["rank"] is None and tn in pa["names"]:
-                                    cur_sc = pa["score"]
-                                    if owned_refs is None:
-                                        if is_better_score(lb_sc, cur_sc, eff_d) or cur_sc is None:
-                                            pa["score"] = lb_sc
-                                            pa["rank"] = row_rank
-                                        elif cur_sc is not None and _is_finite_num(lb_sc) and abs(float(lb_sc) - float(cur_sc)) <= 1e-12:
-                                            pa["rank"] = row_rank
-                                    else:
-                                        # Shared-pool ownership mode: never let unattributed LB CSV scores replace our owned submission score
-                                        if cur_sc is not None and _is_finite_num(lb_sc) and abs(float(lb_sc) - float(cur_sc)) <= 1e-12:
+                                    scores = pa["scores"]
+                                    if scores:
+                                        best = (min if eff_d=="min" else max)(scores)
+                                        if best == lb_sc:
                                             pa["rank"] = row_rank
         except Exception:
             pass
@@ -1818,7 +2029,7 @@ def fetch_kaggle_live_standings(
     pool_rank: Optional[int] = None
     pool_accounts_out: Dict[str, Dict[str, Any]] = {}
     for pa in pool_accts_state:
-        sc = pa["score"]
+        sc = (min if eff_d=="min" else max)(pa["scores"], default=None)
         if not _is_finite_num(sc):
             continue
         if pa["rank"] is None and rows:
@@ -1860,22 +2071,14 @@ def fetch_kaggle_live_standings(
         "lb_bronze_rank": lb_bronze_rank,
         "rank": rank,
         "total_teams": total_teams,
+        "owned_confirmed": confirmed,
         "pool_checked": bool(pool_accounts_cfg) and (pool_attempts == 0 or pool_success > 0),
-        "pool_ownership_v": _POOL_OWNERSHIP_SCHEMA_VERSION if owned_refs is not None else 1,
+        "pool_ownership_v": _POOL_OWNERSHIP_SCHEMA_VERSION,
         "pool_public": pool_public,
         "pool_account": pool_account,
         "pool_rank": pool_rank,
         "pool_accounts": pool_accounts_out,
     }
-
-
-def _load_egguo_credentials() -> Optional[Tuple[str, str]]:
-    """Read kaggle.egguo.com credentials from environment in memory only; never persist or log."""
-    user = (os.environ.get("RSI_BOARD_EGGUO_USER") or os.environ.get("EGGUO_USER") or "").strip()
-    pwd = (os.environ.get("RSI_BOARD_EGGUO_PASS") or os.environ.get("EGGUO_PASS") or "").strip()
-    if user and pwd:
-        return user, pwd
-    return None
 
 
 def _extract_kernel_ref_from_url(url: str) -> str:
@@ -1887,16 +2090,11 @@ def fetch_egguo_live_dashboard(
     proxy_url: Optional[str] = None,
     timeout: float = 25.0,
 ) -> Optional[Dict[str, Any]]:
-    """Read-only live fetch of kaggle.egguo.com public dashboard competition catalog.
+    """Read-only live fetch of kaggle.egguo.com unauthenticated public dashboard catalog.
 
-    Credentials, session cookies, CSRF tokens, and per-account scores/IDs stay strictly in memory
-    and are NEVER returned or persisted. Only sanitized competition metadata is returned.
+    Per-account scores/IDs and personal submission fields are never read, returned, or persisted.
+    Only sanitized competition metadata is returned.
     """
-    creds = _load_egguo_credentials()
-    if not creds:
-        return None
-    username, password = creds
-
     handlers: List[Any] = []
     if proxy_url:
         handlers.append(ProxyHandler({"http": proxy_url, "https": proxy_url}))
@@ -1906,37 +2104,13 @@ def fetch_egguo_live_dashboard(
     payload: Any = None
     for attempt in range(2):
         try:
-            login_req = Request(
-                f"{EGGUO_BASE}/api/auth/login",
-                data=json.dumps({"username": username, "password": password}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "User-Agent": ua},
-                method="POST",
+            dash_req = Request(
+                f"{EGGUO_BASE}/api/public/dashboard",
+                headers={"Accept": "application/json", "User-Agent": ua},
             )
-            with opener.open(login_req, timeout=timeout) as resp:
-                if resp.status != 200:
-                    raise URLError(f"login status {resp.status}")
-                set_cookies = resp.headers.get_all("Set-Cookie") or []
-                login_body = json.loads(resp.read().decode("utf-8", errors="replace"))
-            csrf = str(login_body.get("csrf_token") or "")
-            sess = ""
-            for sc in set_cookies:
-                if "kaggle_session=" in sc:
-                    sess = sc.split("kaggle_session=", 1)[1].split(";", 1)[0]
-                    break
-            if not sess:
-                return None
-
-            dash_headers = {
-                "Accept": "application/json",
-                "User-Agent": ua,
-                "Cookie": f"kaggle_session={sess}",
-            }
-            if csrf:
-                dash_headers["X-CSRF-Token"] = csrf
-            dash_req = Request(f"{EGGUO_BASE}/api/dashboard?board=public", headers=dash_headers)
             with opener.open(dash_req, timeout=timeout) as resp:
                 if resp.status != 200:
-                    raise URLError(f"dashboard status {resp.status}")
+                    raise URLError(f"public dashboard status {resp.status}")
                 payload = json.loads(resp.read().decode("utf-8", errors="replace"))
             break
         except Exception:
@@ -1961,18 +2135,42 @@ def fetch_egguo_live_dashboard(
         leader_score = _parse_float(leader_obj.get("score"))
         lb_obj = c.get("leaderboard") if isinstance(c.get("leaderboard"), dict) else {}
         lb_status = str(lb_obj.get("status") or "").lower()
-        lb_total_raw = lb_obj.get("total")
-        lb_total = int(lb_total_raw) if isinstance(lb_total_raw, int) and lb_total_raw > 0 else None
+        team_count_raw = c.get("team_count") if c.get("team_count") is not None else lb_obj.get("total")
+        lb_total = (
+            int(team_count_raw)
+            if isinstance(team_count_raw, int) and not isinstance(team_count_raw, bool) and team_count_raw > 0
+            else None
+        )
         status = str(c.get("status") or "").lower() or None
         dl = str(c.get("deadline") or "") or None
         if dl and "T" in dl:
             dl = dl.replace("T", " ")[:16]
 
-        has_numeric = direction is not None or leader_score is not None or lb_status == "complete"
+        has_lb_raw = c.get("has_leaderboard")
+        if isinstance(has_lb_raw, bool):
+            has_numeric = has_lb_raw
+        else:
+            has_numeric = direction is not None or leader_score is not None or lb_status == "complete"
+        awards_medals_raw = c.get("awards_medals")
+        awards_medals = awards_medals_raw if isinstance(awards_medals_raw, bool) else None
         eff_dir = direction or "max"
 
         os_cands: List[Dict[str, Any]] = []
+        seen_cands: set[Tuple[float, str]] = set()
         if has_numeric:
+            open_best = c.get("open_best")
+            if isinstance(open_best, dict):
+                sc = _parse_float(open_best.get("score"))
+                if sc is not None:
+                    ref = _extract_kernel_ref_from_url(str(open_best.get("url") or ""))
+                    seen_cands.add((sc, ref))
+                    os_cands.append(
+                        {
+                            "score": sc,
+                            "ref": ref,
+                            "title": str(open_best.get("title") or "")[:120],
+                        }
+                    )
             for cand in c.get("candidates") or []:
                 if not isinstance(cand, dict):
                     continue
@@ -1983,10 +2181,14 @@ def fetch_egguo_live_dashboard(
                 sc = _parse_float(rep.get("score"))
                 if sc is None:
                     continue
+                ref = _extract_kernel_ref_from_url(str(cand.get("url") or ""))
+                if (sc, ref) in seen_cands:
+                    continue
+                seen_cands.add((sc, ref))
                 os_cands.append(
                     {
                         "score": sc,
-                        "ref": _extract_kernel_ref_from_url(str(cand.get("url") or "")),
+                        "ref": ref,
                         "title": str(cand.get("title") or "")[:120],
                     }
                 )
@@ -1997,6 +2199,7 @@ def fetch_egguo_live_dashboard(
             "title": str(c.get("title") or slug),
             "direction": direction,
             "has_numeric_lb": has_numeric,
+            "awards_medals": awards_medals,
             "egguo_status": status,
             "deadline": dl,
             "lb_top1": leader_score,
@@ -2044,6 +2247,7 @@ class BenchmarkStore:
         live_fetcher: Optional[Callable[[str, str, Optional[str], float], Optional[Dict[str, Any]]]] = None,
         standings_fetcher: Optional[Callable[[str, str, Optional[str], float], Optional[Dict[str, Any]]]] = None,
         egguo_fetcher: Optional[Callable[[Optional[str], float], Optional[Dict[str, Any]]]] = None,
+        meta_fetcher: Optional[Callable[[List[str], Optional[str], float], Dict[str, Dict[str, Any]]]] = None,
         on_lb_refresh: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
         competition_memory_dir: Optional[Path] = None,
         kaggle_owner: str = "zhitaoz",
@@ -2073,6 +2277,13 @@ class BenchmarkStore:
         self._custom_live_fetcher = live_fetcher is not None
         self._custom_standings_fetcher = standings_fetcher is not None
         self._custom_egguo_fetcher = egguo_fetcher is not None
+        self._custom_meta_fetcher = meta_fetcher is not None
+        if meta_fetcher is not None:
+            self._meta_fetcher: Optional[Callable[[List[str], Optional[str], float], Dict[str, Dict[str, Any]]]] = meta_fetcher
+        elif self._custom_live_fetcher or self._custom_standings_fetcher or self._custom_egguo_fetcher:
+            self._meta_fetcher = None
+        else:
+            self._meta_fetcher = fetch_kaggle_competition_metadata
         self._clock = clock
         self._lock = threading.RLock()
 
@@ -2084,13 +2295,14 @@ class BenchmarkStore:
         self._manifest_map: Dict[str, Dict[str, Any]] = {}
 
         self._owned_refs_at: float = 0.0
-        self._owned_refs: set[str] = set()
+        self._owned_refs: dict = {}
         self._score_latencies_at: float = 0.0
         self._score_latencies: Dict[str, Dict[str, Any]] = {}
 
         self._os_cache: Dict[str, Dict[str, Any]] = {}
         self._lb_cache: Dict[str, Dict[str, Any]] = {}
         self._egguo_cache: Dict[str, Any] = {}
+        self._meta_cache: Dict[str, Dict[str, Any]] = {}
         self._history_by_date: Dict[str, Dict[str, Any]] = {}
         self._refresh_in_flight: bool = False
         self._last_bg_attempt: float = 0.0
@@ -2116,16 +2328,22 @@ class BenchmarkStore:
                 continue
             if not isinstance(data, dict):
                 continue
-            if "open_source" in data or "standings" in data or "egguo" in data:
+            if "open_source" in data or "standings" in data or "egguo" in data or "comp_meta" in data:
                 for slug, rec in (data.get("open_source") or {}).items():
                     if isinstance(rec, dict) and isinstance(rec.get("candidates"), list):
                         self._os_cache[canonical_comp_slug(slug)] = rec
                 for slug, rec in (data.get("standings") or {}).items():
                     if isinstance(rec, dict) and _is_finite_num(rec.get("fetched_at")):
+                        if rec.get("pool_ownership_v") == 1:
+                            # Pre-ownership snapshots aggregated unrelated users.
+                            rec = {k:v for k,v in rec.items() if not k.startswith("pool_")}
                         self._lb_cache[canonical_comp_slug(slug)] = rec
                 eg = data.get("egguo")
                 if isinstance(eg, dict) and isinstance(eg.get("competitions"), dict):
                     self._egguo_cache = eg
+                for slug, rec in (data.get("comp_meta") or {}).items():
+                    if isinstance(rec, dict) and _is_finite_num(rec.get("fetched_at")):
+                        self._meta_cache[canonical_comp_slug(slug)] = rec
             else:
                 for slug, rec in data.items():
                     if isinstance(rec, dict) and isinstance(rec.get("candidates"), list):
@@ -2491,6 +2709,7 @@ class BenchmarkStore:
                 "open_source": self._os_cache,
                 "standings": self._lb_cache,
                 "egguo": self._egguo_cache,
+                "comp_meta": self._meta_cache,
             }
             tmp.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
@@ -2542,11 +2761,18 @@ class BenchmarkStore:
             self._manifest_at = now
 
         if self._owned_refs_at == 0.0 or (now - self._owned_refs_at) >= 60.0:
-            self._owned_refs = scan_owned_submission_refs(
+            previous_claims = self._owned_refs
+            self._owned_refs = _scan_owned(
                 self._roots,
                 gen2_state_dir=self._gen2_state_dir,
                 harvest_jobs_path=self._harvest_jobs_path,
             )
+            if self._owned_refs_at:
+                for key, claim in self._owned_refs.items():
+                    if key not in previous_claims or claim != previous_claims[key]:
+                        rec = self._lb_cache.get(key[0])
+                        if rec:
+                            rec["fetched_at"] = 0.0
             self._owned_refs_at = now
 
         if self._score_latencies_at == 0.0 or (now - self._score_latencies_at) >= 60.0:
@@ -2572,6 +2798,7 @@ class BenchmarkStore:
         self,
         targets: List[Tuple[str, str, bool, bool]],
         now: float,
+        meta_slugs: Optional[List[str]] = None,
     ) -> None:
         """targets: list of (slug, direction, is_active, is_ended)."""
         if not self._enable_live or self._refresh_in_flight:
@@ -2579,9 +2806,22 @@ class BenchmarkStore:
         if self._last_bg_attempt > 0.0 and (now - self._last_bg_attempt) < 90.0:
             return
 
-        has_egguo_source = self._custom_egguo_fetcher or (_load_egguo_credentials() is not None)
         egguo_at = float(self._egguo_cache.get("fetched_at") or 0.0) if isinstance(self._egguo_cache, dict) else 0.0
-        need_egguo = has_egguo_source and (egguo_at == 0.0 or (now - egguo_at) >= self._live_ttl)
+        need_egguo = egguo_at == 0.0 or (now - egguo_at) >= self._live_ttl
+
+        stale_meta: List[str] = []
+        meta_ttl = max(self._live_ttl, 6 * 3600.0)
+        if self._meta_fetcher is not None:
+            for slug in meta_slugs or []:
+                m_rec = self._meta_cache.get(slug)
+                m_at = float(m_rec.get("fetched_at") or 0.0) if isinstance(m_rec, dict) else 0.0
+                m_incomplete = (
+                    not isinstance(m_rec, dict)
+                    or m_rec.get("reward") is None
+                    or not isinstance(m_rec.get("awards_points"), bool)
+                )
+                if m_at == 0.0 or (m_incomplete and (now - m_at) >= self._live_ttl) or (now - m_at) >= meta_ttl:
+                    stale_meta.append(slug)
 
         stale_lb: List[Tuple[str, str]] = []
         stale_os: List[Tuple[str, str]] = []
@@ -2619,7 +2859,7 @@ class BenchmarkStore:
             if os_at == 0.0 or os_needs_schema or (now - os_at) >= os_ttl:
                 stale_os.append((slug, direction))
 
-        if not need_egguo and not stale_lb and not stale_os:
+        if not need_egguo and not stale_meta and not stale_lb and not stale_os:
             return
 
         self._refresh_in_flight = True
@@ -2630,6 +2870,7 @@ class BenchmarkStore:
                 updated = False
                 lb_queue = list(stale_lb)
                 os_queue = list(stale_os)
+                meta_queue = list(stale_meta)
 
                 if need_egguo:
                     try:
@@ -2642,8 +2883,19 @@ class BenchmarkStore:
                             updated = True
                             seen_lb = {s for s, _ in lb_queue}
                             seen_os = {s for s, _ in os_queue}
+                            seen_meta = set(meta_queue)
                             for slug, rec in eg_res["competitions"].items():
-                                if not isinstance(rec, dict) or not rec.get("has_numeric_lb"):
+                                if not isinstance(rec, dict):
+                                    continue
+                                dl_ep = _parse_deadline_epoch(rec.get("deadline"))
+                                is_closed = rec.get("egguo_status") == "closed" or (dl_ep is not None and dl_ep < now)
+                                if self._meta_fetcher is not None and not is_closed and slug not in seen_meta:
+                                    old_m = self._meta_cache.get(slug)
+                                    old_m_at = float(old_m.get("fetched_at") or 0.0) if isinstance(old_m, dict) else 0.0
+                                    if old_m_at == 0.0 or (now - old_m_at) >= meta_ttl:
+                                        meta_queue.append(slug)
+                                        seen_meta.add(slug)
+                                if not rec.get("has_numeric_lb"):
                                     continue
                                 eff_dir = rec.get("direction") or "max"
                                 if slug not in seen_lb:
@@ -2658,50 +2910,28 @@ class BenchmarkStore:
                                     if old_at == 0.0:
                                         os_queue.append((slug, eff_dir))
                                         seen_os.add(slug)
+                            self._save_disk_cache()
 
-                def _merge_lb(old: Optional[Dict[str, Any]], new: Dict[str, Any]) -> Dict[str, Any]:
-                    merged = dict(new)
-                    if isinstance(old, dict):
-                        if not merged.get("subs_ok"):
-                            if old.get("recent_submissions") is not None:
-                                merged["recent_submissions"] = old["recent_submissions"]
-                                merged["subs_fetched_at"] = old.get("subs_fetched_at") or old.get("fetched_at")
-                            if merged.get("subs") is None and old.get("subs") is not None:
-                                merged["subs"] = old["subs"]
-                            if merged.get("my_public") is None and old.get("my_public") is not None:
-                                merged["my_public"] = old["my_public"]
-                        if (
-                            not merged.get("pool_checked")
-                            and old.get("pool_checked")
-                            and int(old.get("pool_ownership_v") or 0) >= _POOL_OWNERSHIP_SCHEMA_VERSION
-                        ):
-                            for pk in (
-                                "pool_checked",
-                                "pool_ownership_v",
-                                "pool_public",
-                                "pool_account",
-                                "pool_rank",
-                                "pool_accounts",
-                            ):
-                                if pk in old:
-                                    merged[pk] = old[pk]
-                        if merged.get("lb_top1") is None and old.get("lb_top1") is not None:
-                            for k in (
-                                "lb_top1",
-                                "lb_top10",
-                                "lb_gold",
-                                "lb_silver",
-                                "lb_bronze",
-                                "lb_gold_rank",
-                                "lb_silver_rank",
-                                "lb_bronze_rank",
-                                "rank",
-                                "pool_rank",
-                                "total_teams",
-                            ):
-                                if merged.get(k) is None and old.get(k) is not None:
-                                    merged[k] = old[k]
-                    return merged
+                if meta_queue and self._meta_fetcher is not None:
+                    try:
+                        meta_res = self._meta_fetcher(meta_queue, self._proxy_url, 15.0)
+                    except Exception:
+                        meta_res = None
+                    if isinstance(meta_res, dict) and meta_res:
+                        with self._lock:
+                            for slug, mrec in meta_res.items():
+                                if not isinstance(mrec, dict):
+                                    continue
+                                canon = canonical_comp_slug(slug)
+                                prev_m = self._meta_cache.get(canon)
+                                merged_m = dict(mrec)
+                                if isinstance(prev_m, dict):
+                                    for k in ("reward", "awards_points", "category", "title", "deadline", "team_count", "max_daily_submissions"):
+                                        if merged_m.get(k) is None and prev_m.get(k) is not None:
+                                            merged_m[k] = prev_m[k]
+                                self._meta_cache[canon] = merged_m
+                            updated = True
+                            self._save_disk_cache()
 
                 def _merge_os(old: Optional[Dict[str, Any]], new: Dict[str, Any]) -> Dict[str, Any]:
                     merged = dict(new)
@@ -2714,6 +2944,9 @@ class BenchmarkStore:
                             "only_allow_kernel_submissions",
                             "submissions_disabled",
                             "deadline",
+                            "reward",
+                            "awards_points",
+                            "category",
                         ):
                             if merged.get(k) is None and old.get(k) is not None:
                                 merged[k] = old[k]
@@ -2724,7 +2957,8 @@ class BenchmarkStore:
                         return self._standings_fetcher(slug, direction, self._proxy_url, 15.0)
                     time.sleep(0.35)
                     with self._lock:
-                        owned_refs_snap = set(self._owned_refs) if self._kaggle_pool_path is not None else None
+                        owned_refs_snap = self._owned_refs.copy()
+                        previous = (self._lb_cache.get(slug) or {}).get("owned_confirmed")
                     return fetch_kaggle_live_standings(
                         slug,
                         direction,
@@ -2732,7 +2966,7 @@ class BenchmarkStore:
                         15.0,
                         pool_path=self._kaggle_pool_path,
                         primary_owner=self._kaggle_owner,
-                        owned_refs=owned_refs_snap,
+                        owned_refs=owned_refs_snap, previous_confirmed=previous,
                     )
 
                 def _call_os(slug: str, direction: str) -> Optional[Dict[str, Any]]:
@@ -2806,13 +3040,11 @@ class BenchmarkStore:
         now = self._clock()
         observed_accounts_by_slug: Dict[str, List[str]] = {}
         harvest_pub_candidates: Dict[str, List[Tuple[float, str]]] = {}
-        live_owned_refs: set[str] = set()
+        live_owned_refs = {}
         for job in harvest_jobs or []:
             if not isinstance(job, dict):
                 continue
             j_ref = str(job.get("submission_ref") or "").strip()
-            if j_ref and re.fullmatch(r"\d{6,}", j_ref):
-                live_owned_refs.add(j_ref)
             j_slug = canonical_comp_slug(str(job.get("competition") or ""))
             if not j_slug:
                 continue
@@ -2820,7 +3052,10 @@ class BenchmarkStore:
                 owner = str(job.get("kaggle_owner") or self._kaggle_owner).strip()
                 if owner and owner not in observed_accounts_by_slug.setdefault(j_slug, []):
                     observed_accounts_by_slug[j_slug].append(owner)
-                if job.get("phase") == "scored" and _is_finite_num(job.get("public_score")):
+                if re.fullmatch(r"\d{6,}", j_ref):
+                    live_owned_refs[j_slug, owner.lower(), j_ref] = None
+                if (job.get("phase") == "scored" and complete(job.get("submission_status"))
+                        and _is_finite_num(job.get("public_score")) and re.fullmatch(r"\d{6,}", j_ref)):
                     harvest_pub_candidates.setdefault(j_slug, []).append(
                         (float(job["public_score"]), owner or self._kaggle_owner)
                     )
@@ -2829,24 +3064,29 @@ class BenchmarkStore:
             if not isinstance(gr, dict):
                 continue
             plb = gr.get("public_lb_verified")
-            if not isinstance(plb, dict) or not _is_finite_num(plb.get("score")):
+            if (not isinstance(plb, dict) or not _is_finite_num(plb.get("score"))
+                    or ("status" in plb and not complete(plb["status"]))):
                 continue
             g_ref = str(plb.get("ref") or "").strip()
-            if g_ref and re.fullmatch(r"\d{6,}", g_ref):
-                live_owned_refs.add(g_ref)
+            if not re.fullmatch(r"\d{6,}", g_ref):
+                continue
             g_slug = canonical_comp_slug(str(gr.get("competition") or ""))
             if not g_slug:
                 continue
             g_acct = str(plb.get("account") or "").strip()
-            gen2_pub_candidates.setdefault(g_slug, []).append((float(plb["score"]), g_acct))
+            if g_acct:
+                live_owned_refs[g_slug, g_acct.lower(), g_ref] = None
+                gen2_pub_candidates.setdefault(g_slug, []).append((float(plb["score"]), g_acct))
         with self._lock:
             self._refresh_local_locked(now)
-            if live_owned_refs:
-                self._owned_refs |= live_owned_refs
+            for key, value in live_owned_refs.items():
+                self._owned_refs.setdefault(key, value)
+            claimed_slugs = {slug for slug, _, _ in self._owned_refs}
             portfolio = {k: dict(v) for k, v in self._portfolio_map.items()}
             manifests = {k: dict(v) for k, v in self._manifest_map.items()}
             live_os = {k: dict(v) for k, v in self._os_cache.items()}
             live_lb = {k: dict(v) for k, v in self._lb_cache.items()}
+            live_meta = {k: dict(v) for k, v in self._meta_cache.items()}
             score_latencies = {k: dict(v) for k, v in self._score_latencies.items()}
             egguo_fetched_at = float(self._egguo_cache.get("fetched_at") or 0.0) if isinstance(self._egguo_cache, dict) else 0.0
             live_egguo_comps = (
@@ -2864,6 +3104,8 @@ class BenchmarkStore:
                         merged_pf[k] = eg[k]
                 if "has_numeric_lb" in eg:
                     merged_pf["has_numeric_lb"] = bool(eg["has_numeric_lb"])
+                if isinstance(eg.get("awards_medals"), bool):
+                    merged_pf["awards_medals"] = eg["awards_medals"]
                 if _is_finite_num(eg.get("lb_top1")):
                     merged_pf["lb_top1"] = float(eg["lb_top1"])
                 if isinstance(eg.get("total_teams"), int) and eg["total_teams"] > 0:
@@ -2876,6 +3118,7 @@ class BenchmarkStore:
                     "title": eg.get("title") or slug,
                     "direction": eg.get("direction") or "max",
                     "has_numeric_lb": bool(eg.get("has_numeric_lb")),
+                    "awards_medals": eg.get("awards_medals") if isinstance(eg.get("awards_medals"), bool) else None,
                     "egguo_status": eg.get("egguo_status"),
                     "my_public_snapshot": None,
                     "baseline_public": None,
@@ -2894,6 +3137,7 @@ class BenchmarkStore:
                     "egguo_tracked": True,
                 }
 
+        proofs = {slug:platform_records(lb) for slug,lb in live_lb.items()}
         rsi_agg: Dict[str, Dict[str, Any]] = {}
         for r in all_runs:
             slug = canonical_comp_slug(str(r.get("competition") or ""))
@@ -2960,6 +3204,14 @@ class BenchmarkStore:
 
             mode = agg["mode"] or portfolio.get(slug, {}).get("direction") or "max"
             pub = r.get("best_public_score")
+            receipt = r.get("best_public_submission")
+            if isinstance(receipt, dict) and (("submission_status" in receipt and not complete(receipt["submission_status"]))
+                    or ("phase" in receipt and receipt["phase"] != "scored")):
+                pub = None
+            if isinstance(receipt, dict) and receipt.get("submission_ref"):
+                proof = proofs.get(slug, {}).get(str(receipt["submission_ref"])) or {}
+                owner = receipt.get("kaggle_owner") or receipt.get("account")
+                pub = proof.get("score") if not owner or owner == proof.get("account") else None
             if is_better_score(pub, agg["live_public_best"], mode):
                 agg["live_public_best"] = float(pub)
                 psub_raw = r.get("best_public_submission") if isinstance(r.get("best_public_submission"), dict) else None
@@ -2976,7 +3228,9 @@ class BenchmarkStore:
                 agg["active_local_mode"] = r.get("metric_mode")
 
         all_slugs = set(portfolio.keys()) | set(rsi_agg.keys()) | set(live_lb.keys()) | set(gen2_pub_candidates.keys())
+        all_slugs.update(claimed_slugs)
         bg_targets: List[Tuple[str, str, bool, bool]] = []
+        meta_slugs: List[str] = []
         benchmarks: Dict[str, Dict[str, Any]] = {}
         latest_lb_sync: float = 0.0
         latest_os_sync: float = 0.0
@@ -2998,6 +3252,7 @@ class BenchmarkStore:
             ra = rsi_agg.get(slug, {})
             lb_rec = live_lb.get(slug) if isinstance(live_lb.get(slug), dict) else None
             os_rec = live_os.get(slug) if isinstance(live_os.get(slug), dict) else None
+            meta_rec = live_meta.get(slug) if isinstance(live_meta.get(slug), dict) else None
 
             cur_spec = _CURATED_ITEM_BY_SLUG.get(slug)
 
@@ -3018,6 +3273,8 @@ class BenchmarkStore:
             primary_rank = lb_rec.get("rank") if (lb_rec and isinstance(lb_rec.get("rank"), int)) else pf.get("rank")
             rank = primary_rank
             total_teams = lb_rec.get("total_teams") if (lb_rec and isinstance(lb_rec.get("total_teams"), int)) else pf.get("total_teams")
+            if total_teams is None and meta_rec and isinstance(meta_rec.get("team_count"), int):
+                total_teams = meta_rec["team_count"]
             if total_teams is None and cur_spec and isinstance(cur_spec.get("team_count_fallback"), int):
                 total_teams = cur_spec["team_count_fallback"]
             gold_rank_calc, silver_rank_calc, bronze_rank_calc = compute_medal_ranks(total_teams)
@@ -3066,8 +3323,7 @@ class BenchmarkStore:
                 my_public = float(pool_live_pub)
                 my_public_source = "test_pool"
                 my_public_account = str(lb_rec.get("pool_account") or "").strip() or None
-                if valid_pool_rk:
-                    rank = pool_rk
+                rank = pool_rk if valid_pool_rk else None
 
             if is_better_score(live_rsi_pub, my_public, direction):
                 my_public = float(live_rsi_pub)
@@ -3097,6 +3353,19 @@ class BenchmarkStore:
                         "score": float(pa_val["score"]),
                         "rank": pa_rk if isinstance(pa_rk, int) and not isinstance(pa_rk, bool) else None,
                     }
+
+            candidates = gen2_pub_candidates.get(slug, []) + harvest_pub_candidates.get(slug, [])
+            if _is_finite_num(live_rsi_pub):
+                candidates.append((live_rsi_pub, ra.get("live_public_account")))
+            for score, owner in candidates:
+                if not owner:
+                    continue
+                key = owner.lower()
+                if key != self._kaggle_owner.lower() and is_better_score(score, pool_accounts_clean.get(key, {}).get("score"), direction):
+                    pool_accounts_clean[key] = {"score":score, "rank":None}
+            if my_public_source not in ("portfolio", "kaggle_live") or my_public != primary_public:
+                winner = pool_accounts_clean.get((my_public_account or "").lower(), {})
+                rank = winner.get("rank") if winner.get("score") == my_public else None
 
             my_public_is_test_account = bool(
                 my_public is not None
@@ -3137,7 +3406,7 @@ class BenchmarkStore:
                     merged_accounts[mk] = {
                         "account": my_public_account,
                         "score": m_sc,
-                        "rank": m_rk if prev is None else (m_rk or prev["rank"]),
+                        "rank": m_rk,
                     }
             account_standings = sorted(
                 merged_accounts.values(),
@@ -3200,6 +3469,7 @@ class BenchmarkStore:
             eff_deadline = (
                 pf.get("deadline")
                 or (os_rec.get("deadline") if os_rec else None)
+                or (meta_rec.get("deadline") if meta_rec else None)
                 or (cur_spec.get("deadline") if cur_spec else None)
             )
             dl_epoch = _parse_deadline_epoch(eff_deadline)
@@ -3209,11 +3479,13 @@ class BenchmarkStore:
             group = "board" if slug in PRIMARY_BOARD_SLUGS else ("egguo_other" if is_egguo_tracked else "other")
 
             os_max_daily = os_rec.get("max_daily_submissions") if os_rec else None
+            meta_max_daily = meta_rec.get("max_daily_submissions") if meta_rec else None
             eff_daily_limit = (
                 int(os_max_daily)
                 if isinstance(os_max_daily, int) and os_max_daily > 0
                 else (
                     ra.get("mid_daily_limit")
+                    or (int(meta_max_daily) if isinstance(meta_max_daily, int) and meta_max_daily > 0 else None)
                     or (cur_spec.get("max_daily_submissions_fallback") if cur_spec else None)
                 )
             )
@@ -3250,7 +3522,7 @@ class BenchmarkStore:
                 active_mid=active_mid_clean,
             )
 
-            is_real_kaggle = has_numeric_lb and (
+            is_real_kaggle = slug in claimed_slugs or (has_numeric_lb and (
                 slug in portfolio
                 or slug in PRIMARY_BOARD_SLUGS
                 or (
@@ -3258,9 +3530,13 @@ class BenchmarkStore:
                     and slug.lower() not in _NON_KAGGLE_SLUGS
                     and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]+", slug))
                 )
-            )
+            ))
             if is_real_kaggle:
                 bg_targets.append((slug, direction, is_active, is_ended_frozen))
+            if (not is_past_deadline) and (
+                is_real_kaggle or slug in portfolio or slug in PRIMARY_BOARD_SLUGS
+            ) and slug.lower() not in _NON_KAGGLE_SLUGS and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]+", slug)):
+                meta_slugs.append(slug)
 
             if group == "other" and my_public is None and os_best is None and lb_top1 is None:
                 continue
@@ -3295,9 +3571,31 @@ class BenchmarkStore:
                 num_scored_submissions=eff_num_scored,
             )
 
+            eff_reward = (
+                (meta_rec.get("reward") if meta_rec else None)
+                or (os_rec.get("reward") if os_rec else None)
+                or pf.get("reward")
+                or (cur_spec.get("reward") if cur_spec else None)
+            )
+            if meta_rec is not None and isinstance(meta_rec.get("awards_points"), bool):
+                eff_awards_points: Optional[bool] = meta_rec["awards_points"]
+            elif isinstance(pf.get("awards_medals"), bool):
+                eff_awards_points = pf["awards_medals"]
+            elif os_rec is not None and isinstance(os_rec.get("awards_points"), bool):
+                eff_awards_points = os_rec["awards_points"]
+            elif cur_spec is not None and isinstance(cur_spec.get("awards_points"), bool):
+                eff_awards_points = bool(cur_spec["awards_points"])
+            else:
+                eff_awards_points = None
+            eff_category = (
+                (meta_rec.get("category") if meta_rec else None)
+                or (os_rec.get("category") if os_rec else None)
+                or (cur_spec.get("category") if cur_spec else None)
+            )
+
             benchmarks[slug] = {
                 "competition": slug,
-                "title": pf.get("title") or (cur_spec.get("title") if cur_spec else None) or slug,
+                "title": pf.get("title") or (meta_rec.get("title") if meta_rec else None) or (cur_spec.get("title") if cur_spec else None) or slug,
                 "group": group,
                 "has_numeric_lb": has_numeric_lb,
                 "ended": is_past_deadline,
@@ -3332,9 +3630,9 @@ class BenchmarkStore:
                 "total_teams": total_teams,
                 "subs": subs,
                 "deadline": eff_deadline,
-                "reward": pf.get("reward") or (cur_spec.get("reward") if cur_spec else None),
-                "awards_points": bool(cur_spec["awards_points"]) if cur_spec is not None else None,
-                "category": cur_spec.get("category") if cur_spec else None,
+                "reward": eff_reward,
+                "awards_points": eff_awards_points,
+                "category": eff_category,
                 "merger_deadline": cur_spec.get("merger_deadline") if cur_spec else None,
                 "kaggle_url": f"{KAGGLE_BASE}/competitions/{slug}",
                 "curated_groups": list(_CURATED_GROUP_IDS_BY_SLUG.get(slug, ())),
@@ -3366,7 +3664,7 @@ class BenchmarkStore:
             )
         )
         with self._lock:
-            self._maybe_trigger_bg_refresh_locked(bg_targets, now)
+            self._maybe_trigger_bg_refresh_locked(bg_targets, now, meta_slugs=meta_slugs)
 
         standings = [
             b
@@ -3392,7 +3690,7 @@ class BenchmarkStore:
         sync_status = {
             "live_enabled": self._enable_live,
             "has_kaggle_key": bool(_load_kaggle_auth_header()) if self._enable_live else False,
-            "has_egguo_auth": bool(_load_egguo_credentials()) if self._enable_live else False,
+            "has_egguo_auth": bool(self._enable_live),
             "in_flight": in_flight,
             "lb_synced_at": latest_lb_sync or None,
             "os_synced_at": latest_os_sync or None,

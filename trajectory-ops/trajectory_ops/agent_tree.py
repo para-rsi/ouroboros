@@ -20,7 +20,7 @@ import unicodedata
 
 from .common import read_json_object, validate_single_segment, verify_run_sealed_exit
 from .memory_merge import merge_memory_sources
-from .note_synthesizer import (
+from .note_bundle import (
     MAX_NOTES_BYTES,
     _contains_g5_strategy,
     _contains_marker_injection,

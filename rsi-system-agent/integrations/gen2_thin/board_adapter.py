@@ -258,31 +258,3 @@ def parse_gen2_run(
         "live_progress_tail": log_lines,
     }
     return detail
-
-
-def load_gen2_board_overview(
-    *,
-    state_root: Path | None = STATE,
-    runs_roots: list[Path] | tuple[Path, ...] = (),
-    explicit_run_dirs: list[Path] | tuple[Path, ...] = (),
-    now: float | None = None,
-) -> dict[str, Any]:
-    """Return an experiment-board compatible overview payload for all discovered Gen 2 runs."""
-    now_ts = time.time() if now is None else float(now)
-    discovered = discover_gen2_run_dirs(
-        state_root=state_root,
-        runs_roots=runs_roots,
-        explicit_run_dirs=explicit_run_dirs,
-    )
-    runs = []
-    for run_dir, priv_dir in discovered:
-        detail = parse_gen2_run(run_dir, private_dir=priv_dir, now=now_ts, log_tail_lines=30)
-        summary = {k: v for k, v in detail.items() if k not in {"live_status", "board_summary", "inbox_md", "trajectory_md"}}
-        runs.append(summary)
-    runs.sort(key=lambda r: float(r.get("last_activity_epoch") or 0), reverse=True)
-    return {
-        "schema": "gen2-board-overview-v1",
-        "generated_at": round(now_ts, 3),
-        "run_count": len(runs),
-        "runs": runs,
-    }

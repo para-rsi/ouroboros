@@ -389,12 +389,6 @@ def inspect_kaggle_receipts(
     }
 
 
-def _find_session_files_for_run(run_path: Path) -> list[Path]:
-    from .session_reader import inspect_parent_session
-
-    return list(inspect_parent_session(run_path).files)
-
-
 def _extract_session_event_refs(
     run_id: str,
     run_path: Path,

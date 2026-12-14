@@ -28,6 +28,7 @@ from integrations.gen2_thin.model_relay import (
     is_same_transport_route,
     serve,
 )
+from integrations.gen2_ops import run_routing
 from integrations.gen2_thin.telemetry_export import relay_row_to_pi_record
 import scripts.gen2_run as gen2_run
 
@@ -726,22 +727,18 @@ def test_fallback_failures_and_resource_limits(tmp_path):
 
 
 def test_gen2_run_scoping_budget_route_and_resume_compat(tmp_path, monkeypatch):
-    """Verify exact scoping in gen2_run.py: only Kaggle live default Sol gets fallback; other routes untouched; legacy resume compatible."""
+    """Verify #385 unified pool_routing replaces ad-hoc #356 Sol fallback cleanly and keeps legacy resume compatible."""
     default_env = tmp_path / "rsi-lab-kaggle-provider.env"
     default_env.write_text("RSI_MODEL_BASE_URL=http://172.28.4.3:4000\nKAGGLE_PHANROUTER_API_KEY=sk-old-test-key\n", encoding="utf-8")
     os.chmod(default_env, 0o600)
-
-    other_env = tmp_path / "rsi-research-provider.env"
-    other_env.write_text("RSI_MODEL_BASE_URL=http://172.28.4.3:4000\nKAGGLE_PHANROUTER_API_KEY=sk-other-test-key\n", encoding="utf-8")
-    os.chmod(other_env, 0o600)
 
     phanthy_key_file = tmp_path / "api-key"
     phanthy_key_file.write_text("phanthy-test-key-999\n", encoding="utf-8")
     os.chmod(phanthy_key_file, 0o600)
 
-    monkeypatch.setattr(gen2_run, "DEFAULT_KAGGLE_SUBAGENT_GATEWAY_ENV", default_env)
-    monkeypatch.setattr(gen2_run, "DEFAULT_SOL_FALLBACK_KEY_FILE", str(phanthy_key_file))
-    monkeypatch.setattr(gen2_run, "validate_alt_worker_key_file_path", lambda p: str(p))
+    monkeypatch.setattr(run_routing, "DEFAULT_KAGGLE_SUBAGENT_GATEWAY_ENV", default_env)
+    monkeypatch.setattr(run_routing, "DEFAULT_PERSONAL_KEY_FILE", str(phanthy_key_file))
+    monkeypatch.setattr(run_routing, "validate_alt_worker_key_file_path", lambda p: str(p))
 
     budget_cfg = {
         "max_requests": 20,
@@ -759,12 +756,19 @@ def test_gen2_run_scoping_budget_route_and_resume_compat(tmp_path, monkeypatch):
         },
     }
 
-    def _args(**overrides):
-        base = dict(
+    # Unified pool_routing resolves personal_then_rsi cleanly for both bare and prefixed Sol aliases
+    for sol_model in ("gpt-6.2-sol", "phanrouter-PR-O-6.2-sol"):
+        args_pr = SimpleNamespace(
             task="kaggle",
             mode="live",
-            _profile={"line": "kaggle-live"},
-            subagent_upstream="gateway",
+            _profile={
+                "line": "kaggle-live",
+                "pool_routing": {
+                    "personal_reserve_credits": 8000,
+                    "roles": {"subagent": {"model": sol_model, "route_mode": "personal_then_rsi"}},
+                },
+            },
+            subagent_upstream="pool_routing",
             subagent_gateway_env=default_env,
             subagent_auth_header="bearer",
             subagent_api_style="auto",
@@ -772,83 +776,66 @@ def test_gen2_run_scoping_budget_route_and_resume_compat(tmp_path, monkeypatch):
             max_concurrent_subagents=5,
             no_subagent=False,
         )
-        base.update(overrides)
-        return SimpleNamespace(**base)
-
-    # Positive: Kaggle live + default env + bare gpt-6.2-sol and prefixed phanrouter-PR-O-6.2-sol
-    for sol_model in ("gpt-6.2-sol", "phanrouter-PR-O-6.2-sol"):
         route = gen2_run.resolve_subagent_upstream(
-            _args(), budget_cfg, primary_model="gpt-6.3-astra", subagent_model=sol_model, run_id="r356"
+            args_pr, budget_cfg, primary_model="gpt-6.3-astra", subagent_model=sol_model, run_id="r385"
         )
-        fb = route.get("auth_fallback")
-        assert fb is not None and fb["enabled"] is True
-        assert fb["origin"] == "http://127.0.0.1:8789"
-        assert fb["endpoint"] == "/v1/responses"
-        assert fb["upstream_model"] == "gpt-6.2-sol"
-        assert fb["key_file_ready"] is True
-        assert fb["max_concurrent_calls"] == 5
-        assert fb["min_remaining_total_credits"] == 3000
+        pr_role = route.get("pool_routing_role")
+        assert pr_role is not None
+        assert pr_role["route_mode"] == "personal_then_rsi"
+        assert pr_role["reserve_credits"] == 8000
+        assert [(l["pool"], l["upstream_model"]) for l in pr_role["legs"]] == [
+            ("personal", "gpt-6.2-sol"),
+            ("rsi_api", "phanrouter-PR-O-6.2-sol"),
+        ]
 
-    # Negative scope checks: all must yield auth_fallback=None
-    neg_cases = [
-        ("other_gateway_env", _args(subagent_gateway_env=other_env), "gpt-6.2-sol"),
-        ("non_sol_model", _args(), "phanrouter-deepseek-v4.1-flash-1017"),
-        ("completions_api", _args(subagent_api_style="completions"), "gpt-6.2-sol"),
-        ("darvin_line", _args(_profile={"line": "darvin"}), "gpt-6.2-sol"),
-        ("research_line", _args(_profile={"line": "rsi-research"}), "gpt-6.2-sol"),
-        ("replay_mode", _args(mode="replay"), "gpt-6.2-sol"),
-        ("traffic_task", _args(task="traffic"), "gpt-6.2-sol"),
-    ]
-    for label, a, m in neg_cases:
-        route = gen2_run.resolve_subagent_upstream(a, budget_cfg, primary_model="gpt-6.3-astra", subagent_model=m, run_id="r356")
-        assert "auth_fallback" not in route, f"Scope leak: {label} should not enable Sol Phanthy fallback"
-
-    # Legacy resume compatibility: frozen LAUNCH_POLICY.json without subagent_auth_fallback must NOT drift
+    # Legacy resume compatibility: frozen LAUNCH_POLICY.json without subagent_auth_fallback or pool_routing must NOT drift
     frozen_lp = {"mode": "live", "subagent_model": "gpt-6.2-sol", "subagent_upstream": "gateway"}
-    candidate_lp = {**frozen_lp, "subagent_auth_fallback": {"enabled": True, "origin": "http://127.0.0.1:8789"}}
+    candidate_lp = {**frozen_lp, "subagent_auth_fallback": {"enabled": True, "origin": "http://127.0.0.1:8789"}, "pool_routing": {"personal_reserve_credits": 8000, "roles": {}}}
     gen2_run._compare_resume_launch_policy(frozen_lp, candidate_lp)
 
-    # budget_route explicit failure wiring for same-route and missing key file
-    same_origin_env = tmp_path / "same-origin.env"
-    same_origin_env.write_text("RSI_MODEL_BASE_URL=http://127.0.0.1:8789\nKAGGLE_PHANROUTER_API_KEY=sk-same\n", encoding="utf-8")
-    os.chmod(same_origin_env, 0o600)
-    monkeypatch.setattr(gen2_run, "DEFAULT_KAGGLE_SUBAGENT_GATEWAY_ENV", same_origin_env)
-    same_route = gen2_run.resolve_subagent_upstream(
-        _args(subagent_gateway_env=same_origin_env), budget_cfg, primary_model="gpt-6.3-astra", subagent_model="gpt-6.2-sol", run_id="r-same"
-    )
-    hybrid_cfg = gen2_run.prepare_hybrid_budget_config(budget_cfg, same_route)
-    br_args = SimpleNamespace(
+    # budget_route builds 2-leg PoolLeg route when key file is present, and gracefully falls back to RSI leg if personal key missing
+    args_pr2 = SimpleNamespace(
+        task="kaggle",
+        mode="live",
         state_root=tmp_path / "state",
         auth_mode="gateway",
-        gateway_env_file=other_env,
+        gateway_env_file=default_env,
         auth_header="bearer",
         quota_policy="pause",
         quota_limit=0.0,
         fallback_gateway_env=None,
+        _profile={
+            "line": "kaggle-live",
+            "pool_routing": {
+                "personal_reserve_credits": 8000,
+                "roles": {"subagent": {"model": "gpt-6.2-sol", "route_mode": "personal_then_rsi"}},
+            },
+        },
+        subagent_upstream="pool_routing",
+        subagent_gateway_env=default_env,
+        subagent_auth_header="bearer",
+        subagent_api_style="auto",
+        subagent_max_cost_usd=250.0,
+        max_concurrent_subagents=5,
+        no_subagent=False,
     )
-    warns: list[str] = []
+    route_ok = gen2_run.resolve_subagent_upstream(
+        args_pr2, budget_cfg, primary_model="gpt-6.3-astra", subagent_model="gpt-6.2-sol", run_id="r385-ok"
+    )
     _, _, _, _, mgw = gen2_run.budget_route(
-        br_args, "r-same", time.time() + 120, hybrid_cfg,
-        fixture=SimpleNamespace(key=None), subagent_route=same_route, warnings=warns,
+        args_pr2, "r385-ok", time.time() + 120, gen2_run.prepare_hybrid_budget_config(budget_cfg, route_ok),
+        subagent_route=route_ok,
     )
-    assert mgw["gpt-6.2-sol"].auth_fallback is None
-    assert mgw["gpt-6.2-sol"].auth_fallback_error == "subagent_fallback_same_route"
-    assert any("matches primary" in w for w in warns)
+    assert [leg.pool for leg in mgw["gpt-6.2-sol"].pool_legs] == ["personal", "rsi_api"]
 
-    # Missing fallback key file -> auth_fallback_error = subagent_fallback_unauthorized
-    monkeypatch.setattr(gen2_run, "DEFAULT_KAGGLE_SUBAGENT_GATEWAY_ENV", default_env)
-    monkeypatch.setattr(gen2_run, "DEFAULT_SOL_FALLBACK_KEY_FILE", str(tmp_path / "missing-key"))
-    unauth_route = gen2_run.resolve_subagent_upstream(
-        _args(subagent_gateway_env=default_env), budget_cfg, primary_model="gpt-6.3-astra", subagent_model="gpt-6.2-sol", run_id="r-unauth"
-    )
-    assert unauth_route["auth_fallback"]["key_file_ready"] is False
+    monkeypatch.setattr(run_routing, "DEFAULT_PERSONAL_KEY_FILE", str(tmp_path / "missing-key"))
     warns2: list[str] = []
     _, _, _, _, mgw2 = gen2_run.budget_route(
-        br_args, "r-unauth", time.time() + 120, gen2_run.prepare_hybrid_budget_config(budget_cfg, unauth_route),
-        fixture=SimpleNamespace(key=None), subagent_route=unauth_route, warnings=warns2,
+        args_pr2, "r385-miss", time.time() + 120, gen2_run.prepare_hybrid_budget_config(budget_cfg, route_ok),
+        subagent_route=route_ok, warnings=warns2,
     )
-    assert mgw2["gpt-6.2-sol"].auth_fallback is None
-    assert mgw2["gpt-6.2-sol"].auth_fallback_error == "subagent_fallback_unauthorized"
+    assert [leg.pool for leg in mgw2["gpt-6.2-sol"].pool_legs] == ["rsi_api"]
+    assert any("personal pool key unavailable" in w for w in warns2)
 
 
 @pytest.mark.parametrize(

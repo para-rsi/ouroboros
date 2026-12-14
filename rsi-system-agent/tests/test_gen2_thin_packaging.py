@@ -16,13 +16,13 @@ from scripts.build_gen2_thin_wheel import EXCLUDED_MODULES, build_release
 
 
 def test_gen2_thin_wheel_excludes_business_modules_and_passes_isolated_import(tmp_path):
-    out_dir = tmp_path / "release-v0.1.5"
+    out_dir = tmp_path / "release-v0.1.7"
     manifest = build_release(out_dir)
 
-    assert manifest["version"] == "0.1.5"
+    assert manifest["version"] == "0.1.7"
     assert manifest["purity_check"]["ok"] is True
     assert manifest["purity_check"]["leaks"] == []
-    assert manifest["purity_check"]["loaded_count"] >= 24
+    assert manifest["purity_check"]["loaded_count"] >= 25
 
     wheel_path = out_dir / manifest["wheel_filename"]
     assert wheel_path.is_file()
@@ -35,6 +35,7 @@ def test_gen2_thin_wheel_excludes_business_modules_and_passes_isolated_import(tm
         names = set(zf.namelist())
     for excluded in EXCLUDED_MODULES:
         assert f"gen2_thin/{excluded}" not in names
+    assert "gen2_thin/quota_routing.py" in names
     assert "gen2_thin/pi_extensions/async-runtime.ts" in names
     assert "gen2_thin/pi_extensions/director.mjs" in names
     assert "gen2_thin/pi_extensions/async-subagent.ts" in names

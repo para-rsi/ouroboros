@@ -358,6 +358,7 @@ class EvalQueue:
             raise ValueError("invalid evaluation stage policy")
         self.host, self.work, self.artifacts = host, work, Artifacts(host)
         self.ruler, self.deadline, self.stages, self.limit = ruler, deadline, stages, queue_limit
+        self.concurrency = int(concurrency)
         self.research_end = float(deadline)
         self.eval_intake_margin = float(eval_intake_margin)
         self.companion_stage_seconds = companion_stage_seconds
@@ -407,6 +408,38 @@ class EvalQueue:
     def status(self, cid):
         return read_object(self._path(cid), "eval receipt")
 
+    def _queue_facts(self) -> dict:
+        rows = self.rows()
+        queued_count = 0
+        running_count = 0
+        latest_finished_at = None
+        last_completed_eval_seconds = None
+        for row in rows:
+            state = row.get("state")
+            if state == "queued":
+                queued_count += 1
+            elif state == "running":
+                running_count += 1
+            elif state == "scored":
+                started = row.get("started_at")
+                finished = row.get("finished_at")
+                if (
+                    type(started) in (int, float)
+                    and type(finished) in (int, float)
+                    and isfinite(started)
+                    and isfinite(finished)
+                    and finished >= started
+                ):
+                    if latest_finished_at is None or finished > latest_finished_at:
+                        latest_finished_at = float(finished)
+                        last_completed_eval_seconds = round(float(finished) - float(started), 3)
+        return {
+            "queued_count": queued_count,
+            "running_count": running_count,
+            "max_concurrent": self.concurrency,
+            "last_completed_eval_seconds": last_completed_eval_seconds,
+        }
+
     def submit(self, request):
         remaining = self.latest_start - time.time()
         if remaining <= 0 or self.closed:
@@ -418,7 +451,12 @@ class EvalQueue:
         path = self._path(frozen["id"])
         with self.lock:
             if path.exists():
-                return {"eval_id": frozen["id"], "state": self.status(frozen["id"])["state"], "deduplicated": True}
+                return {
+                    "eval_id": frozen["id"],
+                    "state": self.status(frozen["id"])["state"],
+                    "deduplicated": True,
+                    **self._queue_facts(),
+                }
             if self.closed or time.time() >= self.latest_start:
                 raise ValueError("latest eval start has passed")
             if len(self.events) >= self.limit:
@@ -427,8 +465,9 @@ class EvalQueue:
                    "fold": self.ruler[1], "seed": self.ruler[2], "note": str(request.get("note") or "")[:2000],
                    "dev_score": None, "proxy_score": None, "delivery": None}
             write_object(path, row)
+            facts = self._queue_facts()
             self._start(row)
-        return {"eval_id": frozen["id"], "state": "queued", "deduplicated": False}
+        return {"eval_id": frozen["id"], "state": "queued", "deduplicated": False, **facts}
 
     def _start(self, row):
         event = Event()

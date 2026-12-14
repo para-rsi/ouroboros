@@ -1289,12 +1289,6 @@ def validate_jsonl_file(path: Path) -> dict[str, Any]:
     }
 
 
-def _find_parent_session_files(run_path: Path | None) -> list[Path]:
-    from .session_reader import inspect_parent_session
-
-    return list(inspect_parent_session(run_path).files)
-
-
 def index_parent_session_links(run_path: Path | None) -> dict[str, Any]:
     """Scan parent session JSONL read-only across all generations via unified chunked reader."""
     from .session_reader import DEFAULT_CHUNK_SIZE, inspect_parent_session, iter_parent_session_chunks

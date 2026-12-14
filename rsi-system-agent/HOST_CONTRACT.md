@@ -20,6 +20,6 @@ Host 负责裁判真值隔离、费用与权限风控、GPU 与容器租约及�
 ## 四类异常分支必须保留
 
 1. [模型 Relay](integrations/gen2_thin/model_relay.py) 对 429 退避并保留结构化失败。订阅低配额仅按授权回退，回退不可用时明确拒绝。
-2. [Kaggle 桥](integrations/gen2_ops/kaggle_bridge.py) 在推版或提交超时后先查版本和平台状态。操作者手选的终选仍须回读核验平台 selection 与回执。仅平台证明未生效时可由 [运维桥](integrations/gen2_harness/ops_wiring.py) 解除待决上传绑定。
+2. [Kaggle 桥](integrations/gen2_ops/kaggle_bridge.py) 在推版或提交超时后先查版本和平台状态。操作者手选的终选仍须回读核验平台 selection 与回执。仅同一操作取得明确平台未生效证明（`status="absent"`、`quota_consumed is False` 且来源与操作元数据匹配）时，方可经 `scripts/gen2_run.py --reconcile-platform <RUN_ID> --release-pending-upload <ITEM_ID>` 调用 `KaggleBridge.release_pending_upload()` 解除待决上传绑定；空列表、未命中、在途、截断、缺 `ref`、额度未知或已生效一律拒绝解绑且不重发。
 3. [代理门禁](integrations/gen2_ops/proxy_guard.py) 对每个重定向重新验 URL 和解析 IP，DNS 异常或私网、回环、宿主机地址一律拦截。GPU16 公网出口经 `127.0.0.1:17891`。
 4. [续跑锁](integrations/gen2_thin/profile.py) 核对冻结策略，拒绝权限、预算或提交策略漂移。远端容器清理遇 SSH 255、超时或 Docker 异常时保留容器标识，核实已移除后才能释放状态并续跑。

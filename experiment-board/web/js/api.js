@@ -67,6 +67,10 @@ export function getOverview(windowParam = "7d") {
   return fetchJson(`/api/overview?window=${encodeURIComponent(windowParam)}`);
 }
 
+export function getPhanthyQuota(force = false) {
+  return fetchJson(force ? "/api/quota/phanthy?force=1" : "/api/quota/phanthy");
+}
+
 export function getRunDetail(runId) {
   return fetchJson(`/api/run?id=${encodeURIComponent(runId)}`);
 }
@@ -83,10 +87,6 @@ export function getCompare(windowParam = "all") {
 
 export function getEvolution(windowParam = "all") {
   return fetchJson(`/api/evolution?window=${encodeURIComponent(windowParam)}`);
-}
-
-export function getLines() {
-  return fetchJson("/api/lines");
 }
 
 export function getGen2Notes(runId) {
@@ -195,6 +195,9 @@ export function getLauncherBundle(params = {}) {
   if (params.tree_source_id) qs.set("tree_source_id", String(params.tree_source_id));
   if (params.isolate_cache != null) qs.set("isolate_cache", params.isolate_cache ? "1" : "0");
   if (params.dev_brief_id) qs.set("dev_brief_id", String(params.dev_brief_id));
+  if (params.memory && typeof params.memory === "object") {
+    qs.set("memory", JSON.stringify(params.memory));
+  }
   return fetchJson(`/api/launcher/bundle?${qs.toString()}`, operatorAuthHeaders());
 }
 
@@ -213,6 +216,9 @@ export function getLauncherBundleFile(params = {}) {
   if (params.tree_source_id) qs.set("tree_source_id", String(params.tree_source_id));
   if (params.isolate_cache != null) qs.set("isolate_cache", params.isolate_cache ? "1" : "0");
   if (params.dev_brief_id) qs.set("dev_brief_id", String(params.dev_brief_id));
+  if (params.memory && typeof params.memory === "object") {
+    qs.set("memory", JSON.stringify(params.memory));
+  }
   return fetchJson(`/api/launcher/bundle/file?${qs.toString()}`, operatorAuthHeaders());
 }
 
@@ -236,8 +242,15 @@ export function postLauncherStop({ run_id, confirm = false, reason = "owner_boar
   return postJson("/api/launcher/stop", { run_id, confirm: Boolean(confirm), reason });
 }
 
-export function getLauncherViews() {
-  return fetchJson("/api/launcher/views", operatorAuthHeaders());
+export function getLauncherContextResetStatus(run_id) {
+  const qs = new URLSearchParams({ run_id: String(run_id || "") });
+  return fetchJson(`/api/launcher/context-reset?${qs.toString()}`, operatorAuthHeaders());
+}
+
+export function postLauncherContextReset({ run_id, action, request_id = null }) {
+  const body = { run_id, action };
+  if (request_id) body.request_id = request_id;
+  return postJson("/api/launcher/context-reset", body);
 }
 
 export function saveLauncherView(payload) {
@@ -246,10 +259,6 @@ export function saveLauncherView(payload) {
 
 export function deleteLauncherView(payload) {
   return postJson("/api/launcher/views/delete", payload);
-}
-
-export function getLauncherTemplates() {
-  return fetchJson("/api/launcher/templates", operatorAuthHeaders());
 }
 
 export function saveLauncherTemplate(payload) {

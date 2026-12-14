@@ -413,6 +413,7 @@ export function renderSummaryBody(slug, sumObj, hasRuns, nowEpoch, compact = fal
   }
 
   const tone = summaryTagTone(sumObj.status_tag);
+  const date = sumObj.updated_at ? new Date(sumObj.updated_at * 1000).toLocaleDateString("zh-CN", {timeZone: "Asia/Shanghai"}) : "";
   const modelLabel = sumObj.model_label || "AI";
   const ago = sumObj.updated_at ? fmtRelativeAgo(sumObj.updated_at, nowEpoch) : "";
   const metaTip = [
@@ -445,7 +446,7 @@ export function renderSummaryBody(slug, sumObj, hasRuns, nowEpoch, compact = fal
   return `
     <div class="sum-card ${compact ? "is-compact" : ""}">
       <div class="sum-head">
-        <span class="sum-tag ${tone}">${escapeHtml(sumObj.status_tag)}</span>
+        <span class="sum-tag ${tone}">模型总结 ${date} · ${escapeHtml(sumObj.status_tag)}</span>
         <span class="sum-head-right">
           ${rightStatus}
           <button class="sum-refresh-btn" type="button" data-refresh-summary="${escapeHtml(slug)}" ${generating ? "disabled" : ""} title="重读最新实验、研究树和公榜并重新生成总结">重总结</button>
@@ -580,7 +581,7 @@ function renderTrackCard(group, bm, sumObj, nowEpoch, isExpanded, isSummaryOpen)
 
   const sumPreviewTag =
     sumObj && sumObj.ready && sumObj.status_tag
-      ? `<span class="sum-tag ${summaryTagTone(sumObj.status_tag)} is-mini">${escapeHtml(sumObj.status_tag)}</span>`
+      ? `<span class="sum-tag ${summaryTagTone(sumObj.status_tag)} is-mini">历史总结 · ${escapeHtml(sumObj.status_tag)}</span>`
       : sumObj && sumObj.generating
         ? `<span class="mono t-dim" style="font-size:11px;">总结生成中…</span>`
         : `<span class="mono t-dim" style="font-size:11px;">查看大白话总结</span>`;
@@ -661,6 +662,49 @@ function renderTrackCard(group, bm, sumObj, nowEpoch, isExpanded, isSummaryOpen)
     </article>`;
 }
 
+function fmtRewardCompact(rewardStr, prizeUsd = null) {
+  if (typeof prizeUsd === "number" && Number.isFinite(prizeUsd) && prizeUsd > 0) {
+    if (prizeUsd >= 10000 && Math.abs(prizeUsd % 1000) < 1e-9) {
+      return `$${Math.round(prizeUsd / 1000)}K`;
+    }
+    return `$${Math.round(prizeUsd).toLocaleString("en-US")}`;
+  }
+  const raw = String(rewardStr || "").trim();
+  if (!raw) return "";
+  const m = raw.match(/^\$?\s*([\d,]+(?:\.\d+)?)\s*(?:usd)?$/i);
+  if (m) {
+    const num = Number(m[1].replace(/,/g, ""));
+    if (Number.isFinite(num) && num > 0) {
+      if (num >= 10000 && Math.abs(num % 1000) < 1e-9) {
+        return `$${Math.round(num / 1000)}K`;
+      }
+      const norm = Number.isInteger(num) ? num : Number(num.toFixed(2));
+      return `$${norm.toLocaleString("en-US")}`;
+    }
+  }
+  return raw;
+}
+
+function renderAwardBadge(awardsPoints) {
+  if (awardsPoints === true) {
+    return `<span class="sb-award-pill is-official mono" title="Kaggle 官方奖牌赛 (awards_points=true)">官方牌</span>`;
+  }
+  if (awardsPoints === false) {
+    return `<span class="sb-award-pill is-none mono" title="无 Kaggle 官方奖牌 (awards_points=false)">无牌</span>`;
+  }
+  return `<span class="sb-award-pill is-unknown mono" title="官方奖牌状态未知">—</span>`;
+}
+
+function formatAwardRewardTooltip(s) {
+  const parts = [];
+  if (s.awards_points === true) parts.push("Kaggle 官方奖牌 (awards_points=true)");
+  else if (s.awards_points === false) parts.push("无官方奖牌 (awards_points=false)");
+  else parts.push("官方奖牌状态未知");
+  if (s.category) parts.push(String(s.category));
+  if (s.reward) parts.push(`奖金 ${String(s.reward)}`);
+  return parts.join(" · ");
+}
+
 function renderStandingsRows(list, summaries, openSummarySlugs, nowEpoch, focusSlugSet = null, showFocusBtn = false) {
   return list
     .map((s) => {
@@ -697,11 +741,17 @@ function renderStandingsRows(list, summaries, openSummarySlugs, nowEpoch, focusS
       const osTag = s.open_source_source === "baseline" ? "基线" : "";
       const medalTip = formatMedalTooltip(s);
       const t10Tip = isFiniteNum(s.lb_top10) ? `Top 10: ${fmtScore(s.lb_top10)}` : "";
+      const rewardCompact = fmtRewardCompact(s.reward, s.prize_usd);
+      const awardBadgeHtml = renderAwardBadge(s.awards_points);
+      const prizeTip = formatAwardRewardTooltip(s);
       const sumObj = summaries ? summaries[s.competition] : null;
       const isOpen = Boolean(openSummarySlugs && openSummarySlugs.has(s.competition));
       const rowTip = [
         s.title || s.competition,
-        sumObj && sumObj.ready && sumObj.status_tag ? `【${sumObj.status_tag}】` : "",
+        prizeTip,
+        isFiniteNum(s.my_public) && isFiniteNum(s.open_source_best)
+          ? `本人公榜 ${fmtScore(s.my_public)} · ${beatOs ? "领先" : behindOs ? "落后" : "持平"}${osTag || "开源"} ${fmtScore(s.open_source_best)}`
+          : "",
         rankInfo ? `${rankLine} (${rankInfo.label})` : rankLine,
         sq && !s.ended && isFiniteNum(sq.remaining_today) && isFiniteNum(sq.daily_limit)
           ? `今日余 ${sq.remaining_today}/${sq.daily_limit} 次`
@@ -722,7 +772,7 @@ function renderStandingsRows(list, summaries, openSummarySlugs, nowEpoch, focusS
           : `<span class="sb-chev ${isOpen ? "open" : ""}" aria-hidden="true">${iconChevron(isOpen ? "up" : "down")}</span>`;
 
       const detailRow = isOpen
-        ? `<tr class="sb-sum-row" data-sum-slug="${escapeHtml(s.competition)}"><td colspan="6">${renderSummaryBody(s.competition, sumObj, hasRuns, nowEpoch, false)}</td></tr>`
+        ? `<tr class="sb-sum-row" data-sum-slug="${escapeHtml(s.competition)}"><td colspan="7">${renderSummaryBody(s.competition, sumObj, hasRuns, nowEpoch, false)}</td></tr>`
         : "";
 
       const focusBtnHtml = showFocusBtn
@@ -750,6 +800,12 @@ function renderStandingsRows(list, summaries, openSummarySlugs, nowEpoch, focusS
               ${dlPillHtml}
             </div>
             ${pctBarHtml}
+          </td>
+          <td class="sb-prize-cell mono" title="${escapeHtml(prizeTip)}">
+            <div class="sb-prize-stack">
+              ${awardBadgeHtml}
+              <span class="sb-reward-val ${rewardCompact ? "" : "is-empty"}">${escapeHtml(rewardCompact || "—")}</span>
+            </div>
           </td>
           <td class="sb-num-cell mono">
             <div class="sb-val ${myCls}">${escapeHtml(fmtCompactScore(s.my_public))}${liveMark}</div>
@@ -1153,6 +1209,7 @@ function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, s
           <thead>
             <tr>
               <th>赛题</th>
+              <th class="sb-prize-th">奖牌 / 奖金</th>
               <th class="num">我的公榜</th>
               <th class="num">开源最高</th>
               <th class="num sb-medal-th">金 / 银 / 铜线</th>
@@ -1283,6 +1340,7 @@ function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, s
           <thead>
             <tr>
               <th>赛题</th>
+              <th class="sb-prize-th">奖牌 / 奖金</th>
               <th class="num">我的公榜</th>
               <th class="num">开源最高</th>
               <th class="num sb-medal-th">金 / 银 / 铜线</th>
@@ -1303,14 +1361,18 @@ function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, s
         const focusBtn = focusSet
           ? `<button class="fc-star-btn ${inFocus ? "is-on" : ""}" type="button" data-toggle-focus="${escapeHtml(s.competition)}" title="${inFocus ? "移出 Focus" : "加入 Focus"}">${inFocus ? "★ 已聚焦" : "☆ 聚焦"}</button>`
           : "";
+        const rewardCompact = fmtRewardCompact(s.reward, s.prize_usd);
+        const prizeTip = formatAwardRewardTooltip(s);
         return `
-          <div class="eg-nonlb-row" title="${escapeHtml(s.title || s.competition)}">
+          <div class="eg-nonlb-row" title="${escapeHtml(`${s.title || s.competition} | ${prizeTip}`)}">
             <span class="eg-nl-left">
               <span class="comp-dot" style="background:${escapeHtml(accent)}" aria-hidden="true"></span>
               <span class="sb-comp-name">${escapeHtml(shortComp(s.competition))}</span>
               ${focusBtn}
             </span>
             <span class="eg-nl-right mono">
+              ${renderAwardBadge(s.awards_points)}
+              <span class="sb-reward-val ${rewardCompact ? "" : "is-empty"}" title="${escapeHtml(prizeTip)}">${escapeHtml(rewardCompact || "—")}</span>
               <span class="t-dim">${escapeHtml(dl)}</span>
               <span class="ended-micro">${escapeHtml(tag)}</span>
             </span>
@@ -1942,7 +2004,7 @@ function renderHeroDeck(
         <div class="hero-lead">
           <div class="hero-eyebrow mono">
             <span class="live-dot ${activeRuns.length > 0 ? "pulsing" : ""}" style="width:6px;height:6px;"></span>
-            <span>LIVE DISPATCH · RSI TELEMETRY</span>
+            <span>LIVE DISPATCH · OUROBOROS TELEMETRY</span>
             ${healthHtml}
             ${curatedQuickJump}
           </div>
@@ -2209,6 +2271,8 @@ function bsRenderCellDrawer(s, harvestByComp, summaries, nowEpoch, inFocus, subm
         <div class="bs-drawer-id">
           <span class="bs-drawer-title">${escapeHtml(s.title || shortComp(s.competition))}</span>
           <span class="bs-drawer-slug mono">${escapeHtml(s.competition)}</span>
+          ${renderAwardBadge(s.awards_points)}
+          ${fmtRewardCompact(s.reward, s.prize_usd) ? `<span class="sb-reward-val mono" title="${escapeHtml(formatAwardRewardTooltip(s))}">${escapeHtml(fmtRewardCompact(s.reward, s.prize_usd))}</span>` : ""}
         </div>
         <div class="bs-drawer-actions">
           ${hvBtn}
@@ -2311,7 +2375,7 @@ function bsRenderHero(
     } else if (focusActiveRuns.length > 0) {
       line2 = `<span class="bs-accent">${focusActiveRuns.length} 路实验在跑</span>，当前 Focus 推进中。`;
     } else if (gen2ActiveCount > 0) {
-      line2 = `<span class="bs-accent">${gen2ActiveCount} 路 Gen 2 在跑</span> · ${boardStats.gold} 金 ${boardStats.silver} 银 ${boardStats.bronze} 铜。`;
+      line2 = `<span class="bs-accent">${gen2ActiveCount} 路 Ouroboros 在跑</span> · ${boardStats.gold} 金 ${boardStats.silver} 银 ${boardStats.bronze} 铜。`;
     } else if (boardStats.avgScore100 !== null) {
       line2 = `均分 <span class="bs-accent">${boardStats.avgScore100.toFixed(1)}</span> · ${boardStats.gold} 金 ${boardStats.silver} 银 ${boardStats.bronze} 铜。`;
     } else {
@@ -2481,7 +2545,7 @@ function bsRenderGpuPane(gpuMachines, gpuWaiters, gpuLeases, uiState, nowEpoch) 
         const util = Math.round(g.utilization_pct || 0);
         const l = g.lease || null;
         const stateCls = l ? "bs-gpu-state-free" : !g.busy ? "bs-gpu-state-free" : util >= 5 ? "bs-gpu-state-busy" : "bs-gpu-state-parked";
-        const stateTxt = l ? "Gen 2 租约" : !g.busy ? "空闲可派单" : util >= 5 ? "算力活跃" : "显存驻留";
+        const stateTxt = l ? "Ouroboros 租约" : !g.busy ? "空闲可派单" : util >= 5 ? "算力活跃" : "显存驻留";
         const leaseHtml = l
           ? `<span><strong>${escapeHtml(l.run_id)}</strong>${l.container_name ? ` <span class="t-dim">(${escapeHtml(l.container_name)})</span>` : ""}${typeof l.remaining_sec === "number" ? ` · 剩 ${escapeHtml(fmtDuration(l.remaining_sec))}` : ""} <button class="fc-star-btn is-on" type="button" data-open-gen2-notes="${escapeHtml(l.run_id)}">NOTES</button></span>`
           : `<span class="t-dim">—</span>`;
@@ -2512,7 +2576,7 @@ function bsRenderGpuPane(gpuMachines, gpuWaiters, gpuLeases, uiState, nowEpoch) 
               <th>算力负载</th>
               <th>温度</th>
               <th>状态</th>
-              <th>实时租约 / Gen 2 容器 (rsi-global-gpu-sched.json)</th>
+              <th>实时租约 / Ouroboros 容器 (rsi-global-gpu-sched.json)</th>
             </tr>
           </thead>
           <tbody>${rows}</tbody>
@@ -2523,7 +2587,7 @@ function bsRenderGpuPane(gpuMachines, gpuWaiters, gpuLeases, uiState, nowEpoch) 
   return `
     <section class="bs-gpu-sec">
       <div class="bs-gpu-summary-bar mono">
-        <span>Gen 2 发车调度台 · <strong>${busyGpus}/${totalGpus}</strong> 卡忙 · <span class="bs-accent">${freeGpus} 卡空闲可派单</span> · <strong>${activeLeasesCount}</strong> 活租约 (<code>rsi-global-gpu-sched.json</code>) · 显存 <strong>${Math.round(usedGb)}G</strong>/${Math.round(totalGb)}G</span>
+        <span>Ouroboros 发车调度台 · <strong>${busyGpus}/${totalGpus}</strong> 卡忙 · <span class="bs-accent">${freeGpus} 卡空闲可派单</span> · <strong>${activeLeasesCount}</strong> 活租约 (<code>rsi-global-gpu-sched.json</code>) · 显存 <strong>${Math.round(usedGb)}G</strong>/${Math.round(totalGb)}G</span>
         <span>GPU52 (6×H100) 优先置顶 · 点格展开单卡</span>
       </div>
       ${ovRenderWaitersStrip(gpuWaiters, nowEpoch)}
@@ -2655,8 +2719,9 @@ function bsRenderStandingsSection(
       </section>`;
   } else {
     const sortKey = uiState.bsBoardSort || "default";
-    const isLouieTheme = (document.documentElement.getAttribute("data-theme") || "louielouie") === "louielouie";
-    const boardMode = uiState.bsBoardMode || (isLouieTheme ? "list" : "matrix");
+    const curBoardTh = document.documentElement.getAttribute("data-theme") || "lonelypixel";
+    const isListDefaultTheme = curBoardTh === "louielouie" || curBoardTh === "lonelypixel";
+    const boardMode = uiState.bsBoardMode || (isListDefaultTheme ? "list" : "matrix");
     const sortedBoard = bsSortBoardList(focusList, sortKey, harvestByComp, nowEpoch);
 
     const sortBtnsHtml = `
@@ -2699,6 +2764,7 @@ function bsRenderStandingsSection(
             <thead>
               <tr>
                 <th>赛题</th>
+                <th class="sb-prize-th">奖牌 / 奖金</th>
                 <th class="num">我的公榜</th>
                 <th class="num">开源最高</th>
                 <th class="num sb-medal-th">金 / 银 / 铜线</th>
@@ -2744,8 +2810,11 @@ function bsRenderStandingsSection(
             ? `<span class="bs-lat-badge is-empty mono" title="暂无本地提交计时样本">出分 —</span>`
             : "";
 
+        const rewardCompact = fmtRewardCompact(s.reward, s.prize_usd);
+        const prizeTip = formatAwardRewardTooltip(s);
+
         parts.push(`
-          <div class="bs-cell ${isOpen ? "is-open" : ""}" data-flip-key="${escapeHtml(s.competition)}" data-toggle-summary="${escapeHtml(s.competition)}" role="button" tabindex="0" aria-expanded="${isOpen ? "true" : "false"}" title="${escapeHtml(`${s.title || s.competition} · 点击展开方案与详情`)}">
+          <div class="bs-cell ${isOpen ? "is-open" : ""}" data-flip-key="${escapeHtml(s.competition)}" data-toggle-summary="${escapeHtml(s.competition)}" role="button" tabindex="0" aria-expanded="${isOpen ? "true" : "false"}" title="${escapeHtml(`${s.title || s.competition} | ${prizeTip} · 点击展开方案与详情`)}">
             <div class="bs-top">
               <span class="bs-name-wrap">
                 <button class="bs-star-btn ${inFocus ? "is-on" : ""}" type="button" data-toggle-focus="${escapeHtml(s.competition)}" title="${inFocus ? "移出当前 Focus" : "加入当前 Focus"}" aria-label="${inFocus ? "移出 Focus" : "加入 Focus"}">${inFocus ? "★" : "☆"}</button>
@@ -2753,6 +2822,10 @@ function bsRenderStandingsSection(
                 ${microTag}
               </span>
               <span class="bs-delta ${delta.muted ? "is-muted" : ""}">${escapeHtml(delta.text)}</span>
+            </div>
+            <div class="bs-prize-row mono" title="${escapeHtml(prizeTip)}">
+              ${renderAwardBadge(s.awards_points)}
+              <span class="sb-reward-val ${rewardCompact ? "" : "is-empty"}">${escapeHtml(rewardCompact || "—")}</span>
             </div>
             <div class="bs-num-row">
               <div class="bs-num">${escapeHtml(fmtCompactScore(s.my_public))}</div>
@@ -2837,10 +2910,11 @@ export function renderOverview(container, data, uiState, handlers) {
   const activeLine = uiState.activeLine || "all";
   const focusPool = handlers.focusPool || null;
   const activeFocus = handlers.activeFocus || null;
-  const curTheme = document.documentElement.getAttribute("data-theme") || "louielouie";
+  const curTheme = document.documentElement.getAttribute("data-theme") || "lonelypixel";
   const isBasement = curTheme === "basement";
   const isLouie = curTheme === "louielouie";
-  const isArch = isBasement || isLouie;
+  const isLonelyPixel = curTheme === "lonelypixel";
+  const isArch = isBasement || isLouie || isLonelyPixel;
 
   const liveAlerts = alerts.filter(
     (a) => ACTIVE_SET.has(a.effective_status) || a.code !== "RUN_FAILED"
@@ -3032,7 +3106,7 @@ export function renderOverview(container, data, uiState, handlers) {
             <span class="line-chip-val">${rsiCampaigns.length} 战役 · disk4</span>
           </button>
           <button class="line-chip-cell" type="button" data-bs-pane="gpu">
-            <span class="line-chip-lbl">Gen 2 / H100</span>
+            <span class="line-chip-lbl">Ouroboros / H100</span>
             <span class="line-chip-val">${gen2ActiveCnt} 跑 · ${(gpuLeases && gpuLeases.active_count) || 0} 租约</span>
           </button>
         </div>`
@@ -3063,7 +3137,7 @@ export function renderOverview(container, data, uiState, handlers) {
     let paneBodyHtml = "";
 
     if (activePane === "gpu") {
-      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState, deliveryGuard, gpuLeases, isLouie);
+      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState, deliveryGuard, gpuLeases, isLouie || isLonelyPixel);
       paneBodyHtml = bsRenderGpuPane(gpuMachines, gpuWaiters, gpuLeases, uiState, nowEpoch);
     } else if (activeLine === "darvin") {
       heroHtml = `
@@ -3084,7 +3158,7 @@ export function renderOverview(container, data, uiState, handlers) {
         <section class="bs-hero">
           <h1 class="bs-h1">
             <span class="bs-reveal-line"><span>RSI 研究线 · ${rsiCampaigns.length} 战役。</span></span>
-            <span class="bs-reveal-line"><span><span class="bs-accent">${gen2ActiveCnt} 路 Gen 2 在跑</span>${fw ? ` · 周花费 $${Number(fw.weekly_spend_usd || 0).toFixed(2)}/$${Number(fw.weekly_budget_usd || 25).toFixed(0)}` : ""}。</span></span>
+            <span class="bs-reveal-line"><span><span class="bs-accent">${gen2ActiveCnt} 路 Ouroboros 在跑</span>${fw ? ` · 周花费 $${Number(fw.weekly_spend_usd || 0).toFixed(2)}/$${Number(fw.weekly_budget_usd || 25).toFixed(0)}` : ""}。</span></span>
           </h1>
           <div class="bs-lead-row">
             <p class="bs-lead">直连 /mnt/zt/disk4/rsi-research 报告、冻结基线与全量 Bench 总台账。</p>
@@ -3093,11 +3167,11 @@ export function renderOverview(container, data, uiState, handlers) {
         </section>`;
       paneBodyHtml = renderRsiResearchLineView(rsiResearchData, gen2Runs, nowEpoch, uiState);
     } else {
-      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState, deliveryGuard, gpuLeases, isLouie);
+      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState, deliveryGuard, gpuLeases, isLouie || isLonelyPixel);
       paneBodyHtml = `
         ${threeLineStripHtml}
         ${renderGen2RunsSection(gen2Runs, nowEpoch, {
-          title: "Gen 2 / Pi 1.8.0 实跑直显",
+          title: "Ouroboros / Pi 1.8.0 实跑直显",
           maxItems: 6,
           collapseFinished: true,
           finishedOpen: Boolean(uiState.gen2FinishedOpen),
@@ -3157,7 +3231,7 @@ export function renderOverview(container, data, uiState, handlers) {
         ${renderHeroDeck(summary, activeRuns, gpuMachines, standings, curatedGroups, gpuWaiters, nowEpoch, activeFocus)}
         ${threeLineStripHtml}
         ${renderGen2RunsSection(gen2Runs, nowEpoch, {
-          title: "Gen 2 / Pi 1.8.0 实跑直显",
+          title: "Ouroboros / Pi 1.8.0 实跑直显",
           maxItems: 6,
           collapseFinished: true,
           finishedOpen: Boolean(uiState.gen2FinishedOpen),

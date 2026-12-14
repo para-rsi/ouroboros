@@ -31,6 +31,13 @@ from .egress_gate import (
     parse_proxy_url,
 )
 from .executor import ENDPOINT, THINKING_LEVELS
+from .quota_routing import (
+    DEFAULT_PERSONAL_HYSTERESIS_CREDITS,
+    DEFAULT_PERSONAL_RESERVE_CREDITS,
+    DEFAULT_QUOTA_CACHE_TTL_SEC,
+    parse_pool_routing_block,
+    reject_agy_identifier,
+)
 from .service import EARLY_FINISH_MODES
 
 SCHEMA_VERSION = "gen2-profile/v1"
@@ -127,6 +134,7 @@ _OPTIONAL_TOP_KEYS = frozenset({
     "state_root",
     "notes",
     "alt_worker",
+    "pool_routing",
     "asset_policy",
     "asset_controls",
     "batch_llm",
@@ -621,8 +629,8 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     )
     if line == "rsi-research" and target_mode != "replay":
         raise ValueError("rsi_research_forbids_live_mode: target.mode must be 'replay' for line='rsi-research'")
-    if line == "kaggle-live" and target_task not in ("kaggle", "traffic"):
-        raise ValueError(f"target.task for kaggle-live must be 'kaggle' or 'traffic', got {target_task!r}")
+    if line == "kaggle-live" and target_task != "kaggle":
+        raise ValueError(f"target.task for kaggle-live must be 'kaggle', got {target_task!r}")
     if target_mode not in ("live", "replay"):
         raise ValueError(f"target.mode must be 'live' or 'replay', got {target_mode!r}")
     contract_path = _opt_str(raw_target.get("contract_path"), "target.contract_path")
@@ -935,8 +943,10 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     subagent_enabled = _require_bool(raw_mr.get("subagent_enabled", False), "model_routing.subagent_enabled")
     subagent_model = _opt_str(raw_mr.get("subagent_model"), "model_routing.subagent_model")
     subagent_upstream = _opt_str(raw_mr.get("subagent_upstream"), "model_routing.subagent_upstream") or "inherit"
-    if subagent_upstream not in ("inherit", "gateway"):
-        raise ValueError(f"model_routing.subagent_upstream must be 'inherit' or 'gateway', got {subagent_upstream!r}")
+    if subagent_upstream not in ("inherit", "gateway", "subscription", "pool_routing"):
+        raise ValueError(
+            f"model_routing.subagent_upstream must be 'inherit', 'gateway', 'subscription', or 'pool_routing', got {subagent_upstream!r}"
+        )
     subagent_gateway_env = _opt_str(raw_mr.get("subagent_gateway_env"), "model_routing.subagent_gateway_env")
     subagent_auth_header = _opt_str(raw_mr.get("subagent_auth_header"), "model_routing.subagent_auth_header") or "bearer"
     if subagent_auth_header not in ("bearer", "x-api-key"):
@@ -956,6 +966,9 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     )
     if subagent_enabled and not subagent_model:
         raise ValueError("model_routing.subagent_model is required when subagent_enabled=true")
+    reject_agy_identifier(model_name, "model_routing.model")
+    if subagent_model:
+        reject_agy_identifier(subagent_model, "model_routing.subagent_model")
     if subagent_upstream == "gateway":
         if not subagent_enabled:
             raise ValueError("model_routing.subagent_upstream='gateway' requires subagent_enabled=true")
@@ -963,6 +976,9 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("model_routing.subagent_gateway_env is required when subagent_upstream='gateway'")
         if subagent_model == model_name:
             raise ValueError("model_routing.subagent_model must differ from primary model when subagent_upstream='gateway'")
+    elif subagent_upstream in ("subscription", "pool_routing"):
+        if not subagent_enabled:
+            raise ValueError(f"model_routing.subagent_upstream={subagent_upstream!r} requires subagent_enabled=true")
     elif subagent_gateway_env is not None:
         raise ValueError("model_routing.subagent_gateway_env requires subagent_upstream='gateway'")
     quota_policy = _opt_str(raw_mr.get("quota_policy"), "model_routing.quota_policy") or "pause"
@@ -1357,7 +1373,22 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         post_run["save_assets"] = _require_bool(raw_pr["save_assets"], "post_run.save_assets")
         if post_run["save_assets"] and not post_run["auto_u_local"]:
             raise ValueError("save_assets requires auto_u_local")
-    if (extra or "save_assets" in raw_pr) and not (
+    if "pool_routing" in doc and doc["pool_routing"] is not None:
+        pr_parsed = parse_pool_routing_block(doc["pool_routing"], is_research_offline=is_research_offline)
+        extra["pool_routing"] = pr_parsed
+        if (
+            "alt_worker" in pr_parsed["roles"]
+            and "min_remaining_total_credits" not in raw_alt
+            and "min_remaining_total_credits" not in raw_rl
+        ):
+            alt_worker["min_remaining_total_credits"] = int(pr_parsed["roles"]["alt_worker"]["reserve_credits"])
+        elif (
+            "min_remaining_total_credits" not in raw_alt
+            and "min_remaining_total_credits" not in raw_rl
+        ):
+            alt_worker["min_remaining_total_credits"] = int(pr_parsed["personal_reserve_credits"])
+    extra_keys_check = {k for k in extra if k != "pool_routing"}
+    if (extra_keys_check or "save_assets" in raw_pr) and not (
         (line == "kaggle-live" and target_task == "kaggle" and target_mode == "live") or line == "darvin"
     ):
         raise ValueError("memory and context require a supported live target")
@@ -1463,6 +1494,8 @@ def _normalize_for_resume_compare(policy: dict[str, Any]) -> dict[str, Any]:
     alt = copy.get("alt_worker")
     if isinstance(alt, dict):
         copy["alt_worker"] = _without_retired_alt_worker_caps(alt)
+    if copy.get("pool_routing") is None:
+        copy.pop("pool_routing", None)
     sp = copy.get("startpoint")
     if isinstance(sp, dict):
         sp = dict(sp)

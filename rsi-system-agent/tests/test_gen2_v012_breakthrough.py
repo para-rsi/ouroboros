@@ -95,7 +95,7 @@ def _minimal_live_profile(**overrides) -> dict:
 # ==============================================================================
 
 def test_v012_version_and_live_defaults_all_on_vs_rsi_research_locked_off():
-    assert GEN2_THIN_VERSION == "0.1.5"
+    assert GEN2_THIN_VERSION == "0.1.7"
 
     # Live kaggle-live with empty network_research gets boss-approved live-all-on defaults
     live = parse_profile(_minimal_live_profile())
@@ -737,10 +737,11 @@ def test_four_case_historical_decision_point_short_replay_benchmark(tmp_path):
     assert 80 <= len(short_card) <= 400
     assert "Zero NIST" in short_card
 
-    # Case 4: Compaction FALSIFIED.md (4096 chars) + NOTES.md (6144 chars) + async-subagent director_only
+    # Case 4: Compaction FALSIFIED.md + NOTES.md compact snapshot (<=2000 chars, <=1200B excerpts) + async-subagent director_only
     compaction_ts = (REPO / "integrations/gen2_thin/pi_extensions/headless-compaction.ts").read_text(encoding="utf-8")
-    assert "MAX_NOTES_CHARS = 6144" in compaction_ts
-    assert "MAX_FALSIFIED_CHARS = 4096" in compaction_ts
+    assert "MAX_SNAPSHOT_CHARS = 2000" in compaction_ts
+    assert "MAX_COMBINED_SUMMARY_CHARS = 8000" in compaction_ts
+    assert "MAX_EXCERPT_BYTES = 1200" in compaction_ts
     assert "/work/FALSIFIED.md" in compaction_ts
     assert "### /work/FALSIFIED.md (Preserved Falsified Ledger)" in compaction_ts
 

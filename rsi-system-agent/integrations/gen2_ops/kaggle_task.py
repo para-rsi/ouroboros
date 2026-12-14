@@ -15,7 +15,7 @@ from gen2_harness.contracts import Evidence, Evaluator, artifact_hash, digest, l
 from gen2_harness.gates import Deadline, ValidationLock, require
 
 from ._host import identifier, read_object
-from .gpu_ledger import GpuContract
+from integrations.gen2_thin._gpu import GpuContract
 
 LOCAL = Path('/mnt/zt/local')
 DIRECTIONS = {"maximize": 1, "minimize": -1}
@@ -29,6 +29,31 @@ DIRECT_ZIP_DELIVERY_FIELDS = (
     'valid', 'members', 'compressed_bytes', 'uncompressed_required_bytes',
     'solution_kind', 'findings', 'warnings',
 )
+_DATA_READY_OK_STATUSES = frozenset({'complete', 'completed', 'ok', 'ready'})
+
+
+def check_data_ready_sentinel(sentinel_path: str | None) -> tuple[bool, str | None]:
+    """Verify an optional declarative data-ready sentinel file exists, is non-empty, and reports complete."""
+    if not sentinel_path:
+        return True, None
+    raw = str(sentinel_path).strip()
+    if not raw or any(ch in raw for ch in ('\x00', '\n', '\r')) or '..' in Path(raw).parts:
+        return False, f'data_ready_sentinel_invalid: {raw}'
+    p = Path(raw)
+    if not p.is_absolute() or p.is_symlink() or not p.is_file():
+        return False, f'data_ready_sentinel_missing: {raw}'
+    try:
+        if p.stat().st_size <= 0:
+            return False, f'data_ready_sentinel_missing: {raw} (empty)'
+        if p.suffix.lower() == '.json':
+            doc = json.loads(p.read_text(encoding='utf-8'))
+            if not isinstance(doc, dict):
+                return False, f'data_ready_sentinel_invalid: {raw} (expected JSON object)'
+            if 'status' in doc and str(doc['status']).strip().lower() not in _DATA_READY_OK_STATUSES:
+                return False, f"data_ready_sentinel_missing: status={doc['status']!r} ({raw})"
+    except (OSError, ValueError) as exc:
+        return False, f'data_ready_sentinel_invalid: {raw} ({exc})'
+    return True, None
 
 
 def validate_zip_file(path: Path) -> Path:
@@ -191,8 +216,12 @@ class KaggleTask:
     max_concurrent_subagents: int | None = None
     workspace_snapshot: str | None = None
     gpu_borrow_exclude: list[str] | None = None
+    data_ready_sentinel: str | None = None
 
     def __post_init__(self):
+        if self.data_ready_sentinel is not None:
+            require(isinstance(self.data_ready_sentinel, str) and bool(self.data_ready_sentinel.strip()),
+                    'data_ready_sentinel must be a non-empty path string')
         if self.gpu_borrow_exclude is not None:
             require(isinstance(self.gpu_borrow_exclude, list) and all(
                 isinstance(item, str) and re.fullmatch(r"[a-z0-9_-]+:[0-9]+", item)

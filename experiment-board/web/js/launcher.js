@@ -12,7 +12,24 @@ export const STARTPOINT_PANEL_KEYS = new Set([
   "tree_enabled",
   "tree_writeback_enabled",
   "isolate_cache",
+  "memory_sources",
+  "memory_delivery_mode",
+  "context_auto_compact",
+  "context_reset_interval_min",
+  "context_reset_context_tokens",
+  "post_run_auto_u_local",
+  "post_run_save_assets",
+  "post_run_notify",
+  "default_skills",
 ]);
+
+const MEMORY_PART_META = [
+  { key: "delivery", short: "冠", label: "交付" },
+  { key: "brief", short: "结", label: "结算简报" },
+  { key: "tree", short: "树", label: "经验树" },
+  { key: "materials", short: "料", label: "历史材料" },
+  { key: "skills", short: "技", label: "专用 Skill" },
+];
 
 function defaultLineView() {
   return {
@@ -165,8 +182,13 @@ export function createInitialLauncherState() {
     toast: null,
     noteModal: null, // { runId, text, sending, error }
     stopModal: null, // { runId, unitName, runDir, stopModeLabel, stopModeDetail, stopSignal, canStop, stopDisabledReason, reason, confirmChecked, sending, error }
+    contextResetModal: null, // { runId, loading, sending, error, statusData, canReset, disabledReason }
     mainAckModal: null, // { accountInfo, accounts, targetName, confirmChecked, typedText, sending, error }
     pendingPrefill: null,
+    memPartGlobals: { delivery: true, brief: true, tree: true, materials: true, skills: true },
+    memAdvOpen: false,
+    ctxPanelOpen: false,
+    legacySingleOpen: false,
   };
 }
 
@@ -280,6 +302,22 @@ function buildStopModalState(st, runId) {
   };
 }
 
+function buildContextResetModalState(st, runId) {
+  const r = findConsoleRun(st, runId);
+  const canReset = r ? Boolean(r.can_context_reset) : false;
+  return {
+    runId,
+    canReset,
+    disabledReason:
+      (r && r.context_reset_disabled_reason) ||
+      (!r ? "控制台暂未查询到该运行状态，请点击刷新状态。" : "该轮由旧版运行器启动（无 can_context_reset 能力位），不支持手动清空对话"),
+    statusData: (r && r.context_status) || null,
+    loading: false,
+    sending: false,
+    error: null,
+  };
+}
+
 export function applyLauncherPrefill(st, prefill) {
   if (!prefill || !st.catalog) return;
   const targets = st.catalog.targets || [];
@@ -312,7 +350,7 @@ export function applyLauncherPrefill(st, prefill) {
     );
   }
   // Never blindly prefill the first target when a specific run or competition failed to match!
-  if (!matched && (wantComp || wantRunId) && action !== "note" && action !== "stop") {
+  if (!matched && (wantComp || wantRunId) && action !== "note" && action !== "stop" && action !== "context_reset") {
     st.toast = {
       kind: "warn",
       text: `未在当前启动目录匹配到目标「${wantComp || wantRunId}」，请手动选择对应分线与赛题。`,
@@ -381,6 +419,8 @@ export function applyLauncherPrefill(st, prefill) {
     st.noteModal = { runId: wantRunId, text: "", sending: false, error: null };
   } else if (action === "stop" && wantRunId) {
     st.stopModal = buildStopModalState(st, wantRunId);
+  } else if (action === "context_reset" && wantRunId) {
+    st.contextResetModal = buildContextResetModalState(st, wantRunId);
   }
 }
 
@@ -520,6 +560,34 @@ function getParamOptions(st, param, target) {
       }));
     return list.length ? list : [{ value: "", label: "（未发现模型网关 Profile）" }];
   }
+  if (param.key === "subagent_route_mode" || param.key === "judge_route_mode") {
+    const prCat = st.catalog && st.catalog.pool_routing_catalog;
+    const role = param.key === "subagent_route_mode" ? "subagent" : "visual_judge";
+    let rawModel = "";
+    if (role === "subagent") {
+      rawModel = String(getEffectiveValue(st, target, { key: "subagent_model", default: "" }) || "").trim();
+    } else {
+      const jpId = String(getEffectiveValue(st, target, { key: "judge_preset", default: "phanthy_gpt62_sol" }) || "").trim();
+      const presetModelMap = {
+        phanthy_gpt62_sol: "gpt-6.2-sol",
+        gpu03_pr_o_62_sol: "gpt-6.2-sol",
+        phanthy_ds1017: "deepseek-v4.1-flash-1017",
+        gpu03_ds1017: "deepseek-v4.1-flash-1017",
+        phanthy_sonnet55: "claude-sonnet-5-5",
+      };
+      rawModel = presetModelMap[jpId] || "gpt-6.2-sol";
+    }
+    if (prCat && prCat.role_compat && prCat.role_compat[role]) {
+      const aliases = prCat.model_aliases || {};
+      const canon = aliases[rawModel.toLowerCase()] || rawModel;
+      const allowed = prCat.role_compat[role][canon];
+      const labels = prCat.route_mode_labels || {};
+      if (Array.isArray(allowed) && allowed.length) {
+        return allowed.map((m) => ({ value: m, label: labels[m] || m }));
+      }
+    }
+    return param.options || [];
+  }
   if (param.key === "judge_preset") {
     if (target.line !== "darvin") return [];
     const list = (st.catalog && Array.isArray(st.catalog.judge_presets) && st.catalog.judge_presets.length)
@@ -577,13 +645,15 @@ function computeLivePurityTag(st, target) {
   const hasTree = treeAvail && Boolean(getEffectiveValue(st, target, { key: "tree_enabled", type: "boolean", default: true }));
   const briefId = String(getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" }) || "none");
   const hasBrief = briefId !== "none" && briefId !== "";
+  const memSources = getEffectiveValue(st, target, { key: "memory_sources", type: "json", default: [] });
+  const hasMem = Array.isArray(memSources) && memSources.length > 0;
   const isolate = Boolean(getEffectiveValue(st, target, { key: "isolate_cache", type: "boolean", default: false }));
   const hasHistSp = Boolean(sp && spKind !== "clean_skeleton");
   if (mode === "greenfield") {
-    if (!hasTree && !hasBrief && !hasHistSp && isolate) return "greenfield_pure";
+    if (!hasTree && !hasBrief && !hasMem && !hasHistSp && isolate) return "greenfield_pure";
     return "custom_hybrid";
   }
-  if (!hasTree && !hasBrief && !hasHistSp && isolate) return "warm_stripped_clean";
+  if (!hasTree && !hasBrief && !hasMem && !hasHistSp && isolate) return "warm_stripped_clean";
   return "warm_carryover";
 }
 
@@ -631,6 +701,15 @@ export function applyStartModePreset(st, target, nextMode) {
       st.values.isolate_cache = true;
       st.unlockedInDefault.add("isolate_cache");
     }
+    if (sup.has("memory_sources")) {
+      st.overrides.memory_sources = [];
+      st.values.memory_sources = [];
+      st.unlockedInDefault.add("memory_sources");
+    }
+    if (sup.has("memory_delivery_mode")) {
+      st.overrides.memory_delivery_mode = "manual";
+      st.values.memory_delivery_mode = "manual";
+    }
   } else if (nextMode === "warm") {
     delete st.overrides.resume_run_id;
     st.unlockedInDefault.delete("resume_run_id");
@@ -653,7 +732,7 @@ export function applyStartModePreset(st, target, nextMode) {
     delete st.overrides.start_mode;
     st.values.start_mode = "warm";
   } else if (nextMode === "resume") {
-    for (const k of ["startpoint_id", "tree_enabled", "tree_writeback_enabled", "isolate_cache"]) {
+    for (const k of ["startpoint_id", "tree_enabled", "tree_writeback_enabled", "isolate_cache", "memory_sources", "memory_delivery_mode"]) {
       delete st.overrides[k];
       st.unlockedInDefault.delete(k);
       if (target.defaults && Object.prototype.hasOwnProperty.call(target.defaults, k)) {
@@ -937,7 +1016,7 @@ export function applyGpuBorrowMode(st, target, nextMode) {
 function getEffectiveValue(st, target, param) {
   const sp = getSelectedStartpoint(st, target);
   const caps = target?.capabilities || {};
-  if (param.key === "tree_writeback_enabled" && !getEffectiveValue(st, target, {key:"post_run_auto_u_local", default:true}))
+  if ((param.key === "tree_writeback_enabled" || param.key === "post_run_save_assets") && !getEffectiveValue(st, target, {key:"post_run_auto_u_local", default:true}))
     return false;
   if (target?.line === "kaggle" && sp && getEffectiveStartMode(st, target) !== "resume") {
     if (["asset_auto_enabled", "asset_allow_remote_fetch"].includes(param.key)) {
@@ -985,6 +1064,13 @@ function getEffectiveValue(st, target, param) {
 
 function normCompareVal(val, param) {
   if (param.type === "boolean") return Boolean(val);
+  if (param.type === "json") {
+    try {
+      return JSON.stringify(val ?? []);
+    } catch {
+      return "[]";
+    }
+  }
   if (param.type === "string_list") {
     return Array.isArray(val) ? val.map((x) => String(x).trim().toLowerCase()).filter(Boolean).join(",") : String(val ?? "").trim();
   }
@@ -1101,6 +1187,13 @@ function isParamLocked(st, target, param) {
 
 function fmtParamVal(st, val, param, target) {
   if (param.type === "boolean") return val ? "开启 (true)" : "关闭 (false)";
+  if (param.type === "json") {
+    if (Array.isArray(val)) {
+      if (!val.length) return "未选来源（显式空集）";
+      return val.map((x) => `${x.source_id}[${(x.parts || []).join(",")}]`).join(" ; ");
+    }
+    return JSON.stringify(val ?? []);
+  }
   if (param.type === "string_list") {
     const arr = Array.isArray(val) ? val : [];
     return arr.length ? arr.join(param.key === "submission_accounts" ? " → " : "、") : "（未选）";
@@ -1522,13 +1615,20 @@ function renderParamField(st, target, param) {
   const lockInfo = isParamLocked(st, target, param);
   const directlyEditable = [
     "start_mode", "gpu_borrow_mode", "gpu_borrow_allow_idle_serving", "gpu_borrow_max_concurrent_jobs",
-    "judge_preset", "l1_search_enabled", "l2_egress_enabled", "enable_dr", "dr_default_provider",
+    "judge_preset", "judge_route_mode", "subagent_route_mode", "personal_reserve_credits",
+    "l1_search_enabled", "l2_egress_enabled", "enable_dr", "dr_default_provider",
     "dr_allow_follow_up", "alt_worker_enabled", "enable_platform", "post_run_auto_u_local", "post_run_notify",
     "asset_auto_enabled", "asset_allow_remote_fetch", "batch_llm_enabled", "subagent_enabled", "subagent_model",
     "model", "auth_mode", "fetch_enabled", "paper_enabled", "default_skills", "disable_test_account_final",
   ].includes(param.key);
   const editable = st.mode === "manual" || st.unlockedInDefault.has(param.key) || overridden || directlyEditable;
   const opts = getParamOptions(st, param, target);
+  const effValForRender =
+    (param.key === "subagent_route_mode" || param.key === "judge_route_mode") &&
+    opts.length &&
+    !opts.some((o) => o.value === eff)
+      ? opts[0].value
+      : eff;
   let controlHtml = "";
   if (lockInfo.locked) {
     controlHtml = `
@@ -1632,7 +1732,7 @@ function renderParamField(st, target, param) {
         ${opts
           .map(
             (o) =>
-              `<option value="${escapeHtml(o.value)}" ${o.disabled ? "disabled" : ""} ${String(o.value) === String(eff) ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+              `<option value="${escapeHtml(o.value)}" ${o.disabled ? "disabled" : ""} ${String(o.value) === String(effValForRender) ? "selected" : ""}>${escapeHtml(o.label)}</option>`
           )
           .join("")}
       </select>`;
@@ -1734,6 +1834,583 @@ function renderStartpointModeCards(st, target, curMode) {
         </button>`
         )
         .join("")}
+    </div>`;
+}
+
+function getSourcePartAvailability(src, spId) {
+  const pd = (src && src.part_details) || {};
+  const compat = (src && src.compatible_by_startpoint && src.compatible_by_startpoint[spId]) || {};
+  const hMap = (src && src.handoff_by_startpoint) || {};
+  const hForSp = hMap[spId] || null;
+  const deliv = pd.delivery || {};
+  const brief = pd.brief || {};
+  const tree = pd.tree || {};
+  const mats = pd.materials || {};
+  const skills = pd.skills || {};
+  const treeOk = Boolean(tree.available && compat.tree_compatible !== false);
+  const treeReason = !tree.available
+    ? (tree.reason || "该轮未写回已核准的经验树")
+    : compat.tree_compatible === false
+      ? "经验树评测口径与当前起点不同，禁止跨尺合并"
+      : "";
+  const hasMatForSp = Boolean((mats.mounts && mats.mounts.length && !(hMap && Object.keys(hMap).length && !hForSp && mats.mounts.every((m) => Object.values(hMap).some((h) => h.mount === m)))) || hForSp);
+  const matReason = hasMatForSp ? "" : (mats.reason || (Object.keys(hMap).length ? "所附交接资料包仅适用于对应起点" : "该轮无可挂载历史材料"));
+  const hasSkillForSp = Boolean(hForSp && hForSp.skill_name);
+  const skillReason = hasSkillForSp ? "" : (Object.keys(hMap).length ? "所附专用 Skill 仅适用于对应起点" : (skills.reason || "该轮无登记专用 Skill"));
+  return {
+    delivery: { ok: Boolean(deliv.available), verified: Boolean(deliv.verified), reason: deliv.reason || (deliv.available ? "" : "无已验证可复用交付") },
+    brief: { ok: Boolean(brief.available), reason: brief.reason || (brief.available ? "" : "该轮未写回结算单") },
+    tree: { ok: treeOk, reason: treeReason },
+    materials: { ok: hasMatForSp, mounts: hForSp ? Array.from(new Set([...(mats.mounts || []), hForSp.mount])) : (mats.mounts || []), reason: matReason },
+    skills: { ok: hasSkillForSp, names: hasSkillForSp ? [hForSp.skill_name] : [], reason: skillReason },
+    handoff: hForSp,
+  };
+}
+
+function getSelectedMemorySources(st, target) {
+  const raw = getEffectiveValue(st, target, { key: "memory_sources", type: "json", default: [] });
+  return Array.isArray(raw) ? raw : [];
+}
+
+function setMemorySourcesExplicit(st, target, nextSources) {
+  const clean = Array.isArray(nextSources) ? nextSources.map((x) => ({ source_id: x.source_id, parts: [...(x.parts || [])] })) : [];
+  st.overrides.memory_sources = clean;
+  st.values.memory_sources = clean;
+  st.unlockedInDefault.add("memory_sources");
+  st.memSourceHint = null;
+  if (st.toast && st.toast.kind !== "error") st.toast = null;
+  // Keep legacy single-source fields clear when explicit multi-source list is active so they never conflict.
+  if (clean.length > 0) {
+    if ((target.supported_params || []).includes("dev_brief_id")) {
+      st.overrides.dev_brief_id = "none";
+      st.values.dev_brief_id = "none";
+    }
+    if ((target.supported_params || []).includes("tree_source_id")) {
+      st.overrides.tree_source_id = "none";
+      st.values.tree_source_id = "none";
+    }
+    const anyTree = clean.some((x) => (x.parts || []).includes("tree"));
+    if ((target.supported_params || []).includes("tree_enabled")) {
+      st.overrides.tree_enabled = anyTree;
+      st.values.tree_enabled = anyTree;
+    }
+  }
+}
+
+function computeLiveDeliveryPreview(st, target, sp, selectedSources) {
+  const dMode = String(getEffectiveValue(st, target, { key: "memory_delivery_mode", default: "manual" }) || "manual");
+  const spScore = sp && typeof sp.t0_dev_score === "number" ? sp.t0_dev_score : null;
+  const baseMetric = String((sp && sp.metric) || target.metric || "").toLowerCase();
+  const lowerBetter = ["rmse", "mae", "mse", "loss", "error", "brier"].some((tok) => baseMetric.includes(tok));
+  const dir = lowerBetter ? -1 : 1;
+  if (dMode !== "best_selected") {
+    return {
+      mode: "manual",
+      winnerLabel: (sp && sp.label) || "当前所选起点",
+      devScore: spScore,
+      lbScore: null,
+      fallback: true,
+      reason: "手动起点模式，直接沿用上方所选初始代码与规则包。",
+      skipped: [],
+    };
+  }
+  const srcById = new Map((target.memory_sources || []).map((s) => [s.source_id, s]));
+  const eligible = [];
+  const skipped = [];
+  selectedSources.forEach((entry, idx) => {
+    if (!(entry.parts || []).includes("delivery")) return;
+    const src = srcById.get(entry.source_id);
+    if (!src) return;
+    const d = (src.part_details && src.part_details.delivery) || {};
+    if (!d.verified) {
+      skipped.push(`${src.source_id}（${d.reason || "未通过同尺验证"}）`);
+      return;
+    }
+    if (baseMetric && d.metric && String(d.metric).toLowerCase() !== baseMetric) {
+      skipped.push(`${src.source_id}（指标口径不同）`);
+      return;
+    }
+    if (typeof d.dev_score !== "number") {
+      skipped.push(`${src.source_id}（缺少实测 DEV 数字分）`);
+      return;
+    }
+    eligible.push({ rank: d.dev_score * dir, idx, src, d });
+  });
+  if (!eligible.length) {
+    return {
+      mode: "best_selected",
+      winnerLabel: (sp && sp.label) || "当前所选起点",
+      devScore: spScore,
+      lbScore: null,
+      fallback: true,
+      reason: skipped.length
+        ? `无合格同尺已验证交付（跳过：${skipped.slice(0, 3).join("；")}），保留当前有效起点。`
+        : "尚未勾选包含已验证交付的历史来源，保留当前有效起点。",
+      skipped,
+    };
+  }
+  eligible.sort((a, b) => (b.rank !== a.rank ? b.rank - a.rank : a.idx - b.idx));
+  const best = eligible[0];
+  if (spScore !== null && best.rank <= spScore * dir) {
+    return {
+      mode: "best_selected",
+      winnerLabel: (sp && sp.label) || "当前所选起点",
+      devScore: spScore,
+      lbScore: null,
+      fallback: true,
+      reason: `当前起点保底 T0 (${fmtScore(spScore)}) 不低于所选来源最优 (${best.src.source_id} · ${fmtScore(best.d.dev_score)})，保留原起点。`,
+      skipped,
+    };
+  }
+  return {
+    mode: "best_selected",
+    winnerLabel: `${best.src.source_id}${best.d.candidate_id ? ` · ${best.d.candidate_id.slice(0, 14)}` : ""}`,
+    devScore: best.d.dev_score,
+    lbScore: typeof best.d.public_lb_score === "number" ? best.d.public_lb_score : null,
+    fallback: false,
+    reason: `按同尺实测 DEV 选中 ${best.src.source_id}（DEV ${fmtScore(best.d.dev_score)}${typeof best.d.public_lb_score === "number" ? ` · Public LB ${fmtScore(best.d.public_lb_score)}` : ""}），Host 预检将做最终验封。`,
+    skipped,
+  };
+}
+
+function fmtContextStateLabel(state) {
+  const s = String(state || "idle").toLowerCase();
+  const map = {
+    idle: "空闲",
+    pending: "排队等待切换",
+    switching: "切换中（不可撤回）",
+    completed: "已换代",
+    cancelled: "已撤回",
+    stopped: "已停止",
+    failed: "切换失败",
+  };
+  return map[s] || s;
+}
+
+export function applyMemoryPreset(st, target, presetName) {
+  if (!target) return false;
+  const sup = new Set(target.supported_params || []);
+  const caps = target.capabilities || {};
+  const curMode = getEffectiveStartMode(st, target);
+  const sp = getSelectedStartpoint(st, target);
+  const spId = (sp && sp.id) || "";
+  if (presetName === "full_inherit") {
+    if (curMode !== "warm") {
+      st.memSourceHint = "「完整继承」仅适用于开新轮 (warm) 模式。";
+      return false;
+    }
+    const current = getSelectedMemorySources(st, target);
+    if (!current.length) {
+      st.memSourceHint = "先选择要继承的轮次：请在下方同题历史来源勾选至少 1 轮，再点「完整继承」（禁止隐式抓全局最新）。";
+      st.toast = null;
+      return false;
+    }
+    st.memSourceHint = null;
+    st.toast = null;
+    const srcById = new Map((target.memory_sources || []).map((s) => [s.source_id, s]));
+    const expanded = [];
+    for (const item of current) {
+      const src = srcById.get(item.source_id);
+      if (!src) continue;
+      const avail = getSourcePartAvailability(src, spId);
+      const parts = MEMORY_PART_META.map((m) => m.key).filter((k) => avail[k] && avail[k].ok);
+      if (parts.length) expanded.push({ source_id: item.source_id, parts });
+    }
+    st.memPartGlobals = { delivery: true, brief: true, tree: true, materials: true, skills: true };
+    setMemorySourcesExplicit(st, target, expanded);
+    if (sup.has("memory_delivery_mode")) {
+      st.overrides.memory_delivery_mode = "best_selected";
+      st.values.memory_delivery_mode = "best_selected";
+      st.unlockedInDefault.add("memory_delivery_mode");
+    }
+    if (sup.has("isolate_cache")) {
+      st.overrides.isolate_cache = true;
+      st.values.isolate_cache = true;
+    }
+    if (sup.has("post_run_auto_u_local")) {
+      st.overrides.post_run_auto_u_local = true;
+      st.values.post_run_auto_u_local = true;
+    }
+    if (sup.has("post_run_save_assets")) {
+      st.overrides.post_run_save_assets = true;
+      st.values.post_run_save_assets = true;
+    }
+    if (sup.has("post_run_notify")) {
+      st.overrides.post_run_notify = true;
+      st.values.post_run_notify = true;
+    }
+    if (sup.has("tree_writeback_enabled") && target.line === "kaggle") {
+      st.overrides.tree_writeback_enabled = true;
+      st.values.tree_writeback_enabled = true;
+    }
+    st.toast = { kind: "ok", text: `已对所选 ${expanded.length} 个来源应用「完整继承」预设（自动展开可用交付/简报/树/资料/Skill 与轮后留存）。` };
+    return true;
+  }
+  if (presetName === "clean_fresh") {
+    if (curMode === "resume") {
+      st.toast = { kind: "warn", text: "续跑模式锁定原策略，不可切换为「干净新开」。" };
+      return false;
+    }
+    setMemorySourcesExplicit(st, target, []);
+    if (sup.has("memory_delivery_mode")) {
+      st.overrides.memory_delivery_mode = "manual";
+      st.values.memory_delivery_mode = "manual";
+    }
+    if (sup.has("dev_brief_id")) {
+      st.overrides.dev_brief_id = "none";
+      st.values.dev_brief_id = "none";
+    }
+    if (sup.has("tree_source_id")) {
+      st.overrides.tree_source_id = "none";
+      st.values.tree_source_id = "none";
+    }
+    if (sup.has("tree_enabled") && !caps.tree_locked) {
+      st.overrides.tree_enabled = false;
+      st.values.tree_enabled = false;
+    }
+    if (sup.has("isolate_cache")) {
+      st.overrides.isolate_cache = true;
+      st.values.isolate_cache = true;
+    }
+    st.toast = { kind: "ok", text: "已设为「干净新开」：显式传空历史来源（memory.sources=[]）并开启旧缓存隔离，绝不回退抓取全局最新。" };
+    return true;
+  }
+  if (presetName === "reset_mem") {
+    for (const k of [
+      "memory_sources", "memory_delivery_mode", "dev_brief_id", "tree_source_id", "tree_enabled",
+      "tree_writeback_enabled", "isolate_cache", "context_auto_compact", "context_reset_interval_min",
+      "context_reset_context_tokens", "post_run_auto_u_local", "post_run_save_assets", "post_run_notify", "default_skills",
+    ]) {
+      delete st.overrides[k];
+      st.unlockedInDefault.delete(k);
+      if (target.defaults && Object.prototype.hasOwnProperty.call(target.defaults, k)) {
+        st.values[k] = target.defaults[k];
+      }
+    }
+    st.toast = { kind: "ok", text: "已恢复记忆与上下文默认设置。" };
+    return true;
+  }
+  return false;
+}
+
+function renderMemorySourcesZone(st, target, curMode, sp) {
+  const spId = (sp && sp.id) || "";
+  const caps = target.capabilities || {};
+  const sup = new Set(target.supported_params || []);
+  const allSources = Array.isArray(target.memory_sources) ? target.memory_sources : [];
+  const selected = getSelectedMemorySources(st, target);
+  const selMap = new Map(selected.map((x, idx) => [x.source_id, { item: x, idx }]));
+  const dMode = String(getEffectiveValue(st, target, { key: "memory_delivery_mode", default: "manual" }) || "manual");
+  const delivPreview = computeLiveDeliveryPreview(st, target, sp, selected);
+  const memDisabled = curMode === "resume";
+
+  // R18 c89b smart guard: surface matching handoff pack when not yet selected!
+  let handoffPromptHtml = "";
+  if (curMode === "warm" && spId) {
+    const curBrief = String(getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" }) || "none");
+    const matchingSrc = allSources.find((s) => s.handoff_by_startpoint && s.handoff_by_startpoint[spId]);
+    if (matchingSrc) {
+      const h = matchingSrc.handoff_by_startpoint[spId];
+      const alreadyPicked =
+        (selMap.has(matchingSrc.source_id) && (selMap.get(matchingSrc.source_id).item.parts || []).includes("brief")) ||
+        curBrief === h.brief_id;
+      if (!alreadyPicked) {
+        handoffPromptHtml = `
+          <div class="ln-mem-handoff-banner mono">
+            <span><strong>配套交接包未选：</strong>当前起点存在「${escapeHtml(h.label)}」（含结算单 / 资料 <code>${escapeHtml(h.mount || "-")}</code> / Skill <code>${escapeHtml(h.skill_name || "-")}</code>），是否一键带入？</span>
+            <button type="button" class="ln-mini-btn is-primary mono" data-ln-apply-handoff="${escapeHtml(matchingSrc.source_id)}">一键补全此交接包</button>
+          </div>`;
+      }
+    }
+  }
+
+  const isSnapshotSp = Boolean(
+    sp && (sp.snapshot || /快照恢复/.test(String(sp.label || "")) || /快照/.test(String(sp.submission_disabled_reason || "")))
+  );
+  const snapshotBannerHtml =
+    isSnapshotSp
+      ? `<div class="ln-warn-banner mono" style="margin:0;"><strong>开局工作区快照：</strong>此起点仅在开新轮时复制离线快照并禁止线上提交，不等同于轮内对话自动清空。</div>`
+      : "";
+
+  const versionHintHtml =
+    caps.supports_memory_v2 === false
+      ? `<div class="ln-sp-mem-hint">提示：当前探测到本线运行器为旧版，多源合并/轮内上下文将在新版运行器上线后生效；目前保持默认可正常兼容旧路径。</div>`
+      : "";
+
+  const globals = st.memPartGlobals || { delivery: true, brief: true, tree: true, materials: true, skills: true };
+  const selectedTreeCount = selected.filter((x) => (x.parts || []).includes("tree")).length;
+
+  const memSourceHintHtml = st.memSourceHint
+    ? `<div class="ln-warn-banner mono" id="ln-mem-source-hint" style="margin:6px 0 0;">${escapeHtml(st.memSourceHint)}</div>`
+    : "";
+
+  const srcRowsHtml = !allSources.length
+    ? `${memSourceHintHtml}<div class="ln-sp-mem-hint">当前赛题暂无历史运行或封存来源（首轮完赛后自动出现；支持上方直接按契约起点运行）。</div>`
+    : `${memSourceHintHtml}<div class="ln-mem-src-list">
+        ${allSources
+          .map((src) => {
+            const avail = getSourcePartAvailability(src, spId);
+            const selInfo = selMap.get(src.source_id);
+            const isSel = Boolean(selInfo);
+            const chosenParts = isSel ? new Set(selInfo.item.parts || []) : new Set();
+            const deliv = (src.part_details && src.part_details.delivery) || {};
+            const anyOk = MEMORY_PART_META.some((m) => avail[m.key] && avail[m.key].ok);
+            const pillsHtml = MEMORY_PART_META.map((m) => {
+              const info = avail[m.key];
+              const isOn = isSel && chosenParts.has(m.key);
+              const cls = isOn ? "is-on" : info.ok ? "" : "is-off";
+              const title = info.ok
+                ? `${m.label}可用${isOn ? "（已勾选）" : ""}`
+                : `${m.label}不可用：${info.reason || "无"}`;
+              return `<span class="ln-mem-pill ${cls} mono" title="${escapeHtml(title)}">${escapeHtml(m.short)}</span>`;
+            }).join("");
+
+            const advHtml =
+              isSel && st.memAdvOpen
+                ? `<div class="ln-mem-src-adv mono">
+                    ${MEMORY_PART_META.map((m) => {
+                      const info = avail[m.key];
+                      const chk = chosenParts.has(m.key);
+                      return `
+                        <label class="ln-check-wrap ${!info.ok ? "is-disabled" : ""}" title="${escapeHtml(info.reason || m.label)}">
+                          <input type="checkbox" data-ln-mem-part="${escapeHtml(src.source_id)}:${escapeHtml(m.key)}" ${chk ? "checked" : ""} ${!info.ok || memDisabled ? "disabled" : ""} />
+                          <span>${escapeHtml(m.label)}</span>
+                        </label>`;
+                    }).join("")}
+                  </div>`
+                : "";
+
+            return `
+              <div class="ln-mem-src-item ${isSel ? "is-selected" : ""}">
+                <div class="ln-mem-src-top">
+                  <label class="ln-mem-src-main mono">
+                    <input type="checkbox" data-ln-mem-toggle-src="${escapeHtml(src.source_id)}" ${isSel ? "checked" : ""} ${!anyOk || memDisabled ? "disabled" : ""} />
+                    ${isSel ? `<span class="ln-badge is-override">#${escapeHtml(String(selInfo.idx + 1))}</span>` : ""}
+                    <strong>${escapeHtml(src.label || src.source_id)}</strong>
+                    ${typeof deliv.dev_score === "number" ? `<span class="ln-badge is-def">DEV ${escapeHtml(fmtScore(deliv.dev_score))}</span>` : (deliv.available && deliv.reason ? `<span class="ln-badge is-warn" title="${escapeHtml(deliv.reason)}">无实测数字分</span>` : "")}
+                    ${typeof deliv.public_lb_score === "number" ? `<span class="ln-badge is-ok">LB ${escapeHtml(fmtScore(deliv.public_lb_score))}</span>` : ""}
+                    ${avail.tree && !avail.tree.ok && src.part_details && src.part_details.tree && src.part_details.tree.available ? `<span class="ln-badge is-warn" title="${escapeHtml(avail.tree.reason || "异尺不可带树")}">异尺禁树</span>` : ""}
+                    ${avail.handoff ? `<span class="ln-badge is-ok" title="${escapeHtml(avail.handoff.label)}">含配套包:${escapeHtml(avail.handoff.mount)}</span>` : ""}
+                  </label>
+                  <div class="ln-mem-src-pills">
+                    ${pillsHtml}
+                    ${
+                      isSel && selected.length > 1
+                        ? `<button type="button" class="ln-mini-btn mono" data-ln-mem-move="${escapeHtml(src.source_id)}:-1" ${selInfo.idx === 0 ? "disabled" : ""} title="上移合并顺序">↑</button>
+                           <button type="button" class="ln-mini-btn mono" data-ln-mem-move="${escapeHtml(src.source_id)}:1" ${selInfo.idx === selected.length - 1 ? "disabled" : ""} title="下移合并顺序">↓</button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+                ${!anyOk ? `<div class="ln-sp-mem-hint">不可选：${escapeHtml((src.compatible_by_startpoint && src.compatible_by_startpoint[spId] && src.compatible_by_startpoint[spId].reason) || "当前起点无可用产物")}</div>` : ""}
+                ${advHtml}
+              </div>`;
+          })
+          .join("")}
+      </div>`;
+
+  const isoOn = Boolean(getEffectiveValue(st, target, { key: "isolate_cache", type: "boolean", default: false }));
+  const defSkillsOn = Boolean(getEffectiveValue(st, target, { key: "default_skills", type: "boolean", default: true }));
+  const contractTreeLabel = target.tree_source_label && !selectedTreeCount ? target.tree_source_label : "";
+  const contractTreeOn = Boolean(getEffectiveValue(st, target, { key: "tree_enabled", type: "boolean", default: false }));
+
+  return `
+    <div class="ln-mem-zone">
+      <div class="ln-mem-zone-head">
+        <span class="ln-mem-zone-title"><span class="ln-mem-zone-idx mono">1</span>开局继承（同题显式来源 · 交付 / 简报 / 树 / 资料 / Skill / 隔离）</span>
+        <span class="mono t-dim">已选 ${escapeHtml(String(selected.length))} / ${escapeHtml(String(allSources.length))} 源${selectedTreeCount >= 2 ? ` · 自动合并 ${selectedTreeCount} 棵树` : ""}</span>
+      </div>
+      ${handoffPromptHtml}
+      ${snapshotBannerHtml}
+      ${versionHintHtml}
+
+      <div class="ln-mem-delivery-box mono">
+        <div class="ln-mem-delivery-row">
+          <span><strong>交付起点模式：</strong></span>
+          <div class="ln-mem-preset-btns">
+            <label class="ln-check-wrap">
+              <input type="radio" name="ln-delivery-mode" data-ln-input="memory_delivery_mode" data-ln-type="select" value="manual" ${dMode === "manual" ? "checked" : ""} ${memDisabled ? "disabled" : ""} />
+              <span>手动指定起点</span>
+            </label>
+            <label class="ln-check-wrap">
+              <input type="radio" name="ln-delivery-mode" data-ln-input="memory_delivery_mode" data-ln-type="select" value="best_selected" ${dMode === "best_selected" ? "checked" : ""} ${memDisabled ? "disabled" : ""} />
+              <span>自动匹配所选来源同尺已验证冠军</span>
+            </label>
+          </div>
+        </div>
+        <div class="ln-sp-mem-hint">
+          当前匹配：<strong>${escapeHtml(delivPreview.winnerLabel)}</strong>
+          ${delivPreview.devScore !== null ? ` · DEV <strong>${escapeHtml(fmtScore(delivPreview.devScore))}</strong>` : ""}
+          ${delivPreview.lbScore !== null ? ` · Public LB <strong>${escapeHtml(fmtScore(delivPreview.lbScore))}</strong>` : ""}
+          — ${escapeHtml(delivPreview.reason)}
+        </div>
+      </div>
+
+      <div class="ln-mem-global-bar mono">
+        <div class="ln-mem-global-checks">
+          <span class="t-dim">全局继承项：</span>
+          ${MEMORY_PART_META.map(
+            (m) => `
+            <label class="ln-check-wrap">
+              <input type="checkbox" data-ln-mem-global="${escapeHtml(m.key)}" ${globals[m.key] ? "checked" : ""} ${memDisabled ? "disabled" : ""} />
+              <span>${escapeHtml(m.label)}</span>
+            </label>`
+          ).join("")}
+        </div>
+        <div class="ln-mem-preset-btns">
+          ${selected.length ? `<button type="button" class="ln-mini-btn mono" id="btn-ln-mem-clear-sources" ${memDisabled ? "disabled" : ""}>清空已选来源</button>` : ""}
+          <button type="button" class="ln-mini-btn mono" id="btn-ln-mem-toggle-adv">${st.memAdvOpen ? "收起逐源例外" : "展开逐源例外"}</button>
+        </div>
+      </div>
+
+      ${srcRowsHtml}
+
+      <div class="ln-sp-mem-grid">
+        <div class="ln-sp-mem-card">
+          <div class="ln-sp-mem-head"><strong>核心方法论 Skills</strong><span class="ln-badge is-def mono">通用底座</span></div>
+          <label class="ln-check-wrap mono">
+            <input type="checkbox" data-ln-input="default_skills" data-ln-type="boolean" ${defSkillsOn ? "checked" : ""} ${memDisabled ? "disabled" : ""} />
+            <span>加载核心方法论 Skills</span>
+          </label>
+          <div class="ln-sp-mem-hint">通用科研技能包；专用 Skill（如 quantum-history / rsi-evidence）按上方勾选来源独立加载。</div>
+        </div>
+        ${
+          contractTreeLabel
+            ? `<div class="ln-sp-mem-card">
+                <div class="ln-sp-mem-head"><strong>合同固定参考树</strong><span class="ln-badge is-def mono">${escapeHtml(contractTreeLabel)}</span></div>
+                <label class="ln-check-wrap mono">
+                  <input type="checkbox" data-ln-input="tree_enabled" data-ln-type="boolean" ${contractTreeOn ? "checked" : ""} ${memDisabled ? "disabled" : ""} />
+                  <span>带入合同固定参考 (${escapeHtml(contractTreeLabel)})</span>
+                </label>
+                <div class="ln-sp-mem-hint">属于赛题合同固有输入，与历史多源经验树独立区分并标明出处。</div>
+              </div>`
+            : `<div class="ln-sp-mem-card">
+                <div class="ln-sp-mem-head"><strong>新会话与旧单源兼容</strong></div>
+                <div class="ln-sp-mem-hint">新开轮 (warm/greenfield) 默认独立新会话。如需按旧单源方式挑选简报/单树：</div>
+                <button type="button" class="ln-mini-btn mono" id="btn-ln-toggle-legacy-single">${st.legacySingleOpen ? "收起旧单源选择器" : "展开旧单源选择器"}</button>
+              </div>`
+        }
+        ${
+          sup.has("isolate_cache")
+            ? `<div class="ln-sp-mem-card">
+                <div class="ln-sp-mem-head">
+                  <strong>旧缓存与历史目录隔离</strong>
+                  ${curMode === "greenfield" && !isoOn ? `<span class="ln-badge is-warn mono">未隔离</span>` : ""}
+                </div>
+                <label class="ln-check-wrap mono">
+                  <input type="checkbox" data-ln-input="isolate_cache" data-ln-type="boolean" ${isoOn ? "checked" : ""} ${memDisabled ? "disabled" : ""} />
+                  <span>屏蔽历史参考目录与旧缓存</span>
+                </label>
+                <div class="ln-sp-mem-hint">${
+                  target.line === "darvin"
+                    ? "Darvin 当前无共享缓存挂载，仅记录隔离设置。"
+                    : "隐藏契约中未显式勾选的 history / prior 目录并隔离旧缓存；显式勾选的历史材料单独只读挂载。"
+                }</div>
+              </div>`
+            : ""
+        }
+      </div>
+      ${st.legacySingleOpen && !selected.length ? renderStartpointMemoryGrid(st, target, curMode) : ""}
+    </div>`;
+}
+
+function renderInRoundContextZone(st, target, curMode) {
+  const caps = target.capabilities || {};
+  const autoCompact = Boolean(getEffectiveValue(st, target, { key: "context_auto_compact", type: "boolean", default: true }));
+  const intervalMin = Number(getEffectiveValue(st, target, { key: "context_reset_interval_min", type: "number", default: 0 }) || 0);
+  const resetTokens = Number(getEffectiveValue(st, target, { key: "context_reset_context_tokens", type: "number", default: 0 }) || 0);
+  const locked = curMode === "resume" || caps.supports_memory_v2 === false;
+  const lockHint = curMode === "resume"
+    ? "续跑模式沿用原轮冻结上下文策略"
+    : caps.supports_memory_v2 === false
+      ? "当前运行器版本暂未启用 #357 上下文策略（升级新版运行器后开放）"
+      : "";
+  const badges = [
+    `<span class="ln-badge ${autoCompact ? "is-ok" : "is-warn"} mono">自动压缩 ${autoCompact ? "开" : "关"}</span>`,
+    `<span class="ln-badge ${intervalMin > 0 ? "is-override" : "is-def"} mono">定时清空 ${intervalMin > 0 ? `每 ${intervalMin} 分钟` : "关"}</span>`,
+    `<span class="ln-badge ${resetTokens > 0 ? "is-override" : "is-def"} mono">Token 清空 ${resetTokens > 0 ? `${resetTokens} tok` : "关"}</span>`,
+    `<span class="ln-badge ${caps.supports_context_reset ? "is-ok" : "is-def"} mono">手动清空 ${caps.supports_context_reset ? "新版支持" : "旧版未接入"}</span>`,
+  ].join(" ");
+
+  return `
+    <div class="ln-mem-zone">
+      <div class="ln-mem-zone-head">
+        <span class="ln-mem-zone-title"><span class="ln-mem-zone-idx mono">2</span>轮内上下文（自动压缩 · 定时/Token 清空 · 手动清空）</span>
+        <div class="ln-mem-preset-btns">
+          ${badges}
+          <button type="button" class="ln-mini-btn mono" id="btn-ln-toggle-ctx-zone">${st.ctxPanelOpen ? "收起设置" : "展开设置"}</button>
+        </div>
+      </div>
+      ${
+        st.ctxPanelOpen
+          ? `${lockHint ? `<div class="ln-sp-mem-hint">${escapeHtml(lockHint)}</div>` : ""}
+             <div class="ln-mem-ctx-grid">
+               <div class="ln-sp-mem-card">
+                 <div class="ln-sp-mem-head"><strong>轮内自动压缩</strong><code class="ln-cli mono">auto_compact</code></div>
+                 <label class="ln-check-wrap mono ${locked ? "is-disabled" : ""}">
+                   <input type="checkbox" data-ln-input="context_auto_compact" data-ln-type="boolean" ${autoCompact ? "checked" : ""} ${locked ? "disabled" : ""} />
+                   <span>开启原生自动压缩</span>
+                 </label>
+                 <div class="ln-sp-mem-hint">${autoCompact ? "默认开启，长对话自动压缩防止溢出。" : "警告：关闭后高上下文可能触发溢出风险，建议配合自动或手动清空。"}</div>
+               </div>
+               <div class="ln-sp-mem-card">
+                 <div class="ln-sp-mem-head"><strong>定时自动清空（分钟）</strong><code class="ln-cli mono">reset_interval_sec</code></div>
+                 <input class="ln-input mono" type="number" min="0" max="1440" step="5" data-ln-input="context_reset_interval_min" data-ln-type="number" value="${escapeHtml(String(intervalMin))}" ${locked ? "disabled" : ""} />
+                 <div class="ln-sp-mem-hint">0 表示关闭；按本代启动墙钟到期在安全批次换新对话（自动转秒写入 Profile）。</div>
+               </div>
+               <div class="ln-sp-mem-card">
+                 <div class="ln-sp-mem-head"><strong>Token 阈值自动清空</strong><code class="ln-cli mono">reset_context_tokens</code></div>
+                 <input class="ln-input mono" type="number" min="0" max="2000000" step="10000" data-ln-input="context_reset_context_tokens" data-ln-type="number" value="${escapeHtml(String(resetTokens))}" ${locked ? "disabled" : ""} />
+                 <div class="ln-sp-mem-hint">0 表示关闭；支持与定时并用。仅换新对话，保留文件、预算、结果与失败记录，不吞在途任务。</div>
+               </div>
+             </div>`
+          : `<div class="ln-sp-mem-hint">安全批次换新对话：保留工作文件、预算、实验结果与失败记录，不重启容器、不吞在途任务。运行中可在下方控制台或总览卡随时手动清空与撤回。</div>`
+      }
+    </div>`;
+}
+
+function renderPostRunZone(st, target, curMode) {
+  const autoU = Boolean(getEffectiveValue(st, target, { key: "post_run_auto_u_local", type: "boolean", default: true }));
+  const wbOn = Boolean(getEffectiveValue(st, target, { key: "tree_writeback_enabled", type: "boolean", default: target.line === "kaggle" }));
+  const saveAssets = Boolean(getEffectiveValue(st, target, { key: "post_run_save_assets", type: "boolean", default: true }));
+  const notifyOn = Boolean(getEffectiveValue(st, target, { key: "post_run_notify", type: "boolean", default: true }));
+  const locked = curMode === "resume";
+  return `
+    <div class="ln-mem-zone">
+      <div class="ln-mem-zone-head">
+        <span class="ln-mem-zone-title"><span class="ln-mem-zone-idx mono">3</span>轮后收尾（总结 · 经验树回写 · 可复用资产 · 通知）</span>
+        <span class="mono t-dim">由 Board ExecStopPost Hook 执行并按 attempt 记回执</span>
+      </div>
+      <div class="ln-mem-post-grid">
+        <div class="ln-sp-mem-card">
+          <label class="ln-check-wrap mono ${locked ? "is-disabled" : ""}">
+            <input type="checkbox" data-ln-input="post_run_auto_u_local" data-ln-type="boolean" ${autoU ? "checked" : ""} ${locked ? "disabled" : ""} />
+            <span><strong>轮后总结 (U-Local)</strong></span>
+          </label>
+          <div class="ln-sp-mem-hint">完赛自动产出宿主机权威结算单 DEV_BRIEF_NEXT.md。</div>
+        </div>
+        <div class="ln-sp-mem-card">
+          <label class="ln-check-wrap mono ${locked || !autoU ? "is-disabled" : ""}">
+            <input type="checkbox" data-ln-input="tree_writeback_enabled" data-ln-type="boolean" ${wbOn ? "checked" : ""} ${locked || !autoU ? "disabled" : ""} />
+            <span><strong>经验树回写</strong></span>
+          </label>
+          <div class="ln-sp-mem-hint">${autoU ? "发布至本轮 u-local/TREE_NEXT.md，不改旧源。" : "已随轮后总结关闭自动禁用。"}</div>
+        </div>
+        <div class="ln-sp-mem-card">
+          <label class="ln-check-wrap mono ${locked || !autoU ? "is-disabled" : ""}">
+            <input type="checkbox" data-ln-input="post_run_save_assets" data-ln-type="boolean" ${saveAssets ? "checked" : ""} ${locked || !autoU ? "disabled" : ""} />
+            <span><strong>保存可复用资产</strong></span>
+          </label>
+          <div class="ln-sp-mem-hint">${autoU ? "保留核准制品为后轮可选索引；关闭不删原证据。" : "已随轮后总结关闭自动禁用。"}</div>
+        </div>
+        <div class="ln-sp-mem-card">
+          <label class="ln-check-wrap mono">
+            <input type="checkbox" data-ln-input="post_run_notify" data-ln-type="boolean" ${notifyOn ? "checked" : ""} />
+            <span><strong>完赛与异常通知</strong></span>
+          </label>
+          <div class="ln-sp-mem-hint">独立开关：完赛或异常写入完成事件并顶部提醒。</div>
+        </div>
+      </div>
     </div>`;
 }
 
@@ -1892,6 +2569,14 @@ function renderStartpointPreview(st, target, curMode, sp) {
   if (sup.has("dev_brief_id")) {
     memParts.push(`<span>复盘笔记：<strong>${briefObj ? escapeHtml(briefObj.source_label || briefObj.label) : "不带入"}</strong></span>`);
   }
+  const selMem = getSelectedMemorySources(st, target);
+  if (selMem.length) {
+    memParts.push(`<span>多源记忆：<strong>${escapeHtml(String(selMem.length))} 源</strong> (${escapeHtml(selMem.map((x) => x.source_id.replace(/^run:/, "")).join(" + "))})</span>`);
+  }
+  const dModePv = String(getEffectiveValue(st, target, { key: "memory_delivery_mode", default: "manual" }) || "manual");
+  if (dModePv === "best_selected") {
+    memParts.push(`<span>交付：<strong>自动匹配同尺已验证冠军</strong></span>`);
+  }
   if (sup.has("isolate_cache")) {
     memParts.push(`<span>历史目录隔离：<strong>${isoOn ? "已开启" : "关闭"}</strong></span>`);
   }
@@ -2018,7 +2703,9 @@ export function renderStartpointPanel(st, target) {
             ? `<div class="ln-warn-banner mono" style="margin:0;"><strong>当前已偏离纯零历史：</strong>你在「从零重跑」下额外打开了历史经验或关闭了历史目录隔离，本轮将标记为混合模式。</div>`
             : ""
         }
-        ${renderStartpointMemoryGrid(st, target, curMode)}
+        ${renderMemorySourcesZone(st, target, curMode, sp)}
+        ${renderInRoundContextZone(st, target, curMode)}
+        ${renderPostRunZone(st, target, curMode)}
       </div>`;
   } else {
     const sps = Array.isArray(target.startpoints) ? target.startpoints : [];
@@ -2046,7 +2733,9 @@ export function renderStartpointPanel(st, target) {
               </div>`
             : ""
         }
-        ${renderStartpointMemoryGrid(st, target, curMode)}
+        ${renderMemorySourcesZone(st, target, curMode, sp)}
+        ${renderInRoundContextZone(st, target, curMode)}
+        ${renderPostRunZone(st, target, curMode)}
       </div>`;
   }
 
@@ -2055,12 +2744,23 @@ export function renderStartpointPanel(st, target) {
       ? `<div class="ln-err-banner mono" style="margin-bottom:8px;">当前起点缺少有效基线或锁定分数不匹配，请切换起点。</div>`
       : "";
 
+  const presetBarHtml = `
+    <div class="ln-mem-preset-bar mono">
+      <div class="ln-mem-preset-btns">
+        <span class="t-dim">快捷预设：</span>
+        <button type="button" class="ln-mini-btn is-primary" data-ln-mem-preset="full_inherit" ${curMode !== "warm" ? "disabled" : ""} title="基于已选同题来源自动展开交付/简报/经验树/资料/Skill 与轮后留存">完整继承</button>
+        <button type="button" class="ln-mini-btn" data-ln-mem-preset="clean_fresh" ${curMode === "resume" ? "disabled" : ""} title="显式传空历史来源 (memory.sources=[]) 并隔离旧缓存，绝不抓取全局最新">干净新开</button>
+        <button type="button" class="ln-mini-btn" data-ln-mem-preset="reset_mem">恢复记忆默认</button>
+      </div>
+      <span class="t-dim">仅同题显式来源 · 禁止跨题与隐式抓全局最新</span>
+    </div>`;
+
   return `
     <section class="plate ln-sp-panel">
       <div class="ln-panel-head">
         <div class="ln-panel-title-wrap">
-          <h3 class="ln-panel-title">起点与历史继承</h3>
-          <span class="ln-sub mono">${escapeHtml(purityMeta.detail || "选择启动方式、初始代码与要带入的历史经验")}</span>
+          <h3 class="ln-panel-title">记忆与上下文管理</h3>
+          <span class="ln-sub mono">${escapeHtml(purityMeta.detail || "统一管理开局继承、轮内上下文与轮后收尾")}</span>
         </div>
         <div class="ln-startmode-right mono">
           <span class="t-dim">当前纯净度：</span>
@@ -2069,6 +2769,7 @@ export function renderStartpointPanel(st, target) {
       </div>
       ${invalidSeedBanner}
       ${renderStartpointModeCards(st, target, curMode)}
+      ${presetBarHtml}
       ${bodyHtml}
       ${renderStartpointPreview(st, target, curMode, sp)}
     </section>`;
@@ -2248,6 +2949,34 @@ function renderPreflightSection(st) {
           </h3>
           <div class="ln-sub mono">${failCnt ? "预检未通过，以下配置未获准。 " : "Host 预检权限 · "}${pf.resolved_policy ? escapeHtml(grants) : "Host 未返回有效权限，请检查阻断项"}</div>
           <div class="ln-sub mono">拟加载材料 · ${escapeHtml(mountedFiles.map(m => m.container_path).join(" · ") || "无")}</div>
+          ${
+            pf.pool_routing_summary && Array.isArray(pf.pool_routing_summary.roles) && pf.pool_routing_summary.roles.length
+              ? `<div class="ln-pool-preview mono">
+                  <strong>通道池分流预览</strong> · 个人池留底 ${escapeHtml(String(pf.pool_routing_summary.personal_reserve_credits ?? 8000))} 分（${escapeHtml(String(pf.pool_routing_summary.quota_cache_ttl_sec ?? 60))}s 缓存）<br/>
+                  ${pf.pool_routing_summary.roles
+                    .map((r) => {
+                      const legsTxt = (r.legs || []).map((l) => `${l.pool}:${l.upstream_model}`).join(" → ");
+                      return `${escapeHtml(r.role_label || r.role)}：<code>${escapeHtml(r.route_mode)}</code> [${escapeHtml(legsTxt)}]`;
+                    })
+                    .join(" &nbsp;|&nbsp; ")}
+                </div>`
+              : ""
+          }
+          ${
+            pf.memory_summary
+              ? `<div class="ln-sub mono">
+                  记忆决议 · 来源 ${escapeHtml(String((pf.memory_summary.sources || []).length))} 项 · 交付 ${escapeHtml((pf.memory_summary.delivery && pf.memory_summary.delivery.reason) || "-")}
+                  ${pf.memory_summary.merged_tree && pf.memory_summary.merged_tree.enabled ? ` · 合并树 ${escapeHtml(String(pf.memory_summary.merged_tree.source_count))} 源 (${escapeHtml(String(pf.memory_summary.merged_tree.mode || "single"))}${pf.memory_summary.merged_tree.volume_count ? `, ${pf.memory_summary.merged_tree.volume_count}分卷` : ""})` : ""}
+                </div>`
+              : ""
+          }
+          ${
+            pf.context
+              ? `<div class="ln-sub mono">
+                  轮内上下文 · 压缩 ${pf.context.auto_compact ? "开" : "关"} · 定时 ${pf.context.reset_interval_sec ? `${Math.round(pf.context.reset_interval_sec / 60)}m` : "关"} · Token ${pf.context.reset_context_tokens || "关"} · 手动清空 ${pf.can_context_reset ? "支持" : "旧版未支持"} · 轮后执行方 ${escapeHtml(pf.post_run_executor || "board_exec_stop_post_hook")}
+                </div>`
+              : ""
+          }
           <div class="ln-sub mono">
             计划 ID <code>${escapeHtml(pf.plan_id || "")}</code> · 指纹 <code>${escapeHtml(pf.plan_hash || "")}</code> · 停止语义 <strong>${escapeHtml(pf.stop_mode_label || "")}</strong>（<code>${escapeHtml(pf.stop_signal || "")}</code>）
           </div>
@@ -2426,10 +3155,10 @@ function renderConsoleSection(st, nowEpoch) {
 
       <div class="ln-console-grid">
         <div class="ln-console-col">
-          <h4 class="ln-col-title mono">实盘 Gen 2 运行列表 (${escapeHtml(String(runs.length))})</h4>
+          <h4 class="ln-col-title mono">实盘 Ouroboros 运行列表 (${escapeHtml(String(runs.length))})</h4>
           ${
             !runs.length
-              ? `<div class="ln-empty mono">暂未发现实盘 Gen 2 运行记录。</div>`
+              ? `<div class="ln-empty mono">暂未发现实盘 Ouroboros 运行记录。</div>`
               : `<div class="ln-run-list">
                   ${runs
                     .slice(0, 18)
@@ -2443,6 +3172,8 @@ function renderConsoleSection(st, nowEpoch) {
                             ${experimentLink(r, r.line)}
                             <span class="ln-badge is-def mono">${escapeHtml(r.line || "")}</span>
                             ${r.managed ? `<span class="ln-badge is-ok mono">面板托管</span>` : `<span class="ln-badge is-def mono">外部启动</span>`}
+                            ${r.context_status ? `<span class="ln-badge ${r.context_status.state === "pending" || r.context_status.state === "switching" ? "is-warn" : "is-def"} mono" title="state=${escapeHtml(r.context_status.state || "idle")}">第 ${escapeHtml(String(r.context_status.generation || 0))} 代 · ${escapeHtml(fmtContextStateLabel(r.context_status.state || "idle"))}${r.context_status.tokens != null ? ` · ${escapeHtml(String(r.context_status.tokens))} tok` : ""}</span>` : ""}
+                            ${r.context_status && r.context_status.blocked_reason ? `<span class="ln-badge is-warn mono" title="换代等待原因">阻塞:${escapeHtml(r.context_status.blocked_reason)}</span>` : ""}
                             ${r.worker ? `<span class="mono t-dim">${escapeHtml(r.worker)}</span>` : ""}
                             ${typeof r.dev_score === "number" ? `<span class="mono">DEV ${escapeHtml(fmtScore(r.dev_score))}</span>` : ""}
                             ${isLive && typeof r.remaining_sec === "number" ? `<span class="mono t-dim">剩 ${escapeHtml(fmtDuration(r.remaining_sec))}</span>` : ""}
@@ -2453,6 +3184,13 @@ function renderConsoleSection(st, nowEpoch) {
                               r.can_note
                                 ? `<button type="button" class="ln-mini-btn is-primary" data-ln-open-note="${escapeHtml(r.run_id)}">发便签</button>`
                                 : ""
+                            }
+                            ${
+                              r.can_context_reset
+                                ? `<button type="button" class="ln-mini-btn ${r.context_status && r.context_status.state === "pending" ? "is-warn" : ""}" data-ln-open-ctx-reset="${escapeHtml(r.run_id)}">${r.context_status && r.context_status.state === "pending" ? "撤回/查看清空" : "清空对话"}</button>`
+                                : isLive
+                                  ? `<button type="button" class="ln-mini-btn" disabled title="${escapeHtml(r.context_reset_disabled_reason || "旧轮不支持清空对话")}">清空对话(不支持)</button>`
+                                  : ""
                             }
                             ${
                               r.can_stop
@@ -2569,6 +3307,70 @@ function renderActionModals(st) {
               m.canStop
                 ? `<button type="button" class="ln-btn is-danger" id="btn-ln-stop-confirm" ${m.sending || !m.confirmChecked ? "disabled" : ""}>${m.sending ? "停止中…" : `确认${escapeHtml(m.stopModeLabel || "停止")}`}</button>`
                 : ""
+            }
+          </div>
+        </div>
+      </div>`;
+  } else if (st.contextResetModal) {
+    const m = st.contextResetModal;
+    const sd = m.statusData || {};
+    const curState = String(sd.state || "idle");
+    const isPending = curState === "pending";
+    const isSwitching = curState === "switching";
+    const hist = Array.isArray(sd.history) ? sd.history : [];
+    html += `
+      <div class="hv-modal-backdrop" id="ln-modal-backdrop">
+        <div class="hv-modal ln-modal" role="dialog" aria-label="安全清空对话管理">
+          <div class="hv-modal-head">
+            <h3 class="hv-modal-title">安全清空对话（同容器换代 · 不重启容器）</h3>
+            <button type="button" class="fc-close-btn" id="btn-ln-modal-close">✕</button>
+          </div>
+          <div class="mono" style="margin-bottom:8px;font-size:12px;">
+            <div><strong>Run ID：</strong><code>${escapeHtml(m.runId)}</code></div>
+            <div>
+              <strong>当前代：</strong>第 ${escapeHtml(String(sd.generation ?? 0))} 代
+              · <strong>状态：</strong><span class="ln-badge ${isPending || isSwitching ? "is-warn" : "is-def"}" title="state=${escapeHtml(curState)}">${escapeHtml(fmtContextStateLabel(curState))}</span>
+              ${sd.tokens != null ? ` · <strong>上下文：</strong>${escapeHtml(String(sd.tokens))} tok` : ""}
+            </div>
+            ${sd.session_id ? `<div><strong>当前会话：</strong><code>${escapeHtml(sd.session_id)}</code></div>` : ""}
+            ${sd.request_id ? `<div><strong>请求凭据：</strong><code>${escapeHtml(sd.request_id)}</code></div>` : ""}
+            ${sd.blocked_reason ? `<div style="color:var(--rb-warn,#c97a00);"><strong>当前阻塞原因：</strong>${escapeHtml(sd.blocked_reason)}</div>` : ""}
+            ${Array.isArray(sd.reasons) && sd.reasons.length ? `<div class="t-dim">触发/等待记录：${escapeHtml(sd.reasons.join(" · "))}</div>` : ""}
+          </div>
+          ${
+            !m.canReset
+              ? `<div class="hv-modal-err mono">无法执行清空对话：${escapeHtml(m.disabledReason || "该轮由旧版运行器启动，不支持手动清空对话")}</div>`
+              : `<div class="hv-modal-warn mono">
+                  清空仅在当前工具批次与在途后台/子任务安全落盘后换新对话，<strong>不重启容器</strong>，完整保留工作文件、预算与截止、实验结果、失败记录与在途任务。
+                  ${isSwitching ? "<div style='margin-top:4px;'><strong>已进入 switching 换代阶段，此时不可撤回。</strong></div>" : ""}
+                </div>`
+          }
+          ${
+            hist.length
+              ? `<div class="ln-ctx-history-list mono">
+                  <div class="t-dim"><strong>历史换代凭据（最近 ${escapeHtml(String(hist.length))} 条）</strong></div>
+                  ${hist
+                    .map(
+                      (h) => `
+                    <div class="ln-ctx-history-row">
+                      <span>第 ${escapeHtml(String(h.generation ?? "-"))} 代 · <code>${escapeHtml(String(h.request_id || "-"))}</code></span>
+                      <span title="state=${escapeHtml(String(h.state || "-"))}">${escapeHtml(fmtContextStateLabel(h.state || "-"))} ${h.reason ? `· ${escapeHtml(String(h.reason))}` : ""}</span>
+                    </div>`
+                    )
+                    .join("")}
+                </div>`
+              : ""
+          }
+          ${m.error ? `<div class="hv-modal-err mono">${escapeHtml(m.error)}</div>` : ""}
+          <div class="hv-modal-foot">
+            <button type="button" class="ln-btn" id="btn-ln-modal-cancel">关闭</button>
+            <button type="button" class="ln-btn" id="btn-ln-ctx-reset-refresh" ${m.loading || m.sending ? "disabled" : ""}>${m.loading ? "刷新中…" : "刷新状态"}</button>
+            ${
+              m.canReset && isPending
+                ? `<button type="button" class="ln-btn is-danger" id="btn-ln-ctx-reset-cancel" ${m.sending ? "disabled" : ""}>${m.sending ? "撤回中…" : "撤回清空请求"}</button>`
+                : m.canReset && !isSwitching
+                  ? `<button type="button" class="ln-btn is-primary" id="btn-ln-ctx-reset-request" ${m.sending ? "disabled" : ""}>${m.sending ? "提交中…" : "发起清空对话"}</button>`
+                  : ""
             }
           </div>
         </div>
@@ -2842,6 +3644,105 @@ function bindDelegatedLauncherEvents(container) {
     if (readAlertBtn) {
       const eid = readAlertBtn.getAttribute("data-ln-read-alert");
       if (eid && handlers.markAlertsRead) handlers.markAlertsRead({ event_ids: [eid] });
+      return;
+    }
+
+    // #357 Memory presets, handoff one-click, reorder, clear, and zone toggles
+    const memPresetBtn = t.closest("[data-ln-mem-preset]");
+    if (memPresetBtn && target) {
+      if (memPresetBtn.disabled) return;
+      const pname = memPresetBtn.getAttribute("data-ln-mem-preset");
+      const ok = Boolean(pname && applyMemoryPreset(st, target, pname));
+      if (ok) {
+        st.preflight = null;
+        st.preflightNotice = null;
+        st.allowWarnings = false;
+        st.formSeq = (st.formSeq || 0) + 1;
+      }
+      handlers.rerender();
+      if (!ok && st.memSourceHint) {
+        const hintEl = container.querySelector("#ln-mem-source-hint, .ln-mem-src-list");
+        if (hintEl && typeof hintEl.scrollIntoView === "function") {
+          hintEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }
+      return;
+    }
+
+    const applyHandoffBtn = t.closest("[data-ln-apply-handoff]");
+    if (applyHandoffBtn && target) {
+      const sid = applyHandoffBtn.getAttribute("data-ln-apply-handoff");
+      const sp = getSelectedStartpoint(st, target);
+      const spId = (sp && sp.id) || "";
+      const src = (target.memory_sources || []).find((s) => s.source_id === sid);
+      if (src) {
+        const avail = getSourcePartAvailability(src, spId);
+        const parts = MEMORY_PART_META.map((m) => m.key).filter((k) => avail[k] && avail[k].ok);
+        const cur = getSelectedMemorySources(st, target).filter((x) => x.source_id !== sid);
+        cur.push({ source_id: sid, parts });
+        setMemorySourcesExplicit(st, target, cur);
+        st.preflight = null;
+        st.allowWarnings = false;
+        st.formSeq = (st.formSeq || 0) + 1;
+        st.toast = { kind: "ok", text: `已一键带入配套交接包来源 ${sid}（${parts.join(" / ")}）。` };
+        handlers.rerender();
+      }
+      return;
+    }
+
+    const memMoveBtn = t.closest("[data-ln-mem-move]");
+    if (memMoveBtn && target) {
+      const raw = memMoveBtn.getAttribute("data-ln-mem-move") || "";
+      const lastColon = raw.lastIndexOf(":");
+      const sid = raw.slice(0, lastColon);
+      const dir = Number(raw.slice(lastColon + 1));
+      const cur = [...getSelectedMemorySources(st, target)];
+      const idx = cur.findIndex((x) => x.source_id === sid);
+      const nextIdx = idx + dir;
+      if (idx !== -1 && nextIdx >= 0 && nextIdx < cur.length) {
+        const tmp = cur[idx];
+        cur[idx] = cur[nextIdx];
+        cur[nextIdx] = tmp;
+        setMemorySourcesExplicit(st, target, cur);
+        st.preflight = null;
+        st.allowWarnings = false;
+        st.formSeq = (st.formSeq || 0) + 1;
+        handlers.rerender();
+      }
+      return;
+    }
+
+    if (t.closest("#btn-ln-mem-clear-sources") && target) {
+      setMemorySourcesExplicit(st, target, []);
+      if ((target.supported_params || []).includes("memory_delivery_mode")) {
+        st.overrides.memory_delivery_mode = "manual";
+        st.values.memory_delivery_mode = "manual";
+      }
+      if ((target.supported_params || []).includes("tree_enabled") && !(target.capabilities || {}).tree_locked) {
+        st.overrides.tree_enabled = false;
+        st.values.tree_enabled = false;
+      }
+      st.preflight = null;
+      st.allowWarnings = false;
+      st.formSeq = (st.formSeq || 0) + 1;
+      st.toast = { kind: "ok", text: "已清空已选历史来源（显式传空 memory.sources=[]，不回退隐式抓取）。" };
+      handlers.rerender();
+      return;
+    }
+
+    if (t.closest("#btn-ln-mem-toggle-adv")) {
+      st.memAdvOpen = !st.memAdvOpen;
+      handlers.rerender();
+      return;
+    }
+    if (t.closest("#btn-ln-toggle-ctx-zone")) {
+      st.ctxPanelOpen = !st.ctxPanelOpen;
+      handlers.rerender();
+      return;
+    }
+    if (t.closest("#btn-ln-toggle-legacy-single")) {
+      st.legacySingleOpen = !st.legacySingleOpen;
+      handlers.rerender();
       return;
     }
 
@@ -3122,7 +4023,9 @@ function bindDelegatedLauncherEvents(container) {
             default: (target.defaults && target.defaults.dev_brief_id) || "none",
           }) || "none"
         );
-        handlers.openLauncherBundle({
+        const selMem = getSelectedMemorySources(st, target);
+        const memDMode = String(getEffectiveValue(st, target, { key: "memory_delivery_mode", default: "manual" }) || "manual");
+        const bundlePayload = {
           target_id: target.id,
           startpoint_id: startpointId,
           default_skills: defaultSkills,
@@ -3130,7 +4033,11 @@ function bindDelegatedLauncherEvents(container) {
           tree_source_id: getEffectiveValue(st, target, {key:"tree_source_id"}),
           isolate_cache: getEffectiveValue(st, target, {key:"isolate_cache"}),
           dev_brief_id: devBriefId,
-        });
+        };
+        if (selMem.length || memDMode === "best_selected") {
+          bundlePayload.memory = { sources: selMem, delivery_mode: memDMode };
+        }
+        handlers.openLauncherBundle(bundlePayload);
       }
       return;
     }
@@ -3183,6 +4090,17 @@ function bindDelegatedLauncherEvents(container) {
       return;
     }
 
+    const openCtxResetBtn = t.closest("[data-ln-open-ctx-reset]");
+    if (openCtxResetBtn) {
+      const rid = openCtxResetBtn.getAttribute("data-ln-open-ctx-reset");
+      if (rid) {
+        st.contextResetModal = buildContextResetModalState(st, rid);
+        handlers.rerender();
+        if (handlers.refreshContextResetStatus) handlers.refreshContextResetStatus(rid);
+      }
+      return;
+    }
+
     const openStopBtn = t.closest("[data-ln-open-stop]");
     if (openStopBtn) {
       const rid = openStopBtn.getAttribute("data-ln-open-stop");
@@ -3227,14 +4145,35 @@ function bindDelegatedLauncherEvents(container) {
       if (
         (st.noteModal && st.noteModal.sending) ||
         (st.stopModal && st.stopModal.sending) ||
+        (st.contextResetModal && st.contextResetModal.sending) ||
         (st.mainAckModal && st.mainAckModal.sending)
       ) {
         return;
       }
       st.noteModal = null;
       st.stopModal = null;
+      st.contextResetModal = null;
       st.mainAckModal = null;
       handlers.rerender();
+      return;
+    }
+    if (t.closest("#btn-ln-ctx-reset-refresh")) {
+      if (st.contextResetModal && !st.contextResetModal.loading && handlers.refreshContextResetStatus) {
+        handlers.refreshContextResetStatus(st.contextResetModal.runId);
+      }
+      return;
+    }
+    if (t.closest("#btn-ln-ctx-reset-request")) {
+      if (st.contextResetModal && st.contextResetModal.canReset && !st.contextResetModal.sending && handlers.requestContextReset) {
+        handlers.requestContextReset(st.contextResetModal.runId);
+      }
+      return;
+    }
+    if (t.closest("#btn-ln-ctx-reset-cancel")) {
+      if (st.contextResetModal && !st.contextResetModal.sending && handlers.cancelContextReset) {
+        const reqId = (st.contextResetModal.statusData && st.contextResetModal.statusData.request_id) || null;
+        handlers.cancelContextReset(st.contextResetModal.runId, reqId);
+      }
       return;
     }
     if (t.closest("#btn-ln-note-send")) {
@@ -3270,6 +4209,90 @@ function bindDelegatedLauncherEvents(container) {
     const target = getTarget(st);
     const t = e.target;
     if (!(t instanceof Element)) return;
+
+    // #357 Global memory part checkbox toggle
+    if (t.matches("[data-ln-mem-global]") && target) {
+      const part = t.getAttribute("data-ln-mem-global");
+      if (!part) return;
+      st.memPartGlobals = { ...(st.memPartGlobals || {}), [part]: Boolean(t.checked) };
+      const sp = getSelectedStartpoint(st, target);
+      const spId = (sp && sp.id) || "";
+      const srcById = new Map((target.memory_sources || []).map((s) => [s.source_id, s]));
+      const cur = getSelectedMemorySources(st, target);
+      if (cur.length) {
+        const next = [];
+        for (const item of cur) {
+          const src = srcById.get(item.source_id);
+          const avail = getSourcePartAvailability(src, spId);
+          const setP = new Set(item.parts || []);
+          if (t.checked) {
+            if (avail[part] && avail[part].ok) setP.add(part);
+          } else {
+            setP.delete(part);
+          }
+          if (setP.size) next.push({ source_id: item.source_id, parts: MEMORY_PART_META.map((m) => m.key).filter((k) => setP.has(k)) });
+        }
+        setMemorySourcesExplicit(st, target, next);
+      }
+      st.preflight = null;
+      st.allowWarnings = false;
+      st.formSeq = (st.formSeq || 0) + 1;
+      handlers.rerender();
+      return;
+    }
+
+    // #357 Toggle one history source in multi-source list
+    if (t.matches("[data-ln-mem-toggle-src]") && target) {
+      const sid = t.getAttribute("data-ln-mem-toggle-src");
+      if (!sid) return;
+      const sp = getSelectedStartpoint(st, target);
+      const spId = (sp && sp.id) || "";
+      const src = (target.memory_sources || []).find((s) => s.source_id === sid);
+      const cur = [...getSelectedMemorySources(st, target)];
+      if (t.checked && src) {
+        const avail = getSourcePartAvailability(src, spId);
+        const globals = st.memPartGlobals || { delivery: true, brief: true, tree: true, materials: true, skills: true };
+        let parts = MEMORY_PART_META.map((m) => m.key).filter((k) => globals[k] && avail[k] && avail[k].ok);
+        if (!parts.length) {
+          parts = MEMORY_PART_META.map((m) => m.key).filter((k) => avail[k] && avail[k].ok);
+        }
+        if (parts.length && !cur.some((x) => x.source_id === sid)) {
+          cur.push({ source_id: sid, parts });
+        }
+      } else {
+        const idx = cur.findIndex((x) => x.source_id === sid);
+        if (idx !== -1) cur.splice(idx, 1);
+      }
+      setMemorySourcesExplicit(st, target, cur);
+      st.preflight = null;
+      st.allowWarnings = false;
+      st.formSeq = (st.formSeq || 0) + 1;
+      handlers.rerender();
+      return;
+    }
+
+    // #357 Toggle per-source exception part checkbox
+    if (t.matches("[data-ln-mem-part]") && target) {
+      const raw = t.getAttribute("data-ln-mem-part") || "";
+      const lastColon = raw.lastIndexOf(":");
+      const sid = raw.slice(0, lastColon);
+      const part = raw.slice(lastColon + 1);
+      const cur = getSelectedMemorySources(st, target).map((x) => ({ source_id: x.source_id, parts: [...(x.parts || [])] }));
+      const found = cur.find((x) => x.source_id === sid);
+      if (found) {
+        const setP = new Set(found.parts);
+        if (t.checked) setP.add(part);
+        else setP.delete(part);
+        found.parts = MEMORY_PART_META.map((m) => m.key).filter((k) => setP.has(k));
+        const cleaned = cur.filter((x) => x.parts.length > 0);
+        setMemorySourcesExplicit(st, target, cleaned);
+        st.preflight = null;
+        st.allowWarnings = false;
+        st.formSeq = (st.formSeq || 0) + 1;
+        handlers.rerender();
+      }
+      return;
+    }
 
     // Dynamic GPU borrow allow_idle_serving toggle in GPU panel
     if (t.matches("[data-ln-borrow-idle]") && target) {
@@ -3458,6 +4481,25 @@ function bindDelegatedLauncherEvents(container) {
           if (selectedBrief?.task_id && selectedBrief.task_id !== sp.id) {
             st.overrides.dev_brief_id = st.values.dev_brief_id = "none";
             st.toast = {kind:"warn", text:"已移除仅适用于原起点的交接包，请重新选择材料。"};
+          }
+          // Re-filter selected multi-source parts against new startpoint compatibility (no cross-ruler/stale handoff!)
+          const curMem = getSelectedMemorySources(st, target);
+          if (curMem.length) {
+            const srcById = new Map((target.memory_sources || []).map((s) => [s.source_id, s]));
+            const nextMem = [];
+            let droppedAny = false;
+            for (const item of curMem) {
+              const srcObj = srcById.get(item.source_id);
+              if (!srcObj) { droppedAny = true; continue; }
+              const avail = getSourcePartAvailability(srcObj, sp.id);
+              const kept = (item.parts || []).filter((p) => avail[p] && avail[p].ok);
+              if (kept.length !== (item.parts || []).length) droppedAny = true;
+              if (kept.length) nextMem.push({ source_id: item.source_id, parts: kept });
+            }
+            if (droppedAny) {
+              setMemorySourcesExplicit(st, target, nextMem);
+              st.toast = { kind: "warn", text: "切换起点后已自动移除与新评测口径或起点不兼容的记忆分项。" };
+            }
           }
           for (const k of ["model", "subagent_model", "l1_search_enabled", "search_profile"]) {
             if (!(k in st.overrides)) st.values[k] = getDefaultValue(st, target, {key:k});

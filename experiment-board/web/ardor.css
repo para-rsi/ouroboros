@@ -1,0 +1,158 @@
+/* ══════════════════════════════════════════════════════════════════════════
+   11 · Ardor 亮色（对齐 RD Cockpit「纯 Ardor」主题）
+   ──────────────────────────────────────────────────────────────────────────
+   纯白浮层 + 黑药丸选中态 + 赭橙强调 + 珍珠母贝柔光边。
+   只覆盖 token 与少量骨架；不改任何数据/交互，其它 11 套皮肤不受影响。
+   ══════════════════════════════════════════════════════════════════════════ */
+
+:root[data-theme="ardor"] {
+  color-scheme: light;
+
+  /* 画布与浮层 */
+  --rb-bg: #f6f6f5;
+  --rb-bg-mesh:
+    radial-gradient(120% 30% at 10% -8%, rgba(195, 222, 252, 0.52) 0%, rgba(195, 222, 252, 0) 62%),
+    radial-gradient(95% 26% at 92% 2%, rgba(224, 200, 251, 0.40) 0%, rgba(224, 200, 251, 0) 64%),
+    radial-gradient(110% 26% at 18% 104%, rgba(253, 228, 180, 0.46) 0%, rgba(253, 228, 180, 0) 62%),
+    radial-gradient(115% 28% at 88% 102%, rgba(252, 201, 225, 0.40) 0%, rgba(252, 201, 225, 0) 64%);
+  --rb-grid-overlay: none;
+  --rb-grid-size: 100% 100%;
+  --rb-card: #ffffff;
+  --rb-card-solid: #ffffff;
+  --rb-glass: rgba(255, 255, 255, 0.88);
+
+  /* 墨色 */
+  --rb-fg-1: #111111;
+  --rb-fg: #111111;
+  --rb-fg-2: #3a3a36;
+  --rb-fg-3: #5c5c57;
+  --rb-ink-rule: #111111;
+
+  /* 线与面 */
+  --rb-line: rgba(17, 17, 17, 0.10);
+  --rb-line-strong: rgba(17, 17, 17, 0.18);
+  --rb-sunken: #f2f2f0;
+  --rb-track: #e9e9e5;
+  --rb-hover: rgba(17, 17, 17, 0.045);
+  --rb-specular: none;
+  --rb-shadow-plate: 0 2px 12px rgba(17, 17, 17, 0.045);
+  --rb-shadow-hover: 0 6px 20px rgba(17, 17, 17, 0.075);
+
+  /* 强调：赭红主色 + 亮橙高光 */
+  --rb-accent: #b8390a;
+  --rb-accent-2: #e85a24;
+  --rb-accent-soft: rgba(184, 57, 10, 0.10);
+  --rb-hot: #b8390a;
+
+  /* 状态色（Cockpit 低噪高对比，均 >= 4.5:1） */
+  --rb-ok: #0e5932;
+  --rb-ok-bright: #0e5932;
+  --rb-ok-soft: rgba(14, 89, 50, 0.10);
+  --rb-warn: #8c340b;
+  --rb-warn-bright: #8c340b;
+  --rb-warn-soft: rgba(140, 52, 11, 0.12);
+  --rb-crit: #9e1c1c;
+  --rb-crit-bright: #9e1c1c;
+  --rb-crit-soft: rgba(158, 28, 28, 0.12);
+  --rb-pub: #3a3a36;
+  --rb-pub-soft: rgba(58, 58, 54, 0.10);
+
+  /* 指示灯 */
+  --rb-led-compute: #0e5932;
+  --rb-led-parked: #8c340b;
+  --rb-led-idle: #e9e9e5;
+
+  /* 反色终端块 */
+  --rb-term-bg: #0d0d0d;
+  --rb-term-head: #1c1c20;
+  --rb-term-fg: #ffffff;
+  --rb-term-line: rgba(255, 255, 255, 0.12);
+
+  /* 圆角与字体（IBM Plex 已随看板自托管） */
+  --rb-radius: 12px;
+  --rb-radius-sm: 8px;
+  --rb-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --rb-serif: var(--rb-sans);
+  --rb-editorial-font: var(--rb-sans);
+  --rb-font: var(--rb-sans);
+  --rb-heading-font: var(--rb-sans);
+  --rb-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* ── 顶栏：浮层白条 + 发丝线 ───────────────────────────────────────────── */
+:root[data-theme="ardor"] .topbar {
+  background: rgba(255, 255, 255, 0.86);
+  border-bottom-color: rgba(17, 17, 17, 0.07);
+}
+
+/* ── 导航：黑药丸选中态（橙色内唇） ───────────────────────────────────── */
+:root[data-theme="ardor"] .nav-tabs { gap: 4px; }
+
+:root[data-theme="ardor"] .nav-tab {
+  border-radius: 999px;
+  padding: 0 13px;
+  letter-spacing: 0.06em;
+}
+
+:root[data-theme="ardor"] .nav-tab.active {
+  background: #0d0d0d;
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow:
+    inset 0 -1.5px 0 rgba(255, 106, 43, 0.72),
+    0 2px 8px rgba(13, 13, 13, 0.14);
+}
+
+:root[data-theme="ardor"] .nav-tab.active::after { display: none; }
+
+:root[data-theme="ardor"] .nav-more-btn {
+  border-radius: 999px;
+  border-color: rgba(17, 17, 17, 0.12);
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(17, 17, 17, 0.055);
+}
+
+/* ── 皮肤选择器：选中即黑药丸 ─────────────────────────────────────────── */
+:root[data-theme="ardor"] .stylectl button {
+  border-radius: 999px;
+  padding: 3px 9px;
+}
+
+:root[data-theme="ardor"] .stylectl button[aria-pressed="true"] {
+  background: #0d0d0d;
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: inset 0 -1.5px 0 rgba(255, 106, 43, 0.72);
+}
+
+/* ── 卡片：无边框纯白浮层 ─────────────────────────────────────────────── */
+:root[data-theme="ardor"] .track-card,
+:root[data-theme="ardor"] .sum-card {
+  box-shadow: var(--rb-shadow-plate);
+}
+
+:root[data-theme="ardor"] .track-card:hover,
+:root[data-theme="ardor"] .sum-card:hover {
+  box-shadow: var(--rb-shadow-hover);
+}
+
+/* ── 榜单奖牌与奖金徽章 ─────────────────────────────────────────────────── */
+:root[data-theme="ardor"] .sb-award-pill {
+  border-radius: 999px;
+  padding: 0 7px;
+  height: 17px;
+}
+:root[data-theme="ardor"] .sb-award-pill.is-official {
+  color: #9a3412;
+  background: rgba(234, 88, 12, 0.11);
+  box-shadow: inset 0 0 0 1px rgba(184, 57, 10, 0.34);
+}
+:root[data-theme="ardor"] .sb-award-pill.is-none {
+  color: var(--rb-fg-3);
+  background: var(--rb-sunken);
+  box-shadow: inset 0 0 0 1px var(--rb-line);
+}
+:root[data-theme="ardor"] .sb-reward-val {
+  color: var(--rb-fg-1);
+}

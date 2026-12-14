@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gen2-thin"
-version = "0.1.5"
+version = "0.1.7"
 description = "Pure-plumbing Gen 2 Docker, frozen Pi 1.8.0 executor, SQLite WAL budget, ModelRelay, telemetry export, and U-Local base"
 requires-python = ">=3.11"
 dependencies = []
@@ -17,7 +17,7 @@ packages = ["gen2_thin"]
 package-dir = { gen2_thin = "../../integrations/gen2_thin" }
 
 [tool.setuptools.exclude-package-data]
-gen2_thin = ["platform.py", "traffic.py"]
+gen2_thin = ["platform.py"]
 
 [tool.setuptools.package-data]
 gen2_thin = ["pi_extensions/*.ts", "pi_extensions/*.mjs"]

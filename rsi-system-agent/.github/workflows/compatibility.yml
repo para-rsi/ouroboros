@@ -27,10 +27,11 @@ jobs:
       - name: Run Gen 2 packaging and ops smoke tests
         run: |
           python -m pip install pytest
-          PYTHONPATH=.:integrations python -m pytest -q \
+          PYTHONPATH=.:integrations:integrations/kaggle_delivery python -m pytest -q \
             tests/test_gen2_thin_packaging.py \
             tests/test_gen2_ops_help_bridge.py \
-            tests/test_gen2_ops_usage_accounting.py
+            tests/test_gen2_telemetry_export.py \
+            tests/test_gen2_submission_recovery.py
   required:
     name: RSI compatibility
     if: always()

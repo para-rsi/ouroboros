@@ -17,10 +17,15 @@ from integrations.gen2_ops.python_runtime import BASE_VENV_MARKER, PythonRuntime
 from .contracts import local_path
 from .gates import require
 from .gpu_switch import card_inventory
-from .ledger import write_json
 from .namespace_runtime import PORT
 from .presets import GpuPolicy
 from .resources import ResourceLimits, limited_command
+
+
+def _write_json(path: Path, value) -> None:
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + '\n')
+    temp.replace(path)
 
 HERE = Path(__file__).resolve().parent
 GATEWAY_URL = f'http://127.0.0.1:{PORT}'
@@ -210,7 +215,7 @@ class Sandbox:
                 'scratch': '/scratch' if self.scratch else None,
                 'python_env': '/python-env/bin/python' if 'python-env' in self.mounts else None,
                 'contract': self.runtime_contract}
-        write_json(self.home / 'policy/RUNTIME_ENV.json', info)
+        _write_json(self.home / 'policy/RUNTIME_ENV.json', info)
         return prefix, info
 
     def run(self, command, *, timeout: float, input: bytes | None = None, transcript: Path | None = None,

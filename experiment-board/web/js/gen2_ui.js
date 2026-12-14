@@ -151,7 +151,7 @@ export function renderOverviewRunningAiSummaryCard(ovAi, nowEpoch) {
   let bodyHtml = "";
   if (!collapsed) {
     if (loading && !data) {
-      bodyHtml = `<div class="ai-sum-loading mono">正在汇总全部运行中 Gen 2 实验的进展与风险…</div>`;
+      bodyHtml = `<div class="ai-sum-loading mono">正在汇总全部运行中 Ouroboros 实验的进展与风险…</div>`;
     } else if (ovAi.error && !data) {
       bodyHtml = `<div class="ai-sum-err mono">${escapeHtml(aiErrorMessage(ovAi.error))}</div>`;
     } else if (data) {
@@ -310,7 +310,7 @@ export function renderDeliveryGuardStrip(deliveryGuard, mode = "full") {
         : "";
       return `
         <tr class="dg-row ${guardLightCls(it.overall_level)}">
-          <td class="mono"><strong>${escapeHtml(name)}</strong>${it.scope === "gen2_run" ? ` <span class="dg-scope">Gen2</span>` : ""}</td>
+          <td class="mono"><strong>${escapeHtml(name)}</strong>${it.scope === "gen2_run" ? ` <span class="dg-scope">Ouroboros</span>` : ""}</td>
           <td class="mono">${escapeHtml(fmtHoursLeft(it.hours_to_deadline))}</td>
           <td><span class="dg-pill ${guardLightCls(l.hetero.cls)} mono">${escapeHtml(l.hetero.txt)}</span></td>
           <td><span class="dg-pill ${guardLightCls(l.manual.cls)} mono">${escapeHtml(l.manual.txt)}</span></td>
@@ -338,7 +338,7 @@ export function renderDeliveryGuardStrip(deliveryGuard, mode = "full") {
             <table class="dg-table">
               <thead>
                 <tr>
-                  <th>赛题 / Gen 2 运行</th>
+                  <th>赛题 / Ouroboros 运行</th>
                   <th>距截榜</th>
                   <th>异质双选</th>
                   <th>手动勾选</th>
@@ -359,7 +359,7 @@ export function renderDeliveryGuardStrip(deliveryGuard, mode = "full") {
 export function renderGen2RunsSection(
   gen2Runs,
   nowEpoch,
-  { title = "Gen 2 / Pi 1.8.0 实跑直显", maxItems = 12, collapseFinished = false, finishedOpen = false, uiState = null } = {}
+  { title = "Ouroboros / Pi 1.8.0 实跑直显", maxItems = 12, collapseFinished = false, finishedOpen = false, uiState = null } = {}
 ) {
   const allRuns = Array.isArray(gen2Runs) ? gen2Runs : [];
   if (!allRuns.length) return "";
@@ -467,6 +467,9 @@ export function renderGen2RunsSection(
             ? `<button class="bs-btn" type="button" data-launcher-action="note" data-launcher-run="${escapeHtml(r.run_id)}" data-launcher-line="${escapeHtml(runLine)}" data-launcher-comp="${escapeHtml(r.competition || "")}">发便签</button>`
             : "",
           isLive
+            ? `<button class="bs-btn" type="button" data-launcher-action="context_reset" data-launcher-run="${escapeHtml(r.run_id)}" data-launcher-line="${escapeHtml(runLine)}" data-launcher-comp="${escapeHtml(r.competition || "")}" title="查看换代状态或安全清空对话（仅新版托管运行支持）">清空对话</button>`
+            : "",
+          isLive
             ? `<button class="bs-btn is-danger" type="button" data-launcher-action="stop" data-launcher-run="${escapeHtml(r.run_id)}" data-launcher-line="${escapeHtml(runLine)}" data-launcher-comp="${escapeHtml(r.competition || "")}">安全停止</button>`
             : "",
           `<button class="bs-btn" type="button" data-launcher-action="${r.phase !== "sealed" && !isLive ? "resume" : "fresh"}" data-launcher-run="${escapeHtml(r.run_id)}" data-launcher-line="${escapeHtml(runLine)}" data-launcher-comp="${escapeHtml(r.competition || "")}">续跑/新开</button>`,
@@ -509,6 +512,58 @@ export function renderGen2RunsSection(
             ${isNum(cost.requests) ? `<span>${escapeHtml(fmtCount(cost.requests))} req</span>` : ""}
             ${tokTotal > 0 ? `<span>${escapeHtml(fmtTokens(tokTotal))} tok</span>` : ""}
           </div>
+          ${(() => {
+            const pr = r.pool_routing && typeof r.pool_routing === "object" ? r.pool_routing : null;
+            const prs = r.pool_routing_stats && typeof r.pool_routing_stats === "object" ? r.pool_routing_stats : null;
+            if (!pr && !prs) return "";
+            const chips = [];
+            if (pr) {
+              const res = pr.personal_reserve_credits ?? 8000;
+              const roles = pr.roles || {};
+              const subM = roles.subagent && roles.subagent.route_mode ? `副手:${roles.subagent.route_mode}` : "";
+              const vjM = roles.visual_judge && roles.visual_judge.route_mode ? `裁判:${roles.visual_judge.route_mode}` : "";
+              const modeDesc = [subM, vjM].filter(Boolean).join(" · ") || "pool_routing";
+              chips.push(`<span class="g2-pool-badge">分流 ${escapeHtml(modeDesc)} · 留底 ${escapeHtml(String(res))}</span>`);
+            }
+            if (prs) {
+              const bpObj = prs.by_pool && typeof prs.by_pool === "object" ? prs.by_pool : null;
+              const cbpObj = prs.calls_by_pool && typeof prs.calls_by_pool === "object" ? prs.calls_by_pool : {};
+              const poolCount = (pid) => {
+                if (bpObj && bpObj[pid] && typeof bpObj[pid] === "object" && bpObj[pid].requests !== undefined) {
+                  return Number(bpObj[pid].requests || 0);
+                }
+                return Number(cbpObj[pid] || 0);
+              };
+              const pBits = [];
+              const cntA = poolCount("personal");
+              const cntB = poolCount("rsi_api");
+              const cntC = poolCount("subscription");
+              if (cntA > 0) pBits.push(`A:${cntA}`);
+              if (cntB > 0) pBits.push(`B:${cntB}`);
+              if (cntC > 0) pBits.push(`C:${cntC}`);
+              if (pBits.length) {
+                chips.push(`<span class="g2-pool-badge">通道 ${escapeHtml(pBits.join(" / "))}</span>`);
+              }
+              let fbCnt = Number(prs.fallbacks ?? prs.total_fallbacks ?? 0);
+              let lastReason = prs.last_fallback_reason || "";
+              if (prs.by_role && typeof prs.by_role === "object") {
+                let roleFbSum = 0;
+                for (const rdoc of Object.values(prs.by_role)) {
+                  if (!rdoc || typeof rdoc !== "object") continue;
+                  roleFbSum += Number(rdoc.fallbacks || 0);
+                  if (!lastReason && rdoc.last_fallback_reason) lastReason = String(rdoc.last_fallback_reason);
+                }
+                if (prs.fallbacks === undefined && prs.total_fallbacks === undefined) {
+                  fbCnt = roleFbSum;
+                }
+              }
+              if (fbCnt > 0) {
+                const reason = lastReason ? ` (${lastReason})` : "";
+                chips.push(`<span class="g2-pool-badge is-fallback">回退 ×${escapeHtml(String(fbCnt))}${escapeHtml(reason)}</span>`);
+              }
+            }
+            return chips.length ? `<div class="g2-pool-row mono">${chips.join("")}</div>` : "";
+          })()}
         </div>
 
         ${riskBadges ? `<div class="g2-risk-row">${riskBadges}</div>` : ""}
@@ -547,7 +602,7 @@ export function renderGen2RunsSection(
     ? `
       <div class="hv-pending-wrap" style="margin-top:${liveList.length ? "8px" : "0"};border:1px solid var(--rb-line, #262626);">
         <button class="hv-pending-bar" type="button" id="btn-toggle-gen2-finished" aria-expanded="${finishedOpen ? "true" : "false"}">
-          <span class="mono">已结束 Gen 2 实跑 · ${finishedList.length} 条（已完成 ${doneCnt}${errCnt ? ` · 异常/中断 ${errCnt}` : ""}，点击${finishedOpen ? "收起" : "查看"}）</span>
+          <span class="mono">已结束 Ouroboros 实跑 · ${finishedList.length} 条（已完成 ${doneCnt}${errCnt ? ` · 异常/中断 ${errCnt}` : ""}，点击${finishedOpen ? "收起" : "查看"}）</span>
           <span class="mono">${finishedOpen ? "▲" : "▼"}</span>
         </button>
         ${finishedOpen ? `<div class="g2-list" style="padding:8px;">${finishedList.map(renderCard).join("")}</div>` : ""}
@@ -701,7 +756,7 @@ export function renderDarvinLineView(darvinData, gen2Runs, uiState, nowEpoch) {
       </div>
       <div class="bs-grid">${parts.join("") || '<div class="empty-box">暂未发现 Darvin 榜单配置</div>'}</div>
     </section>
-    ${gen2Runs && gen2Runs.length ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Darvin 线 Gen 2 实跑", uiState }) : ""}
+    ${gen2Runs && gen2Runs.length ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Darvin 线 Ouroboros 实跑", uiState }) : ""}
     ${
       evCards
         ? `
@@ -788,7 +843,7 @@ export function renderRsiResearchLineView(rsiData, gen2Runs, nowEpoch, uiState =
       <div class="g2-list">${campCards || '<div class="empty-box">暂未扫描到 /mnt/zt/disk4/rsi-research 战役</div>'}</div>
     </section>
     ${baselineRows}
-    ${gen2Runs && gen2Runs.length ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Gen 2 / Pi 1.8.0 实跑轨迹", uiState }) : ""}`;
+    ${gen2Runs && gen2Runs.length ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Ouroboros / Pi 1.8.0 实跑轨迹", uiState }) : ""}`;
 }
 
 export function renderNotesDrawer(container, notesState, handlers) {

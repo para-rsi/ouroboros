@@ -20,6 +20,18 @@ from ._relay_support import StreamUsage, cancel_on_disconnect
 
 from .boundary import atomic_line
 from .model_budget import OUTPUT_FIELDS, Pricing, RelayError, RequestBudget, default_accepted_upstream_models
+from .quota_routing import (
+    DEFAULT_PERSONAL_HYSTERESIS_CREDITS,
+    DEFAULT_PERSONAL_RESERVE_CREDITS,
+    DEFAULT_QUOTA_CACHE_TTL_SEC,
+    POOL_PERSONAL,
+    POOL_RSI_API,
+    POOL_SERVICE_LABELS,
+    POOL_SUBSCRIPTION,
+    PhanthyQuotaCache,
+    is_failover_trigger,
+    sanitize_cross_pool_responses_body,
+)
 from .telemetry_export import PiTelemetryExporter
 
 MAX_ROUTE_PREFIX = 1024 * 1024
@@ -36,6 +48,7 @@ _NON_RETRYABLE_ERROR_CODES = frozenset({
     "alt_worker_endpoint_forbidden",
     "alt_worker_quota_low",
     "alt_worker_insufficient_credits",
+    "personal_quota_low",
     "subagent_fallback_quota_low",
     "subagent_fallback_insufficient_credits",
     "subagent_fallback_unauthorized",
@@ -464,6 +477,20 @@ def _rewrite_request_model_body(body: bytes, target_model: str) -> bytes:
 
 
 @dataclass(frozen=True)
+class PoolLeg:
+    """One concrete upstream leg in an ordered multi-pool route chain."""
+    pool: str
+    transport: object
+    upstream_model: str | None = None
+    pricing: Pricing | None = None
+    account: str | None = None
+    endpoint: str | None = None
+    service_label: str | None = None
+    is_subscription: bool = False
+    max_concurrent_calls: int | None = None
+
+
+@dataclass(frozen=True)
 class GatewayAuthFallback:
     """Independent authorized fallback gateway route activated strictly on pre-output primary 401."""
     transport: object
@@ -480,8 +507,8 @@ class GatewayAuthFallback:
 
 @dataclass(frozen=True)
 class ModelGatewayRoute:
-    """Explicit gateway upstream route for a specific requested model ID."""
-    transport: object
+    """Explicit gateway/multi-pool upstream route for a specific requested model ID."""
+    transport: object | None = None
     pricing: Pricing | None = None
     account: str | None = None
     endpoint: str | None = None
@@ -499,6 +526,13 @@ class ModelGatewayRoute:
     service_label: str | None = None
     auth_fallback: GatewayAuthFallback | None = None
     auth_fallback_error: str | None = None
+    role: str | None = None
+    route_mode: str | None = None
+    pool_legs: tuple[PoolLeg, ...] = ()
+    personal_reserve_credits: int | None = None
+    personal_reserve_explicit: bool = True
+    personal_hysteresis_credits: int = DEFAULT_PERSONAL_HYSTERESIS_CREDITS
+    quota_cache: PhanthyQuotaCache | None = None
 
 
 def _extract_alt_session_id(headers) -> str | None:
@@ -520,6 +554,23 @@ def serve(server):
         finally:
             server.shutdown()
             thread.join()
+
+
+def _infer_transport_pool(
+    route_obj: object,
+    *,
+    is_subscription: bool = False,
+    gw_route: ModelGatewayRoute | None = None,
+) -> str:
+    """Infer canonical pool ID (personal / rsi_api / subscription) for legacy or single-leg routes."""
+    if is_subscription or callable(getattr(route_obj, "quota", None)):
+        return POOL_SUBSCRIPTION
+    if gw_route is not None and gw_route.is_alt_worker:
+        return POOL_PERSONAL
+    origin = str(getattr(route_obj, "origin", "") or "").strip().lower()
+    if "127.0.0.1:8789" in origin or "localhost:8789" in origin or "[::1]:8789" in origin:
+        return POOL_PERSONAL
+    return POOL_RSI_API
 
 
 class RelayHandler(BaseHTTPRequestHandler):
@@ -725,6 +776,13 @@ class RelayHandler(BaseHTTPRequestHandler):
         auth_fallback_attempted = False
         auth_fallback_reason: str | None = None
         upstream_service: str | None = None
+        planned_pool: str | None = None
+        upstream_pool: str | None = None
+        upstream_dispatched = False
+        route_role: str | None = None
+        route_mode_label: str | None = None
+        pool_fallback_used = False
+        pool_fallback_reason: str | None = None
         primary_upstream_status: int | None = None
         primary_upstream_error_detail: str | None = None
         try:
@@ -768,8 +826,99 @@ class RelayHandler(BaseHTTPRequestHandler):
                     and endpoint != "/v1/responses"
                 ):
                     raise RelayError("route_mismatch", 409, route_mismatch_reason="endpoint_mismatch")
+            active_pool_legs: tuple[PoolLeg, ...] = ()
+            active_qcache: PhanthyQuotaCache | None = None
+            active_reserve_credits: int | None = None
+            active_reserve_explicit: bool = False
+            active_hysteresis_credits: int = DEFAULT_PERSONAL_HYSTERESIS_CREDITS
+            if gw_route is not None and gw_route.pool_legs:
+                active_pool_legs = gw_route.pool_legs
+                route_role = gw_route.role or ("alt_worker" if gw_route.is_alt_worker else "subagent")
+                route_mode_label = gw_route.route_mode
+                active_qcache = gw_route.quota_cache or self.server.quota_cache
+                if gw_route.personal_reserve_credits is not None:
+                    active_reserve_credits = int(gw_route.personal_reserve_credits)
+                    active_reserve_explicit = bool(gw_route.personal_reserve_explicit)
+                elif gw_route.min_remaining_total_credits is not None:
+                    active_reserve_credits = int(gw_route.min_remaining_total_credits)
+                    active_reserve_explicit = bool(gw_route.personal_reserve_explicit)
+                else:
+                    active_reserve_credits = None
+                    active_reserve_explicit = False
+                active_hysteresis_credits = int(gw_route.personal_hysteresis_credits)
+            elif gw_route is None and self.server.director_pool_legs:
+                active_pool_legs = self.server.director_pool_legs
+                route_role = "director"
+                route_mode_label = self.server.director_route_mode
+                active_qcache = self.server.quota_cache
+                if self.server.director_reserve_credits is not None:
+                    active_reserve_credits = int(self.server.director_reserve_credits)
+                    active_reserve_explicit = bool(self.server.director_reserve_explicit)
+                else:
+                    active_reserve_credits = None
+                    active_reserve_explicit = False
+                active_hysteresis_credits = int(self.server.director_hysteresis_credits)
+
+            sub_job_id = (self.headers.get("X-RSI-Subagent-Job-Id") or "").strip() if self.headers else ""
+            session_pool_key = (
+                f"{route_role or 'route'}:{requested_model or ''}:{sub_job_id or 'main'}"
+            )
+            candidate_legs = list(active_pool_legs)
+            leg_idx = 0
+
+            # Pre-request quota/cooldown selection when pool_legs is configured
+            if candidate_legs:
+                if candidate_legs[0].pool == POOL_PERSONAL and active_qcache is not None:
+                    use_p, skip_reason, _ = active_qcache.should_use_personal(
+                        reserve_credits=active_reserve_credits,
+                        reserve_explicit=active_reserve_explicit,
+                        hysteresis_credits=active_hysteresis_credits,
+                        route_key=f"{route_role}:{requested_model or ''}",
+                        has_backup=(len(candidate_legs) > 1),
+                    )
+                    if not use_p:
+                        if len(candidate_legs) > 1:
+                            leg_idx = 1
+                            pool_fallback_used = True
+                            pool_fallback_reason = skip_reason
+                        else:
+                            is_quota = bool(skip_reason and (skip_reason.startswith("quota_") or "402" in skip_reason))
+                            if is_quota:
+                                code = "alt_worker_quota_low" if (gw_route and gw_route.is_alt_worker) else "personal_quota_low"
+                                raise RelayError(code, 402, terminal=False)
+                            code = "alt_worker_unavailable" if (gw_route and gw_route.is_alt_worker) else "upstream_disconnected"
+                            raise RelayError(code, 503, terminal=False)
+                while leg_idx < len(candidate_legs) and candidate_legs[leg_idx].pool == POOL_SUBSCRIPTION:
+                    sub_q = candidate_legs[leg_idx].transport.quota()
+                    if not sub_q.get("low"):
+                        break
+                    if leg_idx + 1 < len(candidate_legs):
+                        leg_idx += 1
+                        pool_fallback_used = True
+                        pool_fallback_reason = pool_fallback_reason or "subscription_quota_low"
+                    elif route_role == "director" and self.server.fallback is not None:
+                        fb_pool = _infer_transport_pool(self.server.fallback)
+                        candidate_legs.append(
+                            PoolLeg(
+                                pool=fb_pool,
+                                transport=self.server.fallback,
+                                upstream_model=self.server.budget.pricing.model,
+                                pricing=self.server.budget.pricing,
+                                account=self.server.budget.fallback_account,
+                                endpoint=self.server.endpoint,
+                                service_label=POOL_SERVICE_LABELS.get(fb_pool),
+                                is_subscription=False,
+                            )
+                        )
+                        leg_idx += 1
+                        pool_fallback_used = True
+                        pool_fallback_reason = pool_fallback_reason or "subscription_quota_low"
+                    else:
+                        raise RelayError("subscription_quota_paused", 429, terminal=False)
+
             if (
-                gw_route is not None
+                not candidate_legs
+                and gw_route is not None
                 and not gw_route.is_alt_worker
                 and gw_route.auth_fallback is not None
                 and requested_model
@@ -784,13 +933,53 @@ class RelayHandler(BaseHTTPRequestHandler):
                 attempts += 1
                 upstream_status = None
                 upstream_error_detail = None
-                effective_non_terminal = non_terminal_route or using_auth_fallback
+                upstream_dispatched = False
+                upstream_pool = None
+                planned_pool = None
+                cur_leg: PoolLeg | None = candidate_legs[leg_idx] if candidate_legs else None
+                has_next_leg = bool(candidate_legs and (leg_idx + 1 < len(candidate_legs)))
+                effective_non_terminal = non_terminal_route or using_auth_fallback or (cur_leg is not None and route_role in ("subagent", "alt_worker"))
                 unavail_code = (
                     "subagent_fallback_unavailable"
                     if using_auth_fallback
                     else ("alt_worker_unavailable" if non_terminal_route else "upstream_disconnected")
                 )
-                if using_auth_fallback:
+                if cur_leg is not None:
+                    route = cur_leg.transport
+                    account = cur_leg.account
+                    subscription = bool(cur_leg.is_subscription or cur_leg.pool == POOL_SUBSCRIPTION)
+                    pricing = cur_leg.pricing
+                    route_endpoint = cur_leg.endpoint or (gw_route.endpoint if gw_route else self.server.endpoint)
+                    used_subscription = subscription
+                    planned_pool = cur_leg.pool
+                    upstream_service = cur_leg.service_label or POOL_SERVICE_LABELS.get(cur_leg.pool)
+                    route_key = f"pool:{route_role or 'route'}:{cur_leg.pool}:{requested_model or ''}"
+                    if (route_endpoint and endpoint != route_endpoint) or (subscription and endpoint != "/v1/responses"):
+                        raise RelayError("route_mismatch", 409, terminal=not effective_non_terminal, route_mismatch_reason="endpoint_mismatch")
+                    prev_pool = self.server.last_session_pool(session_pool_key)
+                    strip_enc = (endpoint == "/v1/responses") and (
+                        leg_idx > 0 or (prev_pool is not None and prev_pool != cur_leg.pool)
+                    )
+                    try:
+                        req_body = sanitize_cross_pool_responses_body(
+                            body,
+                            target_model=cur_leg.upstream_model,
+                            strip_encrypted_reasoning=strip_enc,
+                        )
+                    except (ValueError, TypeError):
+                        raise RelayError("invalid_budget_request") from None
+                    safe_body, maximum, input_cap, output_cap = pricing.prepare(
+                        req_body, endpoint, uncapped_provider=subscription
+                    )
+                    base_accepted = set(pricing.allowed_upstream_models)
+                    if cur_leg.upstream_model:
+                        base_accepted.add(cur_leg.upstream_model)
+                        base_accepted.update(default_accepted_upstream_models(cur_leg.upstream_model))
+                    if requested_model:
+                        base_accepted.add(requested_model)
+                        base_accepted.update(default_accepted_upstream_models(requested_model))
+                    accepted_upstream = base_accepted
+                elif using_auth_fallback:
                     fb = gw_route.auth_fallback if gw_route is not None else None
                     if fb is None or is_same_transport_route(gw_route.transport, fb.transport):
                         raise RelayError("subagent_fallback_same_route", 401, terminal=False)
@@ -804,6 +993,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                     pricing = fb.pricing
                     route_endpoint = fb.endpoint or gw_route.endpoint or self.server.endpoint
                     used_subscription = False
+                    planned_pool = _infer_transport_pool(route, is_subscription=False, gw_route=gw_route)
+                    if route_role is None:
+                        route_role = gw_route.role if (gw_route and gw_route.role) else "subagent"
                     route_key = f"gateway_fallback:{requested_model}"
                     if route_endpoint and endpoint != route_endpoint:
                         raise RelayError("route_mismatch", 409, terminal=False, route_mismatch_reason="endpoint_mismatch")
@@ -828,6 +1020,17 @@ class RelayHandler(BaseHTTPRequestHandler):
                     route, account, subscription, pricing, route_endpoint = self.server.route(requested_model)
                     upstream_service = gw_route.service_label if (gw_route is not None and gw_route.service_label) else None
                     used_subscription = bool(subscription)
+                    planned_pool = _infer_transport_pool(route, is_subscription=used_subscription, gw_route=gw_route)
+                    if route_role is None:
+                        if gw_route is not None:
+                            route_role = gw_route.role or ("alt_worker" if gw_route.is_alt_worker else "subagent")
+                        else:
+                            route_role = "director"
+                    if route_mode_label is None and gw_route is not None and gw_route.route_mode:
+                        route_mode_label = gw_route.route_mode
+                    if gw_route is None and self.server.fallback is not None and route is self.server.fallback:
+                        pool_fallback_used = True
+                        pool_fallback_reason = pool_fallback_reason or "subscription_quota_low"
                     route_key = (
                         f"gateway:{requested_model}"
                         if is_subagent_gateway
@@ -873,6 +1076,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                         except RelayError:
                             actual = 0
                             raise
+                    upstream_pool = planned_pool
+                    upstream_dispatched = True
                     conn, response = route.request(endpoint, safe_body, self.server.session, min(left, 60))
                     with closing(conn), response:
                         status = response.status
@@ -885,7 +1090,35 @@ class RelayHandler(BaseHTTPRequestHandler):
                             subscription or callable(getattr(route, "reload_credentials", None))
                         )
                         if (
-                            status in (400, 401, 402, 403, 429)
+                            cur_leg is not None
+                            and has_next_leg
+                            and status != 200
+                            and not started
+                            and wire_bytes == 0
+                            and not observed.generated_output
+                            and not any(observed.usage.values())
+                        ):
+                            prefetched_summary = _extract_safe_error_summary(response, self.server._secret_keys())
+                            summary_prefetched = True
+                            trigger = is_failover_trigger(status, prefetched_summary)
+                            if trigger is not None:
+                                actual = 0
+                                upstream_status = status
+                                detail = f"http_{status}: {prefetched_summary}" if prefetched_summary else f"http_{status}"
+                                primary_upstream_status = status
+                                primary_upstream_error_detail = detail
+                                if cur_leg.pool == POOL_PERSONAL and active_qcache is not None:
+                                    active_qcache.record_failure(status=status, summary=prefetched_summary)
+                                settle_now(0)
+                                leg_idx += 1
+                                pool_fallback_used = True
+                                pool_fallback_reason = f"{cur_leg.pool}_{trigger}"
+                                retry_attempt = 0
+                                observed = StreamUsage(endpoint)
+                                continue
+                        if (
+                            cur_leg is None
+                            and status in (400, 401, 402, 403, 429)
                             and not can_retry_auth
                             and gw_route is not None
                             and not gw_route.is_alt_worker
@@ -939,10 +1172,20 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 else _extract_safe_error_summary(response, self.server._secret_keys())
                             )
                             upstream_error_detail = f"http_402: {summary}" if summary else "http_402"
+                            if (
+                                cur_leg is not None
+                                and cur_leg.pool == POOL_PERSONAL
+                                and active_qcache is not None
+                            ):
+                                active_qcache.record_failure(status=402, summary=summary)
                             code_402 = (
                                 "subagent_fallback_insufficient_credits"
                                 if using_auth_fallback
-                                else "alt_worker_insufficient_credits"
+                                else (
+                                    "alt_worker_insufficient_credits"
+                                    if (gw_route and gw_route.is_alt_worker)
+                                    else "personal_quota_low"
+                                )
                             )
                             raise RelayError(code_402, 402, terminal=False)
                         if status in (401, 403):
@@ -966,9 +1209,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                                         observed = StreamUsage(endpoint)
                                         retry_attempt += 1
                                         continue
-                            should_terminal = self.server.record_auth_exhausted(
-                                route_key,
-                                is_subagent_gateway=is_subagent_gateway,
+                            should_terminal = (
+                                False
+                                if (cur_leg is not None and route_role in ("subagent", "alt_worker"))
+                                else self.server.record_auth_exhausted(
+                                    route_key,
+                                    is_subagent_gateway=is_subagent_gateway,
+                                )
                             )
                             raise RelayError("auth_hard_error", status, terminal=should_terminal)
                         if status == 429:
@@ -980,6 +1227,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                                     requested_model, gw_route, session_id=alt_session_id
                                 )
                                 charged_attempt = False
+                            if cur_leg is not None and subscription and not has_next_leg:
+                                raise RelayError("subscription_quota_paused", 429, terminal=False)
                             if attempt < self.server.retries and (
                                 using_auth_fallback
                                 or self.server.can_retry_route_attempt(
@@ -1078,6 +1327,24 @@ class RelayHandler(BaseHTTPRequestHandler):
                                         requested_model, gw_route, session_id=alt_session_id
                                     )
                                     charged_attempt = False
+                                if (
+                                    cur_leg is not None
+                                    and has_next_leg
+                                    and not permanent_sse
+                                    and not started
+                                    and wire_bytes == 0
+                                    and not observed.generated_output
+                                    and not any(observed.usage.values())
+                                ):
+                                    if cur_leg.pool == POOL_PERSONAL and active_qcache is not None:
+                                        active_qcache.record_failure(status=502)
+                                    settle_now(actual)
+                                    leg_idx += 1
+                                    pool_fallback_used = True
+                                    pool_fallback_reason = f"{cur_leg.pool}_sse_prestart_error"
+                                    retry_attempt = 0
+                                    observed = StreamUsage(endpoint)
+                                    continue
                                 if (not permanent_sse and attempt < self.server.retries
                                         and (
                                             using_auth_fallback
@@ -1095,6 +1362,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                             raise RelayError("route_mismatch", 409, terminal=not effective_non_terminal,
                                              route_mismatch_reason="model_mismatch")
                         self.server.record_auth_success(route_key)
+                        if cur_leg is not None:
+                            self.server.set_session_pool(session_pool_key, cur_leg.pool)
                         upstream_bytes_read = len(prefix)
                         pending_buf = bytearray(prefix)
                         held_frames: list[bytes] = []
@@ -1217,6 +1486,21 @@ class RelayHandler(BaseHTTPRequestHandler):
                     upstream_status = 401
                     msg = " ".join(str(auth_exc).split())[:200]
                     upstream_error_detail = f"SubscriptionAuthError: {msg}" if msg else "SubscriptionAuthError"
+                    if (
+                        cur_leg is not None
+                        and has_next_leg
+                        and not started
+                        and wire_bytes == 0
+                        and not observed.generated_output
+                        and not any(observed.usage.values())
+                    ):
+                        settle_now(0)
+                        leg_idx += 1
+                        pool_fallback_used = True
+                        pool_fallback_reason = f"{cur_leg.pool}_http_401"
+                        retry_attempt = 0
+                        observed = StreamUsage(endpoint)
+                        continue
                     auth_failures += 1
                     if auth_failures <= max_auth_retries and attempt < self.server.retries:
                         settle_now(actual)
@@ -1242,6 +1526,22 @@ class RelayHandler(BaseHTTPRequestHandler):
                                 requested_model, gw_route, session_id=alt_session_id
                             )
                             charged_attempt = False
+                        if (
+                            cur_leg is not None
+                            and has_next_leg
+                            and wire_bytes == 0
+                            and not any(observed.usage.values())
+                            and not observed.generated_output
+                        ):
+                            if cur_leg.pool == POOL_PERSONAL and active_qcache is not None:
+                                active_qcache.record_failure(is_connection_error=True)
+                            settle_now(actual)
+                            leg_idx += 1
+                            pool_fallback_used = True
+                            pool_fallback_reason = f"{cur_leg.pool}_upstream_connection_error"
+                            retry_attempt = 0
+                            observed = StreamUsage(endpoint)
+                            continue
                     if (started or attempt >= self.server.retries
                             or (
                                 not using_auth_fallback
@@ -1287,6 +1587,19 @@ class RelayHandler(BaseHTTPRequestHandler):
                            error=error.code if error else None, **observed.receipt(False))
             if upstream_service is not None:
                 log_row["upstream_service"] = upstream_service
+            log_row["upstream_dispatched"] = upstream_dispatched
+            if upstream_dispatched and upstream_pool is not None:
+                log_row["upstream_pool"] = upstream_pool
+            elif planned_pool is not None:
+                log_row["planned_pool"] = planned_pool
+            if route_role is not None:
+                log_row["route_role"] = route_role
+            if route_mode_label is not None:
+                log_row["route_mode"] = route_mode_label
+            if pool_fallback_used:
+                log_row["pool_fallback_used"] = True
+                if pool_fallback_reason is not None:
+                    log_row["pool_fallback_reason"] = pool_fallback_reason
             if using_auth_fallback:
                 log_row["auth_fallback_used"] = True
                 if auth_fallback_reason is not None:
@@ -1407,11 +1720,66 @@ class ModelRelay(ThreadingUnixStreamServer):
     daemon_threads = True
 
     @staticmethod
+    def _coerce_pool_leg(model_id, leg, *, default_pricing, default_account, default_endpoint, budget):
+        if not isinstance(leg, PoolLeg):
+            raise ValueError("pool_legs entries must be PoolLeg instances")
+        if leg.pool not in (POOL_PERSONAL, POOL_RSI_API, POOL_SUBSCRIPTION):
+            raise ValueError(f"unsupported pool leg: {leg.pool!r}")
+        if leg.transport is None:
+            raise ValueError(f"pool leg {leg.pool!r} requires a transport")
+        leg_ep = leg.endpoint or default_endpoint
+        if leg_ep is not None and leg_ep not in OUTPUT_FIELDS:
+            raise ValueError(f"unsupported pool leg endpoint: {leg_ep!r}")
+        is_sub = bool(leg.is_subscription or leg.pool == POOL_SUBSCRIPTION)
+        if is_sub and leg_ep is not None and leg_ep != "/v1/responses":
+            raise ValueError("subscription pool leg requires /v1/responses endpoint")
+        up_model = leg.upstream_model.strip() if isinstance(leg.upstream_model, str) and leg.upstream_model.strip() else None
+        leg_pricing = leg.pricing
+        if isinstance(leg_pricing, dict):
+            leg_pricing = Pricing(**leg_pricing)
+        elif leg_pricing is not None and not isinstance(leg_pricing, Pricing):
+            raise ValueError("pool leg pricing must be a Pricing instance or mapping")
+        if leg_pricing is None:
+            leg_pricing = default_pricing
+            target_m = up_model or model_id
+            if target_m and target_m not in leg_pricing.allowed_request_models:
+                leg_pricing = dc_replace(
+                    leg_pricing,
+                    allowed_models=tuple(dict.fromkeys((*leg_pricing.allowed_models, target_m))),
+                    accepted_models=tuple(dict.fromkeys((*leg_pricing.accepted_models, target_m))),
+                )
+        else:
+            target_m = up_model or model_id
+            if target_m and target_m not in leg_pricing.allowed_request_models:
+                leg_pricing = dc_replace(
+                    leg_pricing,
+                    allowed_models=tuple(dict.fromkeys((*leg_pricing.allowed_models, target_m))),
+                    accepted_models=tuple(dict.fromkeys((*leg_pricing.accepted_models, target_m))),
+                )
+        leg_account = leg.account or default_account
+        if leg_account not in budget.account_limit:
+            raise ValueError(f"pool leg account {leg_account!r} is not registered in budget")
+        return PoolLeg(
+            pool=leg.pool,
+            transport=leg.transport,
+            upstream_model=up_model,
+            pricing=leg_pricing,
+            account=leg_account,
+            endpoint=leg_ep,
+            service_label=leg.service_label or POOL_SERVICE_LABELS.get(leg.pool),
+            is_subscription=is_sub,
+            max_concurrent_calls=leg.max_concurrent_calls,
+        )
+
+    @staticmethod
     def _coerce_gateway_route(model_id, spec, budget):
         if not isinstance(model_id, str) or not model_id:
             raise ValueError("routed gateway model ID must be a non-empty string")
+        raw_pool_legs: tuple[PoolLeg, ...] = ()
         if isinstance(spec, ModelGatewayRoute):
-            transport, pricing, account, route_endpoint = spec.transport, spec.pricing, spec.account, spec.endpoint
+            raw_pool_legs = tuple(spec.pool_legs or ())
+            transport = spec.transport if spec.transport is not None else (raw_pool_legs[0].transport if raw_pool_legs else None)
+            pricing, account, route_endpoint = spec.pricing, spec.account, spec.endpoint
             if spec.max_transient_refunds is not None and (
                 type(spec.max_transient_refunds) is not int or spec.max_transient_refunds < 0
             ):
@@ -1431,6 +1799,12 @@ class ModelRelay(ThreadingUnixStreamServer):
                 "service_label": spec.service_label,
                 "auth_fallback": spec.auth_fallback,
                 "auth_fallback_error": spec.auth_fallback_error,
+                "role": spec.role,
+                "route_mode": spec.route_mode,
+                "personal_reserve_credits": spec.personal_reserve_credits,
+                "personal_reserve_explicit": bool(spec.personal_reserve_explicit),
+                "personal_hysteresis_credits": int(spec.personal_hysteresis_credits),
+                "quota_cache": spec.quota_cache,
             }
         elif isinstance(spec, tuple) and 1 <= len(spec) <= 4:
             padded = (*spec, None, None, None)[:4]
@@ -1456,6 +1830,18 @@ class ModelRelay(ThreadingUnixStreamServer):
             raise ValueError(f"routed gateway account {resolved_account!r} is not registered in budget")
         if route_endpoint is not None and route_endpoint not in OUTPUT_FIELDS:
             raise ValueError(f"unsupported routed gateway endpoint: {route_endpoint!r}")
+        if raw_pool_legs:
+            extra_route_kwargs["pool_legs"] = tuple(
+                ModelRelay._coerce_pool_leg(
+                    model_id,
+                    leg,
+                    default_pricing=pricing,
+                    default_account=resolved_account,
+                    default_endpoint=route_endpoint,
+                    budget=budget,
+                )
+                for leg in raw_pool_legs
+            )
         raw_fb = extra_route_kwargs.get("auth_fallback")
         if raw_fb is not None:
             if not isinstance(raw_fb, GatewayAuthFallback):
@@ -1530,8 +1916,15 @@ class ModelRelay(ThreadingUnixStreamServer):
                  model_gateways=None, subagent_gateway=None, subagent_models=(),
                  subagent_pricing=None, subagent_account=None, subagent_endpoint=None,
                  telemetry_export_dir=None, run_id=None, run_dir=None,
-                 route_state_path=None):
-        if (gateway is None) == (subscription is None) or not 0 <= retries <= 5:
+                 route_state_path=None, quota_cache: PhanthyQuotaCache | None = None,
+                 director_pool_legs: tuple[PoolLeg, ...] = (),
+                 director_route_mode: str | None = None,
+                 director_reserve_credits: int | None = None,
+                 director_reserve_explicit: bool = True,
+                 director_hysteresis_credits: int = DEFAULT_PERSONAL_HYSTERESIS_CREDITS,
+                 pool_routing_meta: dict | None = None):
+        has_director_legs = bool(director_pool_legs)
+        if (not has_director_legs and (gateway is None) == (subscription is None)) or not 0 <= retries <= 5:
             raise ValueError("expected exactly one main upstream and a bounded retry count")
         if not 0 <= auth_retries <= 5 or hybrid_terminal_auth_streak < 1:
             raise ValueError("auth_retries must be in 0..5 and hybrid_terminal_auth_streak >= 1")
@@ -1547,6 +1940,23 @@ class ModelRelay(ThreadingUnixStreamServer):
             raise ValueError("auth_retry_backoffs must be nonnegative numbers")
         self.gateway, self.subscription, self.fallback = gateway, subscription, fallback
         self.budget, self.endpoint, self.retries, self.session = budget, endpoint, retries, session
+        self.quota_cache = quota_cache
+        self.director_pool_legs: tuple[PoolLeg, ...] = tuple(
+            self._coerce_pool_leg(
+                budget.pricing.model,
+                leg,
+                default_pricing=budget.pricing,
+                default_account=budget.account,
+                default_endpoint=endpoint,
+                budget=budget,
+            )
+            for leg in (director_pool_legs or ())
+        )
+        self.director_route_mode = director_route_mode
+        self.director_reserve_credits = director_reserve_credits
+        self.director_reserve_explicit = bool(director_reserve_explicit)
+        self.director_hysteresis_credits = int(director_hysteresis_credits)
+        self.pool_routing_meta = dict(pool_routing_meta) if isinstance(pool_routing_meta, dict) else None
         self.retry_backoffs = parsed_backoffs
         self.auth_retries = int(auth_retries)
         self.auth_retry_backoffs = parsed_auth_backoffs
@@ -1560,9 +1970,20 @@ class ModelRelay(ThreadingUnixStreamServer):
         self._route_session_turns: dict[str, dict[str, int]] = self._load_persisted_session_turns(
             self.route_state_path
         )
+        self._pool_routing_stats: dict = self._load_persisted_pool_stats(
+            self.route_state_path,
+            default_reserve=(
+                int(self.pool_routing_meta["personal_reserve_credits"])
+                if isinstance(self.pool_routing_meta, dict) and self.pool_routing_meta.get("personal_reserve_credits") is not None
+                else (int(director_reserve_credits) if director_reserve_credits is not None else DEFAULT_PERSONAL_RESERVE_CREDITS)
+            ),
+        )
+        self._session_last_pool: dict[str, str] = {}
         self._route_in_flight: dict[str, int] = {}
         self._fallback_in_flight: dict[str, int] = {}
         self._primary_auth_disabled: dict[str, str] = {}
+        self._legacy_below_reserve_routes: set[str] = set()
+        self._legacy_route_qcaches: dict[str, PhanthyQuotaCache] = {}
         self.sleep = sleep
         routes: dict[str, ModelGatewayRoute] = {}
         if model_gateways:
@@ -1589,12 +2010,19 @@ class ModelRelay(ThreadingUnixStreamServer):
         if self.endpoint is None:
             self.allowed_endpoints = None
         else:
+            leg_eps = {
+                leg.endpoint
+                for gw in self.model_gateways.values()
+                for leg in gw.pool_legs
+                if leg.endpoint
+            } | {leg.endpoint for leg in self.director_pool_legs if leg.endpoint}
             self.allowed_endpoints = frozenset(
-                {self.endpoint, *(gw.endpoint for gw in self.model_gateways.values() if gw.endpoint)}
+                {self.endpoint, *(gw.endpoint for gw in self.model_gateways.values() if gw.endpoint), *leg_eps}
             )
         self.max_body_bytes = max(
             [budget.pricing.max_body_bytes]
             + [gw.pricing.max_body_bytes for gw in self.model_gateways.values() if gw.pricing]
+            + [leg.pricing.max_body_bytes for leg in self.director_pool_legs if leg.pricing]
         )
         self.audit_log, self.lock = Path(audit_log), Lock()
         self.cost_summary_path = Path(cost_summary_path) if cost_summary_path is not None else None
@@ -1607,9 +2035,12 @@ class ModelRelay(ThreadingUnixStreamServer):
             if telemetry_export_dir is not None
             else None
         )
-        if subscription is not None and self.model_gateways:
+        any_sub_leg = any(leg.is_subscription for leg in self.director_pool_legs) or any(
+            leg.is_subscription for gw in self.model_gateways.values() for leg in gw.pool_legs
+        )
+        if (subscription is not None or any_sub_leg) and (self.model_gateways or gateway is not None or any(not leg.is_subscription for leg in self.director_pool_legs)):
             self.upstream_mode = "hybrid"
-        elif subscription is not None:
+        elif subscription is not None or any_sub_leg:
             self.upstream_mode = "subscription"
         else:
             self.upstream_mode = "gateway"
@@ -1632,12 +2063,47 @@ class ModelRelay(ThreadingUnixStreamServer):
             "rate_limit_headers": {},
             "updated_at": round(time.time(), 3),
         }
+        if self.pool_routing_meta is not None or self.director_pool_legs or any(gw.pool_legs for gw in self.model_gateways.values()):
+            self._cost_state["pool_routing_stats"] = self._snapshot_pool_stats_locked()
         if self.cost_summary_path is not None:
             self.cost_summary_path.parent.mkdir(parents=True, exist_ok=True)
             with suppress(OSError):
                 atomic_line(self.cost_summary_path, self._cost_state)
         super().__init__(str(path), RelayHandler)
         Path(path).chmod(0o600)
+
+    @staticmethod
+    def _load_persisted_pool_stats(state_path: Path | None, *, default_reserve: int = DEFAULT_PERSONAL_RESERVE_CREDITS) -> dict:
+        base = {
+            "reserve_credits": int(default_reserve),
+            "by_role": {},
+            "by_pool": {},
+        }
+        if state_path is None or not state_path.is_file():
+            return base
+        try:
+            doc = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return base
+        raw = doc.get("pool_routing_stats") if isinstance(doc, dict) else None
+        if not isinstance(raw, dict):
+            return base
+        if isinstance(raw.get("by_role"), dict):
+            base["by_role"] = json.loads(json.dumps(raw["by_role"]))
+        if isinstance(raw.get("by_pool"), dict):
+            base["by_pool"] = json.loads(json.dumps(raw["by_pool"]))
+        return base
+
+    def _snapshot_pool_stats_locked(self) -> dict:
+        return json.loads(json.dumps(self._pool_routing_stats))
+
+    def last_session_pool(self, key: str) -> str | None:
+        with self.lock:
+            return self._session_last_pool.get(key)
+
+    def set_session_pool(self, key: str, pool: str) -> None:
+        with self.lock:
+            self._session_last_pool[key] = pool
 
     def record_auth_success(self, route_key: str) -> None:
         with self.lock:
@@ -1701,6 +2167,8 @@ class ModelRelay(ThreadingUnixStreamServer):
         payload["session_turns"] = {
             mid: dict(sessions) for mid, sessions in self._route_session_turns.items() if sessions
         }
+        if self._pool_routing_stats.get("by_role") or self._pool_routing_stats.get("by_pool"):
+            payload["pool_routing_stats"] = self._snapshot_pool_stats_locked()
         payload["updated_at"] = round(time.time(), 3)
         self.route_state_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_line(self.route_state_path, payload)
@@ -1754,19 +2222,52 @@ class ModelRelay(ThreadingUnixStreamServer):
         self, model_id: str, gw: ModelGatewayRoute, *, session_id: str | None = None
     ) -> bool:
         """Per-upstream-attempt /v1/quota probe + durable session/call cap charge (covers retries and Host resumes)."""
-        if gw.min_remaining_total_credits is not None and gw.min_remaining_total_credits > 0:
-            probe_info = None
-            try:
-                if callable(gw.quota_probe_fn):
+        if not gw.pool_legs and gw.min_remaining_total_credits is not None and gw.min_remaining_total_credits > 0:
+            reserve = int(gw.min_remaining_total_credits)
+            hyst = int(gw.personal_hysteresis_credits)
+            r_key = f"{gw.role or 'alt_worker'}:{model_id}"
+            if callable(gw.quota_probe_fn):
+                try:
                     probe_info = gw.quota_probe_fn()
-                elif gw.quota_probe_url and getattr(gw.transport, "key", None):
-                    probe_info = probe_phanthy_quota(gw.quota_probe_url, gw.transport.key)
-            except (OSError, ValueError, client.HTTPException):
-                raise RelayError("alt_worker_unavailable", 503, terminal=False) from None
-            if isinstance(probe_info, dict) and probe_info.get("total_remaining_credits") is not None:
-                rem = int(probe_info["total_remaining_credits"])
-                if rem < int(gw.min_remaining_total_credits):
-                    raise RelayError("alt_worker_quota_low", 402, terminal=False)
+                except (OSError, ValueError, client.HTTPException):
+                    raise RelayError("alt_worker_unavailable", 503, terminal=False) from None
+                if isinstance(probe_info, dict) and probe_info.get("total_remaining_credits") is not None:
+                    rem = int(probe_info["total_remaining_credits"])
+                    with self.lock:
+                        was_below = r_key in self._legacy_below_reserve_routes
+                        if was_below:
+                            if rem > reserve + hyst:
+                                self._legacy_below_reserve_routes.discard(r_key)
+                            else:
+                                raise RelayError("alt_worker_quota_low", 402, terminal=False)
+                        elif rem <= reserve:
+                            self._legacy_below_reserve_routes.add(r_key)
+                            raise RelayError("alt_worker_quota_low", 402, terminal=False)
+            else:
+                qcache = gw.quota_cache or self.quota_cache
+                if qcache is None and gw.quota_probe_url and getattr(gw.transport, "key", None):
+                    with self.lock:
+                        qcache = self._legacy_route_qcaches.get(model_id)
+                        if qcache is None:
+                            qcache = PhanthyQuotaCache(
+                                quota_url=gw.quota_probe_url,
+                                key=gw.transport.key,
+                                ttl_sec=DEFAULT_QUOTA_CACHE_TTL_SEC,
+                            )
+                            self._legacy_route_qcaches[model_id] = qcache
+                if qcache is not None:
+                    use_p, skip_reason, _ = qcache.should_use_personal(
+                        reserve_credits=reserve,
+                        reserve_explicit=bool(gw.personal_reserve_explicit),
+                        hysteresis_credits=hyst,
+                        route_key=r_key,
+                        has_backup=False,
+                    )
+                    if not use_p:
+                        is_quota = bool(skip_reason and (skip_reason.startswith("quota_") or "402" in skip_reason))
+                        if is_quota:
+                            raise RelayError("alt_worker_quota_low", 402, terminal=False)
+                        raise RelayError("alt_worker_unavailable", 503, terminal=False)
         if gw.max_calls_per_run is None and not gw.is_alt_worker:
             return False
         eff_session_id = session_id if gw.is_alt_worker else None
@@ -1946,7 +2447,9 @@ class ModelRelay(ThreadingUnixStreamServer):
         transports = [
             self.gateway,
             self.fallback,
+            *(leg.transport for leg in self.director_pool_legs),
             *(gw.transport for gw in self.model_gateways.values()),
+            *(leg.transport for gw in self.model_gateways.values() for leg in gw.pool_legs),
             *(gw.auth_fallback.transport for gw in self.model_gateways.values() if gw.auth_fallback is not None),
         ]
         secrets_list = [
@@ -1961,12 +2464,15 @@ class ModelRelay(ThreadingUnixStreamServer):
 
     def cost_summary(self):
         with self.lock:
-            return {
+            out = {
                 **self._cost_state,
                 "allowed_models": list(self._cost_state["allowed_models"]),
                 "by_model": {k: dict(v) for k, v in self._cost_state["by_model"].items()},
                 "rate_limit_headers": dict(self._cost_state["rate_limit_headers"]),
             }
+            if "pool_routing_stats" in self._cost_state:
+                out["pool_routing_stats"] = self._snapshot_pool_stats_locked()
+            return out
 
     def route(self, requested_model=None):
         if requested_model and requested_model in self.model_gateways:
@@ -2033,6 +2539,49 @@ class ModelRelay(ThreadingUnixStreamServer):
             usd_cost = float(row.get("usd_cost") or 0.0)
             self._cost_state["usd_spent"] = round(self._cost_state["usd_spent"] + usd_cost, 6)
             bucket["usd_spent"] = round(bucket["usd_spent"] + usd_cost, 6)
+            row_pool = row.get("upstream_pool")
+            row_role = row.get("route_role")
+            row_dispatched = bool(row.get("upstream_dispatched", True))
+            if (row_pool and row_dispatched) or row_role:
+                if row_pool and row_dispatched:
+                    p_bucket = self._pool_routing_stats["by_pool"].setdefault(
+                        str(row_pool),
+                        {"requests": 0, "errors": 0, "input_tokens": 0, "output_tokens": 0, "usd_spent": 0.0},
+                    )
+                    p_bucket["requests"] += 1
+                    if row.get("error"):
+                        p_bucket["errors"] += 1
+                    if isinstance(usage, dict):
+                        p_bucket["input_tokens"] += int(usage.get("input_tokens") or 0)
+                        p_bucket["output_tokens"] += int(usage.get("output_tokens") or 0)
+                    p_bucket["usd_spent"] = round(p_bucket["usd_spent"] + usd_cost, 6)
+                if row_role:
+                    r_bucket = self._pool_routing_stats["by_role"].setdefault(
+                        str(row_role),
+                        {
+                            "route_mode": row.get("route_mode"),
+                            "active_pool": row_pool if row_dispatched else None,
+                            "calls_by_pool": {},
+                            "fallbacks": 0,
+                            "last_fallback_reason": None,
+                            "local_rejected": 0,
+                        },
+                    )
+                    if row.get("route_mode"):
+                        r_bucket["route_mode"] = row["route_mode"]
+                    if row_dispatched and row_pool:
+                        r_bucket["active_pool"] = str(row_pool)
+                        r_bucket["calls_by_pool"][str(row_pool)] = r_bucket["calls_by_pool"].get(str(row_pool), 0) + 1
+                    elif not row_dispatched:
+                        r_bucket["local_rejected"] = int(r_bucket.get("local_rejected") or 0) + 1
+                    if row_dispatched and row.get("pool_fallback_used"):
+                        r_bucket["fallbacks"] = int(r_bucket.get("fallbacks") or 0) + 1
+                        if row.get("pool_fallback_reason"):
+                            r_bucket["last_fallback_reason"] = str(row["pool_fallback_reason"])
+                self._cost_state["pool_routing_stats"] = self._snapshot_pool_stats_locked()
+                if self.route_state_path is not None:
+                    with suppress(OSError):
+                        self._persist_route_calls_locked()
             if rate_headers:
                 clean_headers = {
                     k: v for k, v in rate_headers.items()

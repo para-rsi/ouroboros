@@ -902,6 +902,84 @@ class KaggleBridge:
         write_object(self.host / 'PUBLIC_LB.json', self.public_results())
         self.confirm_final()
 
+    def release_pending_upload(self, item_id):
+        """Unbind a pending unconfirmed upload ONLY with same-operation platform proof of absence and unconsumed quota.
+
+        Enforces HOST_CONTRACT.md: empty/unmatched/in-flight/truncated/unknown status, transport failure,
+        confirmed ref, consumed or unknown quota, or missing/mismatched proof provenance must never
+        release the binding and must never trigger a resend.
+        """
+        key = identifier(item_id)
+        path = self.jobs / f'{key}.json'
+        if not path.is_file():
+            raise ValueError('unknown_outbox_item')
+        with locked(path.with_suffix('.lock')):
+            row = read_object(path, 'Kaggle outbox item')
+            if row['phase'] in TERMINAL or row.get('ref') or not row.get('submit_attempted') or not row.get('message'):
+                raise ValueError('only_unconfirmed_pending_upload_can_be_released')
+            attempted_ts = float(row['submit_attempted'])
+            days = list(dict.fromkeys((
+                datetime.fromtimestamp(attempted_ts, timezone.utc).date().isoformat(),
+                datetime.fromtimestamp(self.clock(), timezone.utc).date().isoformat(),
+            )))
+            primary_account_file = self.account_state / row['competition'] / row['account'] / f'{days[0]}.json'
+            with locked(primary_account_file.with_suffix('.lock')):
+                result = self.platform.call('reconcile', row)
+                if not isinstance(result, dict):
+                    raise ValueError('platform_reconcile_response_invalid')
+                if result.get('ref'):
+                    row.pop('reconcile_pending', None)
+                    self._phase(row, 'score_wait', ref=str(result['ref']))
+                    write_object(path, row)
+                    write_object(self.host / 'PUBLIC_LB.json', self.public_results())
+                    raise ValueError('pending_upload_already_confirmed_on_platform')
+                if result.get('status') != 'absent':
+                    raise ValueError('platform_must_confirm_absent_before_release')
+                if result.get('quota_consumed') is True:
+                    raise ValueError('pending_upload_quota_already_consumed')
+                if result.get('quota_consumed') is not False:
+                    raise ValueError('platform_must_confirm_quota_unconsumed_before_release')
+                proof_source = result.get('proof_source')
+                if not isinstance(proof_source, str) or not proof_source.strip():
+                    raise ValueError('platform_absence_proof_source_required')
+                if (
+                    result.get('message') != row['message']
+                    or result.get('competition') != row['competition']
+                    or result.get('account') != row['account']
+                ):
+                    raise ValueError('platform_absence_proof_mismatch')
+                for idx, day in enumerate(days):
+                    acc_file = self.account_state / row['competition'] / row['account'] / f'{day}.json'
+                    if idx == 0:
+                        if acc_file.exists():
+                            claims = read_object(acc_file, 'daily Kaggle claims')
+                            if claims.pop(row['id'], None) is not None:
+                                write_object(acc_file, claims)
+                    elif acc_file.exists():
+                        with locked(acc_file.with_suffix('.lock')):
+                            claims = read_object(acc_file, 'daily Kaggle claims')
+                            if claims.pop(row['id'], None) is not None:
+                                write_object(acc_file, claims)
+                row.pop('reconcile_pending', None)
+                row.pop('submit_attempted', None)
+                self._phase(
+                    row,
+                    'failed',
+                    failure='pending_upload_released',
+                    upload_binding_released=True,
+                    release_proof_source=proof_source.strip(),
+                    released_at=self.clock(),
+                )
+                write_object(path, row)
+        write_object(self.host / 'PUBLIC_LB.json', self.public_results())
+        return {
+            'status': 'released',
+            'id': row['id'],
+            'candidate_id': row['candidate_id'],
+            'account': row['account'],
+            'proof_source': proof_source.strip(),
+        }
+
     def submission_status(self, candidate_id=None):
         rows = self._rows()
         fields = ('id', 'candidate_id', 'account', 'action', 'artifact_sha', 'phase', 'phase_started_at',
@@ -911,7 +989,8 @@ class KaggleBridge:
                   'push_kernel_attempts', 'last_push_error', 'push_kernel_next_retry_at',
                   'create_dataset_attempts', 'last_create_dataset_error', 'create_dataset_next_retry_at',
                   'create_dataset_write_unknown',
-                  'submit_attempted', 'reused_ref', 'reused_from_id', 'failed_pre_create', 'reconcile_pending')
+                  'submit_attempted', 'reused_ref', 'reused_from_id', 'failed_pre_create',
+                  'reconcile_pending', 'upload_binding_released')
         return {'items': [{key: row[key] for key in fields if key in row} for row in rows
                           if candidate_id is None or row['candidate_id'] == candidate_id]}
 

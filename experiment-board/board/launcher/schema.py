@@ -9,6 +9,16 @@ import math
 import os
 import re
 from board.launcher import astra63
+from board.quota import (
+    DEFAULT_PERSONAL_RESERVE_CREDITS,
+    MAX_PERSONAL_RESERVE_CREDITS,
+    ROUTE_MODE_LABELS,
+    ROUTE_PERSONAL_ONLY,
+    ROUTE_PERSONAL_THEN_RSI,
+    ROUTE_PERSONAL_THEN_SUBSCRIPTION,
+    ROUTE_RSI_ONLY,
+    ROUTE_SUBSCRIPTION_ONLY,
+)
 import stat
 import urllib.parse
 from pathlib import Path
@@ -108,6 +118,8 @@ _TASK_TIMEOUT_TABLE: Dict[str, Dict[str, int]] = {
     "enveda": {"score_timeout": 900, "delivery_timeout": 300},
     "name-that-llm": {"score_timeout": 900, "delivery_timeout": 300},
     "ntl": {"score_timeout": 900, "delivery_timeout": 300},
+    "rogii-2-wellbore-curve-tracing": {"score_timeout": 300, "delivery_timeout": 120},
+    "rogii2": {"score_timeout": 300, "delivery_timeout": 120},
 }
 
 _L2_PROXY_PRESETS = [
@@ -204,7 +216,19 @@ _INT_PARAM_KEYS = {
     "alt_worker_max_calls",
     "batch_llm_max_requests",
     "final_slots",
+    "context_reset_interval_min",
+    "context_reset_context_tokens",
+    "personal_reserve_credits",
 }
+
+_PRIVATE_PROFILE_KEYS = frozenset({"memory_bindings", "memory_tree_path"})
+_MEMORY_PARTS_SET = frozenset({"delivery", "brief", "tree", "materials", "skills"})
+
+
+def _strip_private_profile_keys(profile_doc: Dict[str, Any]) -> Dict[str, Any]:
+    """Return redacted public profile preview with execution-only private binding keys removed."""
+    cleaned = {k: v for k, v in profile_doc.items() if k not in _PRIVATE_PROFILE_KEYS}
+    return _redact_secrets(cleaned)
 
 _FLOAT_PARAM_KEYS = {
     "max_cost_usd",
@@ -345,6 +369,7 @@ def _compute_purity_tag(
     startpoint_id: Optional[str],
     startpoint_kind: Optional[str],
     isolate_cache: bool,
+    has_memory_sources: bool = False,
 ) -> Tuple[str, List[str]]:
     """Mirror Phase 1 Host profile.py purity_tag logic identically."""
     warnings: List[str] = []
@@ -359,6 +384,8 @@ def _compute_purity_tag(
             tainted.append("tree_attached")
         if has_brief_next:
             tainted.append("dev_brief_next_attached")
+        if has_memory_sources:
+            tainted.append("memory_sources_attached")
         if has_hist_sp:
             tainted.append("historical_startpoint_attached")
         if not isolate_cache:
@@ -370,7 +397,7 @@ def _compute_purity_tag(
         )
         return "custom_hybrid", warnings
     # warm
-    if not has_tree and not has_brief_next and not has_hist_sp and isolate_cache:
+    if not has_tree and not has_brief_next and not has_memory_sources and not has_hist_sp and isolate_cache:
         warnings.append("热继承模式已剥离全部历史继承项且开启缓存隔离，标记为 warm_stripped_clean")
         return "warm_stripped_clean", warnings
     return "warm_carryover", warnings
@@ -382,7 +409,10 @@ def _redact_secrets(obj: Any) -> Any:
         for k, v in obj.items():
             kl = str(k).lower()
             is_path_ref = kl.endswith(("_file", "_path", "_dir", "_var", "_url"))
-            is_token_budget = kl == "max_tokens_per_run" and type(v) is int
+            is_token_budget = (
+                kl in ("max_tokens_per_run", "reset_context_tokens", "context_reset_context_tokens", "tokens")
+                and (type(v) is int or v is None)
+            )
             if not (is_path_ref or is_token_budget) and any(tok in kl for tok in _SECRET_FIELD_SUBSTRINGS):
                 out[k] = "[REDACTED]"
             else:
@@ -484,6 +514,32 @@ def build_param_schema() -> List[Dict[str, Any]]:
         _param(
             'isolate_cache', '屏蔽历史参考目录与旧缓存', 'task_start', 'boolean', False, ['kaggle', 'darvin'],
             'startpoint.isolate_cache', 'standard', '开启后隐藏契约里的 history / handoff / prior 等历史参考目录，也不复用旧缓存；从零重跑默认开启。', options=[],
+        ),
+        _param(
+            'memory_sources', '指定同题历史来源（有序多选）', 'task_start', 'json', [], ['kaggle', 'darvin'],
+            'memory.sources', 'essential', '仅限同题白名单来源，按选择顺序指定每轮带入的交付、结算、经验树、资料或专用 Skill，禁止跨题与隐式抓取全局最新。', options=[],
+        ),
+        _param(
+            'memory_delivery_mode', '开局最优交付选择方式', 'task_start', 'select', 'manual', ['kaggle', 'darvin'],
+            'memory.delivery_mode', 'essential', '手动沿用所选起点，或按所选来源自动匹配同尺已验证最高 DEV 交付（不跨尺、不降级覆盖更优保底）。',
+            options=[
+                {'value': 'manual', 'label': '手动指定起点 (manual)'},
+                {'value': 'best_selected', 'label': '按所选来源自动匹配同尺已验证冠军 (best_selected)'},
+            ],
+        ),
+        _param(
+            'context_auto_compact', '轮内自动压缩上下文', 'task_start', 'boolean', True, ['kaggle', 'darvin'],
+            'context.auto_compact', 'standard', '默认开启原生自动压缩；关闭时高上下文可能触发窗口溢出风险。', options=[],
+        ),
+        _param(
+            'context_reset_interval_min', '定时自动清空对话间隔', 'task_start', 'number', 0, ['kaggle', 'darvin'],
+            'context.reset_interval_sec', 'standard', '0 表示关闭；设正整数后按本代启动墙钟到期在安全批次换新对话，保留文件、预算、结果与失败记录，不吞在途任务。',
+            options=[], unit='分钟', min_val=0, max_val=1440, step=5,
+        ),
+        _param(
+            'context_reset_context_tokens', 'Token 阈值自动清空对话', 'task_start', 'number', 0, ['kaggle', 'darvin'],
+            'context.reset_context_tokens', 'standard', '0 表示关闭；Director 当前上下文估计越过阈值时在安全批次换新对话，支持与定时触发并用。',
+            options=[], unit='tokens', min_val=0, max_val=2000000, step=10000,
         ),
         _param(
             'run_label', '自定义轮次后缀', 'task_start', 'string', '', ['kaggle', 'darvin'],
@@ -613,6 +669,16 @@ def build_param_schema() -> List[Dict[str, Any]]:
             options=_DARVIN_JUDGE_PRESET_OPTIONS,
         ),
         _param(
+            'judge_route_mode', '裁判通道池分流策略', 'model_routing', 'select', ROUTE_PERSONAL_THEN_RSI, ['darvin'],
+            '--judge-route-mode', 'essential',
+            '将视觉裁判模型与扣费通道解耦：余额 > 留底优先走个人 PhanthyCode (8789)，跌破留底或遇 402/429/502 自动切去 RSI API 共享网关。仅展示当前裁判模型支持的合法组合。',
+            options=[
+                {'value': ROUTE_PERSONAL_THEN_RSI, 'label': ROUTE_MODE_LABELS[ROUTE_PERSONAL_THEN_RSI]},
+                {'value': ROUTE_PERSONAL_ONLY, 'label': ROUTE_MODE_LABELS[ROUTE_PERSONAL_ONLY]},
+                {'value': ROUTE_RSI_ONLY, 'label': ROUTE_MODE_LABELS[ROUTE_RSI_ONLY]},
+            ],
+        ),
+        _param(
             'subagent_enabled', '启用异步副手 (Subagent)', 'model_routing', 'boolean', True, ['kaggle', 'darvin'],
             '--subagent-model / --no-subagent', 'essential', '开启混合双模型路由；关闭时 Word 运行器显式传空模型禁用付费副手。', options=[],
         ),
@@ -621,8 +687,26 @@ def build_param_schema() -> List[Dict[str, Any]]:
             '--subagent-model', 'essential', '异步子代理使用的模型 ID。', options=[{'value': 'gpt-6.2-astra', 'label': 'gpt-6.2-astra (主控推荐)'}, {'value': 'phanrouter-PR-O-6.2-sol', 'label': 'phanrouter-PR-O-6.2-sol (Gateway Sol)'}, {'value': 'gpt-6.2-sol', 'label': 'gpt-6.2-sol'}, {'value': 'phanrouter-deepseek-v4.1-flash-1017', 'label': 'phanrouter-deepseek-v4.1-flash-1017 (轻量副手)'}, {'value': 'deepseek-v4-1-flash-261017', 'label': 'deepseek-v4-1-flash-261017'}],
         ),
         _param(
+            'subagent_route_mode', '副手通道池分流策略', 'model_routing', 'select', ROUTE_PERSONAL_THEN_RSI, ['kaggle', 'darvin'],
+            '--subagent-route-mode', 'essential',
+            '将副手模型与扣费通道解耦：支持个人池→RSI API、个人池→Codex 订阅池、仅订阅池等；仅展示所选副手模型实际支持的合法组合。',
+            options=[
+                {'value': ROUTE_PERSONAL_THEN_RSI, 'label': ROUTE_MODE_LABELS[ROUTE_PERSONAL_THEN_RSI]},
+                {'value': ROUTE_PERSONAL_THEN_SUBSCRIPTION, 'label': ROUTE_MODE_LABELS[ROUTE_PERSONAL_THEN_SUBSCRIPTION]},
+                {'value': ROUTE_SUBSCRIPTION_ONLY, 'label': ROUTE_MODE_LABELS[ROUTE_SUBSCRIPTION_ONLY]},
+                {'value': ROUTE_RSI_ONLY, 'label': ROUTE_MODE_LABELS[ROUTE_RSI_ONLY]},
+                {'value': ROUTE_PERSONAL_ONLY, 'label': ROUTE_MODE_LABELS[ROUTE_PERSONAL_ONLY]},
+            ],
+        ),
+        _param(
+            'personal_reserve_credits', '个人池留底阈值 (分)', 'model_routing', 'number', DEFAULT_PERSONAL_RESERVE_CREDITS, ['kaggle', 'darvin'],
+            '--personal-reserve-credits', 'standard',
+            '个人 PhanthyCode (8789) 合计留底线（兼容月池 1,050,000 默认 150,000 分与日池 35,000 默认 8,000 分，按 cloud_desktop + non_cloud 合计判定）；余额 <= 此值自动切备池，重置/回升至 > 留底+500 自动回切；月池非冲刺期同时启用日均 1.5x 软限速。',
+            options=[], unit='分', min_val=0, max_val=MAX_PERSONAL_RESERVE_CREDITS, step=500,
+        ),
+        _param(
             'subagent_upstream', '副手上游路由', 'model_routing', 'select', 'gateway', ['kaggle'],
-            '--subagent-upstream', 'standard', '独立网关可避免副手消耗主订阅配额。', options=[{'value': 'gateway', 'label': 'gateway (独立 API 网关)'}, {'value': 'inherit', 'label': 'inherit (复用主通道)'}],
+            '--subagent-upstream', 'standard', '独立网关可避免副手消耗主订阅配额；支持 pool_routing 与 subscription 统一分流。', options=[{'value': 'gateway', 'label': 'gateway (独立 API 网关)'}, {'value': 'pool_routing', 'label': 'pool_routing (配额感知分流)'}, {'value': 'subscription', 'label': 'subscription (Codex 订阅池)'}, {'value': 'inherit', 'label': 'inherit (复用主通道)'}],
         ),
         _param(
             'subagent_gateway_profile', '副手网关密钥 Profile', 'model_routing', 'select', 'rsi-lab-kaggle-provider', ['kaggle', 'darvin'],
@@ -761,6 +845,10 @@ def build_param_schema() -> List[Dict[str, Any]]:
             'post_run.auto_u_local', 'essential', '完赛钩子产出宿主机结算单，默认单次调用只读 Agent 重整经验树。', '通过宿主机校验的活树可供后续轮次只读带入；失败时仍产出宿主机摘要。', options=[],
         ),
         _param(
+            'post_run_save_assets', '完赛保存可复用资产索引', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
+            'post_run.save_assets', 'essential', '控制本轮核准制品是否保留为后轮可选的 REUSABLE_ASSETS 索引（关闭不删除原证据，需开启完赛复盘）。', options=[],
+        ),
+        _param(
             'post_run_notify', '完赛与异常告警提醒', 'tools_compliance', 'boolean', True, ['kaggle', 'darvin'],
             'post_run.notify_on_complete', 'essential', '默认开启：完赛或异常退出写入 completion_event.json 与告警流，并在 24020 看板顶部提醒。', options=[],
         ),
@@ -847,6 +935,45 @@ def _coerce_param(meta: Dict[str, Any], raw: Any) -> Any:
                 seen_items.add(clean_it)
                 out_list.append(clean_it)
         return out_list
+    if ptype == "json":
+        if raw is None:
+            return []
+        parsed = raw
+        if isinstance(raw, str):
+            raw_s = raw.strip()
+            if not raw_s:
+                return []
+            try:
+                parsed = json.loads(raw_s)
+            except ValueError as exc:
+                raise ValueError(f"invalid_json:{key}") from exc
+        if key == "memory_sources":
+            if not isinstance(parsed, list):
+                raise ValueError("invalid_memory_sources:must_be_list")
+            out_mem: List[Dict[str, Any]] = []
+            seen_sids: set[str] = set()
+            for item in parsed:
+                if not isinstance(item, dict):
+                    raise ValueError("invalid_memory_sources:item_not_dict")
+                if any(k not in ("source_id", "parts") for k in item.keys()):
+                    raise ValueError("invalid_memory_sources:forbidden_private_key")
+                sid = str(item.get("source_id") or "").strip()
+                if not sid or sid in seen_sids:
+                    raise ValueError(f"invalid_memory_sources:bad_source_id:{sid}")
+                raw_parts = item.get("parts")
+                if not isinstance(raw_parts, list) or not raw_parts:
+                    raise ValueError(f"invalid_memory_sources:empty_parts:{sid}")
+                clean_parts: List[str] = []
+                for p in raw_parts:
+                    ps = str(p).strip()
+                    if ps not in _MEMORY_PARTS_SET:
+                        raise ValueError(f"invalid_memory_sources:bad_part:{ps}")
+                    if ps not in clean_parts:
+                        clean_parts.append(ps)
+                seen_sids.add(sid)
+                out_mem.append({"source_id": sid, "parts": clean_parts})
+            return out_mem
+        return parsed
     if ptype == "select":
         if raw is None:
             s = ""
@@ -910,6 +1037,10 @@ def _compute_inactive_param_keys(
         inactive.add("tree_source_id")
     if resolved.get("start_mode") != "resume":
         inactive.add("resume_run_id")
+    else:
+        inactive.update({"memory_sources", "memory_delivery_mode"})
+    if not resolved.get("post_run_auto_u_local", True):
+        inactive.update({"tree_writeback_enabled", "post_run_save_assets"})
     if resolved.get("gpu_borrow_mode") == "cpu_dynamic_borrow":
         inactive.update({"gpus", "gpu_indices"})
     else:
@@ -917,9 +1048,11 @@ def _compute_inactive_param_keys(
         if resolved.get("gpu_enabled") is False:
             inactive.update({"gpus", "gpu_indices", "min_free_gib"})
     if not resolved.get("subagent_enabled", True):
-        inactive.update({"subagent_model", "subagent_upstream", "subagent_gateway_profile", "subagent_thinking", "subagent_max_cost_usd"})
-    elif line == "kaggle" and resolved.get("subagent_upstream") != "gateway":
+        inactive.update({"subagent_model", "subagent_route_mode", "subagent_upstream", "subagent_gateway_profile", "subagent_thinking", "subagent_max_cost_usd"})
+    elif line == "kaggle" and resolved.get("subagent_upstream") not in ("gateway", "pool_routing"):
         inactive.update({"subagent_gateway_profile", "subagent_max_cost_usd"})
+    elif str(resolved.get("subagent_route_mode") or "") in (ROUTE_SUBSCRIPTION_ONLY, ROUTE_PERSONAL_THEN_SUBSCRIPTION, ROUTE_PERSONAL_ONLY):
+        inactive.add("subagent_gateway_profile")
     if line == "darvin" and resolved.get("model") != astra63.MODEL:
         inactive.add("quota_limit")
     if resolved.get("auth_mode") == "subscription":

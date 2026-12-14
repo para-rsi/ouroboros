@@ -9,7 +9,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integrations'))
 
 from gen2_harness import gpu_switch, resources
-from gen2_harness.gpu_switch import GpuSwitch
 from gen2_harness.sandbox import Sandbox, SandboxConfig
 
 
@@ -36,44 +35,13 @@ def mock_smi(monkeypatch):
     return SimpleNamespace(gpu_rows=gpu_rows, apps=apps)
 
 
-def test_busy_reserved_and_locked_cards_cannot_be_claimed(tmp_path, mock_smi, monkeypatch):
-    scheduler = tmp_path / 'scheduler.json'
-    scheduler.write_text(json.dumps({'reservations': {
-        'teammate': dict(index=4, host='gpu52', active=True),
-        'different-host': dict(index=2, host='gpu81', active=True),
-    }}))
+def test_card_inventory_tracks_foreign_vram_and_fails_closed(mock_smi, monkeypatch):
     monkeypatch.setattr(gpu_switch, 'sandbox_pids', lambda pid: {222} if pid == 123 else set())
-    leases = tmp_path / 'leases'
-    with GpuSwitch(0, 'gpu52', leases=leases, scheduler=scheduler) as current, \
-            GpuSwitch(3, 'gpu52', leases=leases, scheduler=scheduler):
-        status = current.status(123)
-        assert status == dict(gpu_index=0, gpu_foreign_used_mib=9000, gpu_free_mib=23000,
-                              gpu_contention=True, available_free_gpus=[2])
-        result = current.request('checkpoint saved after OOM', 123)
-        assert result['status'] == 'switch_scheduled' and result['new_gpu_index'] == 2
-        with pytest.raises(BlockingIOError):
-            with GpuSwitch(2, 'gpu52', leases=leases, scheduler=scheduler):
-                pytest.fail('another run acquired the pending replacement')
-        mock_smi.apps.append('999, GPU-card2, 2100')
-        assert current.advance()['status'] == 'replacement_busy'
-        assert current.index == 0
-        assert current.request('still contended', 123) == dict(status='no_free_gpu', available_free_gpus=[])
-        mock_smi.apps.pop()
-        assert current.request('replacement is idle now', 123)['status'] == 'switch_scheduled'
-        assert current.advance() == dict(status='switched', old_gpu_index=0, new_gpu_index=2,
-                                         reason='replacement is idle now')
-        with GpuSwitch(0, 'gpu52', leases=leases, scheduler=scheduler):
-            assert current.index == 2
-
-
-def test_gpu_telemetry_fails_closed(tmp_path, mock_smi):
-    scheduler = tmp_path / 'scheduler.json'
-    scheduler.write_text('bad JSON')
-    with GpuSwitch(0, 'gpu52', leases=tmp_path / 'leases', scheduler=scheduler) as current:
-        assert current.status(222)['available_free_gpus'] == []
-        mock_smi.apps.append('invalid response')
-        assert current.status(222)['gpu_free_mib'] is None
-        assert current.request('OOM')['status'] == 'no_free_gpu'
+    cards = gpu_switch.card_inventory(123)
+    assert cards[0].foreign_mib == 9000 and cards[0].free_mib == 23000
+    assert cards[1].foreign_mib == 2048 and cards[2].foreign_mib == 0
+    mock_smi.apps.append('invalid response')
+    assert gpu_switch.card_inventory(222) == {}
 
 
 @pytest.mark.parametrize('scope', ((False, False), (True, False), (True, True)))

@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from gen2_harness.relay_stream import StreamUsage
+from integrations.gen2_thin._relay_support import StreamUsage
+from integrations.gen2_ops import run_routing
 from integrations.gen2_ops.control_plane import PreflightBlocked, auth_preflight
 from integrations.gen2_thin.executor import Pi
 from integrations.gen2_thin.model_budget import Pricing, RequestBudget, default_accepted_upstream_models
@@ -597,17 +598,17 @@ def test_budget_route_preflights_both_subscription_and_subagent_gateway(tmp_path
             calls["token_validate"] += 1
             return "acct-test"
 
-    monkeypatch.setattr(gen2_run_mod, "local_private", lambda p: p)
-    monkeypatch.setattr(gen2_run_mod, "private_directory", lambda p: (Path(p).mkdir(parents=True, exist_ok=True), Path(p))[1])
-    monkeypatch.setattr(gen2_run_mod, "TokenStore", _FakeTokenStore)
+    monkeypatch.setattr(run_routing, "local_private", lambda p: p)
+    monkeypatch.setattr(run_routing, "private_directory", lambda p: (Path(p).mkdir(parents=True, exist_ok=True), Path(p))[1])
+    monkeypatch.setattr(run_routing, "TokenStore", _FakeTokenStore)
 
-    real_gateway = gen2_run_mod.gateway
+    real_gateway = run_routing.gateway
 
     def _spy_gateway(path, header):
         calls["gateway"].append((Path(path), header))
         return real_gateway(path, header)
 
-    monkeypatch.setattr(gen2_run_mod, "gateway", _spy_gateway)
+    monkeypatch.setattr(run_routing, "gateway", _spy_gateway)
 
     args = SimpleNamespace(
         state_root=state_root,

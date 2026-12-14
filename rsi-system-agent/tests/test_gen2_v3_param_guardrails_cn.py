@@ -278,11 +278,11 @@ def test_ntl_locked_rules_render_clean_opening_and_worker_card(tmp_path, has_pla
 
 
 def test_max_concurrent_subagents_profile_cli_and_resume_compat(tmp_path):
-    _, args_default = gen2_run.parse_and_validate_args(["--task", "traffic", "--mode", "replay"])
+    _, args_default = gen2_run.parse_and_validate_args(["--task", "kaggle", "--mode", "replay"])
     assert args_default.max_concurrent_subagents == DEFAULT_MAX_CONCURRENT_SUBAGENTS == 6
 
     _, args_custom = gen2_run.parse_and_validate_args([
-        "--task", "traffic", "--mode", "replay", "--max-concurrent-subagents", "4",
+        "--task", "kaggle", "--mode", "replay", "--max-concurrent-subagents", "4",
     ])
     assert args_custom.max_concurrent_subagents == 4
     pol = gen2_run.build_launch_policy(args_custom, resolved_vision=False)
@@ -311,8 +311,9 @@ def test_async_subagent_and_headless_compaction_ts_contracts_and_cn_char_truncat
     assert "roundToolCalls" in sub_src
 
     hc_src = Path(HEADLESS_COMPACTION_EXTENSION).read_text(encoding="utf-8")
-    assert "MAX_NOTES_CHARS = 6144" in hc_src
-    assert "MAX_FALSIFIED_CHARS = 4096" in hc_src
+    assert "MAX_SNAPSHOT_CHARS = 2000" in hc_src
+    assert "MAX_COMBINED_SUMMARY_CHARS = 8000" in hc_src
+    assert "MAX_EXCERPT_BYTES = 1200" in hc_src
     assert "computeCompactionBudget" in hc_src
     assert "readTailChars" in hc_src
     assert "Array.from(raw)" in hc_src
@@ -808,6 +809,6 @@ const jiti = createJiti({json.dumps(str(_PI_ROOT / "package.json"))}, {{
     assert out["lowEstTokens"] <= 1600
     assert out["lowChars"] < 2600
     assert out["lowFffd"] is False and out["lowLoneSurrogate"] is False
-    # 272k window retains full 6144 + 4096 tails
-    assert out["highChars"] > 10000
+    # 272k window stays strictly capped at compact MAX_SNAPSHOT_CHARS (<=2000) without corrupting CJK/emoji
+    assert out["lowChars"] < out["highChars"] <= 2000
     assert out["highFffd"] is False and out["highLoneSurrogate"] is False

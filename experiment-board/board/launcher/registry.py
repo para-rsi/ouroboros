@@ -10,12 +10,23 @@ import math
 import os
 import re
 from board.launcher import astra63
+from board.quota import (
+    DEFAULT_PERSONAL_RESERVE_CREDITS,
+    ROUTE_PERSONAL_THEN_RSI,
+    default_reserve_for_window,
+    export_pool_routing_catalog,
+)
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from board.tree_handoff import discover_published_trees
+from board.launcher.memory import (
+    build_target_memory_sources,
+    probe_runner_memory_context_support,
+    sanitize_public_memory_sources,
+)
 from board.launcher.schema import (
     _CARRYOVER_MOUNT_TOKENS,
     _BATCH_LLM_PARAMS,
@@ -142,38 +153,40 @@ class LauncherRegistryMixin:
         competition: Optional[str] = None,
         task_accounts_file: Optional[Path] = None,
         daily_limit: int = 5,
+        main_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """Aggregate sanitized Kaggle account pool metadata + today's remaining quota (NEVER reads tokens)."""
         today_utc = datetime.fromtimestamp(self._clock(), tz=timezone.utc).strftime("%Y-%m-%d")
         entries: Dict[str, Dict[str, Any]] = {}
 
-        # 1. Read pool.json (test accounts)
+        # 1. Read pool.json (test accounts; skipped for main-account-only contracts)
         pool_state_doc: Dict[str, Any] = {}
         if self.kaggle_pool_path is not None and self.kaggle_pool_path.is_file():
             pool_doc = _read_json_safe(self.kaggle_pool_path) or {}
             st_file = self.kaggle_pool_path.parent / "pool_state.json"
             if st_file.is_file():
                 pool_state_doc = _read_json_safe(st_file) or {}
-            for item in (pool_doc.get("accounts") or ()):
-                if not isinstance(item, dict):
-                    continue
-                owner = str(item.get("owner") or item.get("name") or "").strip().lower()
-                if not owner or not _SAFE_ACCOUNT_RE.match(owner):
-                    continue
-                alias = str(item.get("name") or owner).strip()
-                excluded_comps = [str(c).lower() for c in (item.get("exclude_competitions") or ()) if isinstance(c, str)]
-                is_excluded = bool(competition and competition.lower() in excluded_comps)
-                entries[owner] = {
-                    "account": owner,
-                    "alias": alias,
-                    "role": "main" if owner == _KAGGLE_MAIN_ACCOUNT else "test",
-                    "is_main": owner == _KAGGLE_MAIN_ACCOUNT,
-                    "enabled": bool(item.get("enabled", True)) and not is_excluded,
-                    "priority": int(item.get("priority") or 50),
-                    "reserve_final": int(item.get("reserve_final") or 0),
-                    "excluded_for_competition": is_excluded,
-                    "in_task_accounts_file": False,
-                }
+            if not main_only:
+                for item in (pool_doc.get("accounts") or ()):
+                    if not isinstance(item, dict):
+                        continue
+                    owner = str(item.get("owner") or item.get("name") or "").strip().lower()
+                    if not owner or not _SAFE_ACCOUNT_RE.match(owner):
+                        continue
+                    alias = str(item.get("name") or owner).strip()
+                    excluded_comps = [str(c).lower() for c in (item.get("exclude_competitions") or ()) if isinstance(c, str)]
+                    is_excluded = bool(competition and competition.lower() in excluded_comps)
+                    entries[owner] = {
+                        "account": owner,
+                        "alias": alias,
+                        "role": "main" if owner == _KAGGLE_MAIN_ACCOUNT else "test",
+                        "is_main": owner == _KAGGLE_MAIN_ACCOUNT,
+                        "enabled": bool(item.get("enabled", True)) and not is_excluded,
+                        "priority": int(item.get("priority") or 50),
+                        "reserve_final": int(item.get("reserve_final") or 0),
+                        "excluded_for_competition": is_excluded,
+                        "in_task_accounts_file": False,
+                    }
 
         # 2. Merge task-level accounts.json (if present)
         task_accts_set: set[str] = set()
@@ -182,6 +195,8 @@ class LauncherRegistryMixin:
             for acct_key, info in (tdoc.get("accounts") or {}).items():
                 owner = str(acct_key).strip().lower()
                 if not owner or not _SAFE_ACCOUNT_RE.match(owner):
+                    continue
+                if main_only and owner != _KAGGLE_MAIN_ACCOUNT:
                     continue
                 task_accts_set.add(owner)
                 if owner not in entries:
@@ -614,6 +629,8 @@ class LauncherRegistryMixin:
             tokens.extend(["ntl", "name-that-llm"])
         if "enveda" in low or "casmi" in low:
             tokens.extend(["enveda", "casmi"])
+        if "rogii" in low or "wellbore" in low:
+            tokens.extend(["rogii2", "rogii-2-wellbore-curve-tracing"])
         if "word_329" in low or "word329" in low:
             tokens.extend(["word_329", "word329", "word-329"])
         elif "word" in low:
@@ -869,14 +886,24 @@ class LauncherRegistryMixin:
 
             plat_doc = _read_json_safe(latest_dir / "platform_config.json") or {}
             acct_policy = latest_doc.get("account_policy") if isinstance(latest_doc.get("account_policy"), dict) else {}
+            acct_policy_accounts = {
+                str(k).strip().lower()
+                for k in (acct_policy.get("accounts") or {}).keys()
+                if str(k).strip()
+            }
             selected_acct = str(acct_policy.get("selected_account") or "").strip().lower()
             allowed_accts = [str(x).strip().lower() for x in (plat_doc.get("allowed_accounts") or []) if str(x).strip()]
+            main_only_contract = (
+                acct_policy_accounts == {_KAGGLE_MAIN_ACCOUNT}
+                and (not allowed_accts or set(allowed_accts) == {_KAGGLE_MAIN_ACCOUNT})
+            )
             task_accts_file = Path(str(plat_doc["accounts_file"])) if plat_doc.get("accounts_file") else None
             daily_limit = int(acct_policy.get("daily_limit") or 5)
             account_pool = self._discover_kaggle_accounts(
                 competition=comp,
                 task_accounts_file=task_accts_file,
                 daily_limit=daily_limit,
+                main_only=main_only_contract,
             )
 
             startpoints: List[Dict[str, Any]] = []
@@ -890,6 +917,17 @@ class LauncherRegistryMixin:
                 online_tools = [str(x) for x in (doc.get("online_tools") or []) if isinstance(x, str)]
                 ban_reason = _kaggle_startpoint_submission_ban(doc, td / "rules.md")
                 platform = _read_json_safe(td / "platform_config.json") or {}
+                sp_acct_policy = doc.get("account_policy") if isinstance(doc.get("account_policy"), dict) else {}
+                sp_accts = {
+                    str(k).strip().lower()
+                    for k in (sp_acct_policy.get("accounts") or {}).keys()
+                    if str(k).strip()
+                }
+                sp_allowed = [str(x).strip().lower() for x in (platform.get("allowed_accounts") or []) if str(x).strip()]
+                sp_main_only = (
+                    sp_accts == {_KAGGLE_MAIN_ACCOUNT}
+                    and (not sp_allowed or set(sp_allowed) == {_KAGGLE_MAIN_ACCOUNT})
+                )
                 asset_policy = td / "asset_policy.json"
                 ro_map = doc.get("readonly") if isinstance(doc.get("readonly"), dict) else {}
                 ro_mounts = sorted(str(k) for k in ro_map.keys() if str(k).strip())
@@ -927,8 +965,8 @@ class LauncherRegistryMixin:
                         "gpu_count": int(gpu_doc.get("gpu_count") or 1),
                         "online_tools": online_tools,
                         "account_allowlist": list(platform.get("allowed_accounts") or ()),
-                        "test_pool": not ban_reason and (doc.get("type") == "direct_zip" or
-                            doc.get("round_id") in ("ntl-oot15-v2.1", "ntl-oot15-v2-pack")),
+                        "test_pool": (not ban_reason and not sp_main_only and (doc.get("type") == "direct_zip" or
+                            doc.get("round_id") in ("ntl-oot15-v2.1", "ntl-oot15-v2-pack"))),
                         "platform_submissions_disabled": ban_reason is not None,
                         "platform_submissions_disabled_reason": ban_reason,
                         "has_valid_seed": not issues[td],
@@ -1032,6 +1070,11 @@ class LauncherRegistryMixin:
                 "tree_enabled": False,
                 "tree_writeback_enabled": True,
                 "isolate_cache": True,
+                "memory_sources": [],
+                "memory_delivery_mode": "manual",
+                "context_auto_compact": True,
+                "context_reset_interval_min": 0,
+                "context_reset_context_tokens": 0,
                 "run_label": "",
                 "image_profile": kaggle_img_opts[0]["value"],
                 "seconds": 21600,
@@ -1060,6 +1103,8 @@ class LauncherRegistryMixin:
                 "gateway_profile": default_sub_prof,
                 "subagent_enabled": bool(default_sub_model),
                 "subagent_model": default_sub_model,
+                "subagent_route_mode": ROUTE_PERSONAL_THEN_RSI,
+                "personal_reserve_credits": default_reserve_for_window(self._active_phanthy_window_kind()),
                 "subagent_upstream": "gateway",
                 "subagent_gateway_profile": default_sub_prof,
                 "subagent_thinking": "high",
@@ -1085,6 +1130,7 @@ class LauncherRegistryMixin:
                 "alt_worker_enabled": True,
                 "alt_worker_model": "claude-opus-5-5",
                 "post_run_auto_u_local": True,
+                "post_run_save_assets": True,
                 "post_run_notify": True,
                 "frozen_snapshot": "auto",
                 "default_skills": True,
@@ -1109,6 +1155,7 @@ class LauncherRegistryMixin:
                                    "handoff": handoff, "config_file": cfg})
             supported_keys = [p["key"] for p in _PARAM_SCHEMA_LIST if "kaggle" in p["lines"]]
             stop_sem = _stop_semantics_for_line("kaggle")
+            kaggle_mem_caps = probe_runner_memory_context_support(kaggle_script, workdir=self.kaggle_repo_dir, line="kaggle")
             targets[tid] = {
                 "id": tid,
                 "line": "kaggle",
@@ -1117,9 +1164,10 @@ class LauncherRegistryMixin:
                 "metric": latest_doc.get("metric"),
                 "competition_type": comp_type,
                 "competition_deadline_utc": latest_doc.get("submission_deadline"),
-                "test_account": selected_acct or (allowed_accts[0] if allowed_accts else None),
+                "test_account": None if main_only_contract else (selected_acct or (allowed_accts[0] if allowed_accts else None)),
                 "main_account_locked": _KAGGLE_MAIN_ACCOUNT,
                 "account_pool": account_pool,
+                "online_submit_enabled": not platform_disabled_latest,
                 "runner_kind": "kaggle_gen2_run",
                 "python_path": kaggle_py,
                 "script_path": kaggle_script,
@@ -1153,6 +1201,8 @@ class LauncherRegistryMixin:
                     "supports_host_profile": True,
                     "supports_greenfield": True,
                     "supports_resume": True,
+                    "supports_memory_v2": kaggle_mem_caps["supports_memory_v2"],
+                    "supports_context_reset": kaggle_mem_caps["supports_context_reset"],
                     "preflight_mode": "host_profile",
                     "clean_startpoint_id": clean_sp_id,
                     "warm_startpoint_id": warm_sp_id,
@@ -1160,6 +1210,12 @@ class LauncherRegistryMixin:
                     **stop_sem,
                 },
             }
+            targets[tid]["memory_sources_internal"] = build_target_memory_sources(
+                targets[tid],
+                gen2_runs=gen2_runs,
+                gen2_state_dir=self.gen2_state_dir,
+                output_root=self.kaggle_output_root,
+            )
 
         for target in targets.values():
             active_runs = self._find_active_same_competition_runs(target, gen2_runs=gen2_runs, sd_states=sd_states)
@@ -1689,7 +1745,8 @@ class LauncherRegistryMixin:
                                 "early_finish", "max_cost_usd", "subagent_max_cost_usd", "max_requests",
                                 "score_timeout", "delivery_timeout", "worker", "gpu_enabled", "gpu_indices",
                                 "min_free_gib", "cpus", "memory_gib", "shm_gib", "pids", "auth_mode",
-                                "model", "thinking", "gateway_profile", "judge_preset", "subagent_enabled", "subagent_model",
+                                "model", "thinking", "gateway_profile", "judge_preset", "judge_route_mode",
+                                "subagent_enabled", "subagent_model", "subagent_route_mode", "personal_reserve_credits",
                                 "subagent_gateway_profile", "subagent_thinking", "vision",
                                 *darvin_v012_toolbox_params,
                                 "post_run_notify",
@@ -1734,7 +1791,8 @@ class LauncherRegistryMixin:
                                 "image_profile", "seconds", "seal_buffer", "early_finish", "max_cost_usd",
                                 "subagent_max_cost_usd", "max_requests", "score_timeout", "delivery_timeout",
                                 "cpus", "memory_gib", "shm_gib", "pids", "model", "thinking",
-                                "gateway_profile", "judge_preset", "subagent_enabled", "subagent_model", "subagent_thinking",
+                                "gateway_profile", "judge_preset", "judge_route_mode", "subagent_enabled",
+                                "subagent_model", "subagent_route_mode", "personal_reserve_credits", "subagent_thinking",
                                 "vision",
                                 *darvin_v012_toolbox_params,
                                 "post_run_notify",
@@ -1743,7 +1801,11 @@ class LauncherRegistryMixin:
                     )
 
                 supported = [key for key in supported if not key.startswith("batch_llm_")]
-                for key in ("subagent_gateway_profile", "tree_enabled", "tree_writeback_enabled", "tree_source_id"):
+                for key in (
+                    "subagent_gateway_profile", "tree_enabled", "tree_writeback_enabled", "tree_source_id",
+                    "memory_sources", "memory_delivery_mode", "context_auto_compact",
+                    "context_reset_interval_min", "context_reset_context_tokens", "post_run_save_assets",
+                ):
                     if key not in supported:
                         supported.append(key)
                 if astra63.declared(spec):
@@ -1775,16 +1837,31 @@ class LauncherRegistryMixin:
                     "dr_allowed_providers": ["chatgpt_dr"],
                     "dr_allow_follow_up": False,
                     "tree_writeback_enabled": False,
+                    "memory_sources": [],
+                    "memory_delivery_mode": "manual",
+                    "context_auto_compact": True,
+                    "context_reset_interval_min": 0,
+                    "context_reset_context_tokens": 0,
+                    "post_run_save_assets": True,
                     "subagent_gateway_profile": gw_default,
                 }
                 defaults = {k: v for k, v in defaults.items() if not k.startswith("batch_llm_")}
                 if "judge_preset" not in defaults:
                     defaults["judge_preset"] = _DEFAULT_DARVIN_JUDGE_PRESET
+                if "judge_route_mode" not in defaults:
+                    defaults["judge_route_mode"] = ROUTE_PERSONAL_THEN_RSI
+                if "subagent_route_mode" not in defaults:
+                    defaults["subagent_route_mode"] = ROUTE_PERSONAL_THEN_RSI
+                if "personal_reserve_credits" not in defaults:
+                    defaults["personal_reserve_credits"] = default_reserve_for_window(self._active_phanthy_window_kind())
                 if rk == "darvin_ppt322_gen2":
                     defaults["resume_run_id"] = ""
                 if "post_run_notify" not in defaults:
                     defaults["post_run_notify"] = True
 
+                darvin_mem_caps = probe_runner_memory_context_support(
+                    script_path, workdir=workdir, line="darvin", lock_file=lock_file,
+                )
                 caps: Dict[str, Any] = {
                     "gpu_policy": str(spec.get("gpu_policy") or "optional"),
                     "multi_gpu": False,
@@ -1809,6 +1886,8 @@ class LauncherRegistryMixin:
                     "supports_greenfield": bool(spec.get("supports_greenfield", False)),
                     "supports_resume": bool(spec.get("supports_resume", rk == "darvin_ppt322_gen2")),
                     "supports_auto_u_local": True,
+                    "supports_memory_v2": darvin_mem_caps["supports_memory_v2"],
+                    "supports_context_reset": darvin_mem_caps["supports_context_reset"],
                     "preflight_mode": "host_profile",
                     "clean_startpoint_id": None,
                     "warm_startpoint_id": startpoints[0]["id"],
@@ -1854,6 +1933,12 @@ class LauncherRegistryMixin:
                     entry["tree_source_label"] = spec_tree_label
                 if rk == "darvin_word_delivery_gen2":
                     entry["supports_dr"] = bool(spec.get("supports_dr_when_primary_workdir", True)) and used_primary
+                entry["memory_sources_internal"] = build_target_memory_sources(
+                    entry,
+                    gen2_runs=gen2_runs,
+                    gen2_state_dir=self.gen2_state_dir,
+                    output_root=self.darvin_output_root,
+                )
                 targets[tid] = entry
                 seen_ids.add(tid)
             except Exception as exc:
@@ -1862,6 +1947,22 @@ class LauncherRegistryMixin:
 
 
     # ── Public API: GET /api/launcher/catalog ────────────────────────────────
+
+    def _active_phanthy_window_kind(self) -> Optional[str]:
+        provider = getattr(self, "phanthy_quota_provider", None)
+        if not callable(provider):
+            return None
+        try:
+            svc = provider()
+            if svc is None:
+                return None
+            snap = svc.get_snapshot()
+            if isinstance(snap, dict) and snap.get("available"):
+                wk = str(snap.get("window_kind") or "").strip().lower()
+                return wk or None
+        except Exception:
+            return None
+        return None
 
     def get_catalog(
         self,
@@ -1911,6 +2012,7 @@ class LauncherRegistryMixin:
                     "tree_available": bool(t.get("tree_path") or t.get("trees")),
                     "tree_sources": [{"id": rid, "label": _published_tree_label(entry), "startpoint_ids": entry.get("startpoint_ids")}
                                      for rid, entry in t.get("trees", {}).items()],
+                    "memory_sources": sanitize_public_memory_sources(t.get("memory_sources_internal") or ()),
                     "capabilities": dict(t.get("capabilities") or {}),
                     "defaults": dict(t["defaults"]),
                     "supported_params": list(t["supported_params"]),
@@ -2019,6 +2121,7 @@ class LauncherRegistryMixin:
             "kaggle_accounts": global_kaggle_accounts,
             "l2_proxy_presets": list(_L2_PROXY_PRESETS),
             "judge_presets": list(_DARVIN_JUDGE_PRESET_OPTIONS),
+            "pool_routing_catalog": export_pool_routing_catalog(window_kind=self._active_phanthy_window_kind()),
             "views": self.get_views(),
             "templates": self.get_templates().get("templates", []),
             "alerts_summary": {

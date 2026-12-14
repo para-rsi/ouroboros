@@ -151,7 +151,6 @@ def test_export_load_and_store_serves_frozen_gen1_without_scanning(tmp_path: Pat
         mlebench_source_dir=None,
         mlebench_data_dir=None,
         shared_gpu_sched_path=tmp_path / "no-sched.json",
-        legacy_gpu_sched_path=None,
         enable_live_kaggle=False,
         enable_auto_summary=False,
     )

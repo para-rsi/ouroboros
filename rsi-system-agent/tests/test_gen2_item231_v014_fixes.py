@@ -639,4 +639,4 @@ def test_p1_7_gpu16_preserves_disk4_symlink_canonicalization(tmp_path, monkeypat
 
 
 def test_v014_version_string():
-    assert GEN2_THIN_VERSION == "0.1.5"
+    assert GEN2_THIN_VERSION == "0.1.7"

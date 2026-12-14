@@ -1309,7 +1309,7 @@ function qtRenderMagazine(item) {
         const isRes = dispRes > 0 && remIdx >= dispRem - dispRes;
         const lowCls = rem !== null && rem <= 1 ? "is-avail-low" : "is-avail";
         cls = isRes ? `${lowCls} is-reserve` : lowCls;
-        label = isRes ? "剩余可用（RSI 预留终提）" : "剩余可用";
+        label = isRes ? "剩余可用（Ouroboros 预留终提）" : "剩余可用";
       }
     }
     cells.push(`<span class="qt-slot ${cls}" title="${escapeHtml(label)}"></span>`);
@@ -1543,7 +1543,7 @@ export function renderQuota(container, data, uiState, handlers) {
               <div class="qt-mid-bar mono" data-open-run="${escapeHtml(am.run_id || "")}" title="点击查看在跑实验详情">
                 <span class="qt-mid-left">
                   <i class="live-mini-dot"></i>
-                  <strong>${escapeHtml(am.run_name || "RSI 实盘")}</strong>
+                  <strong>${escapeHtml(am.run_name || "Ouroboros 实盘")}</strong>
                   <span>MID ${am.used_mid ?? 0}/${am.max_mid ?? "?"}</span>
                   ${stIsNum(am.reserve_final) ? `<span>预留终提 ${am.reserve_final}</span>` : ""}
                   ${am.in_flight_phase ? `<span class="mid-phase-pill">${escapeHtml(am.in_flight_phase)}</span>` : ""}
@@ -1593,7 +1593,7 @@ export function renderQuota(container, data, uiState, handlers) {
               q.source === "kaggle_live"
                 ? `Kaggle 实时${q.synced_at ? ` · ${fmtRelativeAgo(q.synced_at, nowEpoch)}` : ""}`
                 : q.source === "mid_ledger" || q.source === "mid_ledger_rolled"
-                  ? "RSI 本地账本"
+                  ? "Ouroboros 本地账本"
                   : "同步中";
 
             drawerHtml = `

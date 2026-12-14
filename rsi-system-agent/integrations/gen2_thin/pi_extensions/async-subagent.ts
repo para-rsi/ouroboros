@@ -12,6 +12,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -69,10 +70,13 @@ interface SubagentJob {
 	lastTool: string | null;
 	finalOutput: string;
 	errorMessage: string | null;
+	transientErrors: number;
+	autoResumeCount: number;
 	retryable: boolean;
 	failureKind: "infrastructure_rate_limit" | null;
 	child: ChildProcess | null;
 	timeoutTimer: ReturnType<typeof setTimeout> | null;
+	autoResumeTimer: ReturnType<typeof setTimeout> | null;
 	stopRequested: boolean;
 }
 
@@ -81,6 +85,11 @@ const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6;
 const RECENT_SUBAGENTS = 6;
 const STATUS_PREVIEW_CHARS = 400;
 const KILL_GRACE_MS = 3000;
+const MAX_AUTO_RESUMES = 2;
+const DEFAULT_AUTO_RESUME_BACKOFF_MS = [5000, 15000];
+const AUTO_RESUME_PROMPT = "上一轮遭遇上游瞬态断流，请从断点继续未完成步骤，不要重复已完成的工作。";
+const SUBAGENT_STATUS_LOG_MAX_BYTES = 1536;
+const SUBAGENT_STATUS_EVENT_PREVIEW_BYTES = 200;
 const DIRECTOR_BRIDGE_KEY = Symbol.for("gen2.director.bridge");
 
 interface DirectorBridge {
@@ -96,9 +105,11 @@ function getDirectorBridge(): DirectorBridge | null {
 const STALE_AFTER_RESTART_MSG =
 	"Subagent job_id no longer active after session restart; start a fresh subagent_start if needed";
 const PERMANENT_NON_RETRYABLE_RE =
-	/\b(?:budget_exhausted|alt_worker_call_cap_reached|alt_worker_director_only|alt_worker_endpoint_forbidden|alt_worker_quota_low|auth_hard_error|route_mismatch)\b/i;
+	/\b(?:budget_exhausted|alt_worker_call_cap_reached|alt_worker_director_only|alt_worker_endpoint_forbidden|alt_worker_quota_low|auth_hard_error|route_mismatch|policy_rejected|content_policy|quota_exhausted|insufficient_quota|invalid_api_key|model_not_allowed|permission_denied)\b/i;
 const RETRYABLE_RELAY_CODE_RE =
 	/\b(?:budget_in_flight|max_concurrent_subagents_reached|alt_worker_concurrency_limit)\b/i;
+const TRANSIENT_STREAM_RE =
+	/(?:in-stream error|\bgateway_rejected\b|\bbudget_in_flight\b|上游断流|\bUND_ERR_SOCKET\b|Connection closed|\bTransferEncodingError\b|stream ended before a terminal response event|\bupstream_disconnected\b)/i;
 const EXPLICIT_HTTP_429_RE =
 	/(?:(?:\bhttp(?:\/1\.[01]|\/2)?\s*|\bstatus(?:\s+code)?\s*[:=]?\s*|\berror\s*[:=]?\s*)429\b|\b429\s+too\s+many\s+requests\b|\btoo\s+many\s+requests\b|\brate[_ -]?limit(?:ed|ing)?\b)/i;
 
@@ -115,6 +126,51 @@ function isRateLimitedRetryableError(errMsg: string | null, stderrTail: string, 
 	if (!combined.trim() || PERMANENT_NON_RETRYABLE_RE.test(combined)) return false;
 	if (RETRYABLE_RELAY_CODE_RE.test(combined)) return true;
 	return roundToolCalls === 0 && EXPLICIT_HTTP_429_RE.test(combined);
+}
+
+function isTransientStreamRetryableError(errMsg: string | null, stderrTail: string): boolean {
+	const combined = `${errMsg || ""}\n${stderrTail || ""}`;
+	if (!combined.trim() || PERMANENT_NON_RETRYABLE_RE.test(combined)) return false;
+	return TRANSIENT_STREAM_RE.test(combined);
+}
+
+function resolveAutoResumeBackoffMs(attemptIndex: number): number {
+	const raw = (process.env.GEN2_SUBAGENT_AUTO_RESUME_BACKOFF_MS || "").trim();
+	if (raw) {
+		const parts = raw
+			.split(",")
+			.map((s) => Number.parseInt(s.trim(), 10))
+			.filter((n) => Number.isFinite(n) && n >= 0);
+		if (parts.length > 0) {
+			return parts[Math.min(attemptIndex, parts.length - 1)];
+		}
+	}
+	return DEFAULT_AUTO_RESUME_BACKOFF_MS[Math.min(attemptIndex, DEFAULT_AUTO_RESUME_BACKOFF_MS.length - 1)];
+}
+
+function resolveOutputTruncationExtPath(): string | null {
+	const envPath = (process.env.GEN2_OUTPUT_TRUNCATION_EXT || "").trim();
+	if (envPath && fs.existsSync(envPath)) return envPath;
+	const candidates: string[] = [];
+	try {
+		if (typeof __dirname === "string" && __dirname) {
+			candidates.push(path.join(__dirname, "output-truncation.ts"));
+		}
+	} catch {
+		// ESM runtime without __dirname
+	}
+	try {
+		if (typeof import.meta?.url === "string" && import.meta.url.startsWith("file://")) {
+			candidates.push(path.join(path.dirname(fileURLToPath(import.meta.url)), "output-truncation.ts"));
+		}
+	} catch {
+		// CJS runtime without import.meta.url
+	}
+	candidates.push("/inputs/pi-extensions/output-truncation.ts");
+	for (const cand of candidates) {
+		if (cand && fs.existsSync(cand)) return cand;
+	}
+	return null;
 }
 
 function readDiskMeta(jobId: string): Record<string, unknown> | null {
@@ -267,11 +323,87 @@ function extractTextFromMessage(msg: any): string {
 		.trim();
 }
 
-function readTailLines(filePath: string, maxLines: number): string[] {
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+	const buf = Buffer.from(text, "utf-8");
+	if (buf.length <= maxBytes) return text;
+	if (maxBytes <= 3) return buf.subarray(0, Math.max(0, maxBytes)).toString("utf-8").replace(/\uFFFD$/, "");
+	return buf.subarray(0, maxBytes - 3).toString("utf-8").replace(/\uFFFD$/, "") + "...";
+}
+
+function collapseWhitespace(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
+function formatCompactTimestamp(raw: unknown): string {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+		const ms = raw > 1e12 ? raw : raw * 1000;
+		return new Date(ms).toISOString().slice(11, 19) + "Z";
+	}
+	if (typeof raw === "string" && raw.trim()) {
+		return raw.trim().slice(0, 24);
+	}
+	return "";
+}
+
+function extractFirstToolCallName(msg: any): string {
+	if (!msg || !Array.isArray(msg.content)) return "";
+	for (const part of msg.content) {
+		if (part && part.type === "toolCall" && typeof part.name === "string" && part.name) {
+			return part.name;
+		}
+	}
+	return "";
+}
+
+function summarizeEventLine(line: string): string {
+	try {
+		const ev = JSON.parse(line);
+		if (ev && typeof ev === "object" && !Array.isArray(ev)) {
+			const ts = formatCompactTimestamp(ev.timestamp ?? ev.ts ?? ev.message?.timestamp);
+			const type = typeof ev.type === "string" && ev.type ? ev.type : "event";
+			const toolName =
+				(typeof ev.toolName === "string" && ev.toolName) ||
+				(typeof ev.tool_name === "string" && ev.tool_name) ||
+				extractFirstToolCallName(ev.message) ||
+				"";
+			let rawText = "";
+			if (ev.message && typeof ev.message === "object") {
+				rawText = extractTextFromMessage(ev.message);
+			} else if (typeof ev.text === "string") {
+				rawText = ev.text;
+			}
+			const textPreview = rawText ? truncateUtf8Bytes(collapseWhitespace(rawText), SUBAGENT_STATUS_EVENT_PREVIEW_BYTES) : "";
+			let rawErr = "";
+			if (typeof ev.message?.errorMessage === "string" && ev.message.errorMessage) {
+				rawErr = ev.message.errorMessage;
+			} else if (typeof ev.errorMessage === "string" && ev.errorMessage) {
+				rawErr = ev.errorMessage;
+			} else if (typeof ev.error === "string" && ev.error) {
+				rawErr = ev.error;
+			} else if (ev.message?.stopReason === "error") {
+				rawErr = "stopReason=error";
+			}
+			const errPreview = rawErr ? truncateUtf8Bytes(collapseWhitespace(rawErr), SUBAGENT_STATUS_EVENT_PREVIEW_BYTES) : "";
+
+			const parts: string[] = [];
+			if (ts) parts.push(`[${ts}]`);
+			parts.push(type);
+			if (toolName) parts.push(`tool=${toolName}`);
+			if (textPreview) parts.push(`text=${JSON.stringify(textPreview)}`);
+			if (errPreview) parts.push(`error=${JSON.stringify(errPreview)}`);
+			return parts.join(" ");
+		}
+	} catch {
+		// Never fall back to raw/truncated lines (could expose partial thinkingSignature blobs).
+	}
+	return "";
+}
+
+function readTailLines(filePath: string, maxLines: number, maxReadBytes = 64 * 1024, requireCompleteWindow = false): string[] {
 	try {
 		if (!fs.existsSync(filePath)) return [];
 		const stat = fs.statSync(filePath);
-		const readBytes = Math.min(stat.size, 64 * 1024);
+		const readBytes = Math.min(stat.size, maxReadBytes);
 		const fd = fs.openSync(filePath, "r");
 		const buf = Buffer.alloc(readBytes);
 		try {
@@ -279,11 +411,46 @@ function readTailLines(filePath: string, maxLines: number): string[] {
 		} finally {
 			fs.closeSync(fd);
 		}
-		const lines = buf.toString("utf-8").split(/\r?\n/).filter((l) => l.length > 0);
+		let raw = buf.toString("utf-8");
+		if (stat.size > readBytes) {
+			const firstNl = raw.indexOf("\n");
+			if (firstNl < 0) {
+				if (requireCompleteWindow) return [];
+			} else {
+				raw = raw.slice(firstNl + 1);
+			}
+		}
+		const lines = raw.split(/\r?\n/).filter((l) => l.length > 0);
 		return lines.slice(-Math.max(1, maxLines));
 	} catch {
 		return [];
 	}
+}
+
+function readSummarizedLogEvents(
+	filePath: string,
+	maxEvents: number,
+	maxTotalBytes = SUBAGENT_STATUS_LOG_MAX_BYTES,
+): string[] {
+	const rawLines = readTailLines(filePath, maxEvents, 256 * 1024, true);
+	if (rawLines.length === 0) return [];
+	const summaries = rawLines.map(summarizeEventLine).filter((s) => s.length > 0);
+	const out: string[] = [];
+	let usedBytes = 0;
+	for (let i = summaries.length - 1; i >= 0; i--) {
+		const item = summaries[i];
+		const cost = Buffer.byteLength(item, "utf-8") + 4;
+		if (out.length > 0 && usedBytes + cost > maxTotalBytes) {
+			break;
+		}
+		if (out.length === 0 && cost > maxTotalBytes) {
+			out.unshift(truncateUtf8Bytes(item, Math.max(64, maxTotalBytes - 16)));
+			break;
+		}
+		out.unshift(item);
+		usedBytes += cost;
+	}
+	return out;
 }
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
@@ -353,6 +520,8 @@ function serializeMeta(job: SubagentJob): Record<string, unknown> {
 		session_path: job.sessionPath,
 		inbox_path: job.inboxPath,
 		error_message: job.errorMessage,
+		transient_errors: job.transientErrors,
+		auto_resume_count: job.autoResumeCount,
 		final_output_preview: job.finalOutput.slice(0, 4000),
 	};
 }
@@ -596,7 +765,14 @@ export default function (pi: ExtensionAPI) {
 		promptText: string,
 		timeoutSec: number,
 		directorOnlyModelIds: Set<string> = new Set<string>(),
+		absoluteDeadlineMs?: number | null,
 	) => {
+		const roundDeadlineMs =
+			absoluteDeadlineMs !== undefined
+				? absoluteDeadlineMs
+				: timeoutSec > 0 && Number.isFinite(timeoutSec)
+					? Date.now() + timeoutSec * 1000
+					: null;
 		const myGen = job.generation + 1;
 		job.generation = myGen;
 		job.slotHeld = true;
@@ -604,11 +780,47 @@ export default function (pi: ExtensionAPI) {
 		job.timeoutTriggered = false;
 		job.roundToolCalls = 0;
 
+		if (roundDeadlineMs !== null && Date.now() >= roundDeadlineMs) {
+			job.timeoutTriggered = true;
+			job.slotHeld = false;
+			job.terminating = false;
+			job.child = null;
+			job.pid = null;
+			job.status = "timeout";
+			job.exitCode = 124;
+			job.errorMessage = `subagent timed out after ${timeoutSec}s`;
+			job.finishedAt = Date.now() / 1000;
+			const meta = serializeMeta(job);
+			writeJsonAtomic(job.metaPath, meta);
+			writeJsonAtomic(job.summaryPath, meta);
+			if (!shuttingDown && !job.stopRequested) {
+				try {
+					pi.sendMessage(
+						{
+							customType: "subagent_done",
+							content:
+								`[subagent_done] job_id=${job.jobId} agent=${job.agent} status=timeout round=${job.round} elapsed=${meta.elapsed_sec}s\n` +
+								(job.errorMessage || "").slice(0, STATUS_PREVIEW_CHARS),
+							display: true,
+							details: briefStatus(meta),
+						},
+						{ triggerTurn: true, deliverAs: "followUp" },
+					);
+				} catch {
+					// session may already be disposed
+				}
+			}
+			notifyWakeup("subagent", job.jobId);
+			return;
+		}
+
 		const childAgentDir = prepareChildAgentDir(getAgentDir(), job, directorOnlyModelIds);
+		const outputTruncationExtPath = resolveOutputTruncationExtPath();
 		const args: string[] = [
 			"--offline",
 			"--no-mcp",
 			"--no-extensions",
+			...(outputTruncationExtPath ? ["--extension", outputTruncationExtPath] : []),
 			"--no-skills",
 			"--no-context-files",
 			"--no-prompt-templates",
@@ -677,6 +889,7 @@ export default function (pi: ExtensionAPI) {
 		let stdoutBuf = "";
 		let stderrTail = "";
 		let settled = false;
+		let sawErrorEventThisRound = false;
 
 		const parseEventLine = (line: string) => {
 			if (!line.trim() || job.generation !== myGen) return;
@@ -691,8 +904,15 @@ export default function (pi: ExtensionAPI) {
 					job.turns += 1;
 					const txt = extractTextFromMessage(ev.message);
 					if (txt) job.finalOutput = txt;
-					if (ev.message.stopReason === "error" && ev.message.errorMessage) {
-						job.errorMessage = String(ev.message.errorMessage);
+					if (ev.message.stopReason === "error") {
+						job.transientErrors += 1;
+						sawErrorEventThisRound = true;
+						if (ev.message.errorMessage) {
+							job.errorMessage = String(ev.message.errorMessage);
+						}
+					} else {
+						// Clear any stale error from an earlier recovered assistant turn.
+						job.errorMessage = null;
 					}
 					writeJsonAtomic(job.metaPath, serializeMeta(job));
 				}
@@ -790,7 +1010,8 @@ export default function (pi: ExtensionAPI) {
 			notifyWakeup("subagent", job.jobId);
 		};
 
-		if (timeoutSec > 0 && Number.isFinite(timeoutSec)) {
+		if (roundDeadlineMs !== null) {
+			const remainingMs = Math.max(1, roundDeadlineMs - Date.now());
 			job.timeoutTimer = setTimeout(() => {
 				if (job.generation === myGen && job.slotHeld && !job.terminating) {
 					job.timeoutTriggered = true;
@@ -799,7 +1020,7 @@ export default function (pi: ExtensionAPI) {
 					writeJsonAtomic(job.metaPath, serializeMeta(job));
 					killProcessGroup(job.pid, false);
 				}
-			}, timeoutSec * 1000);
+			}, remainingMs);
 			job.timeoutTimer.unref();
 		}
 
@@ -808,6 +1029,10 @@ export default function (pi: ExtensionAPI) {
 		});
 
 		child.on("close", (code, sig) => {
+			if (stdoutBuf.trim()) {
+				parseEventLine(stdoutBuf);
+				stdoutBuf = "";
+			}
 			if (job.stopRequested) {
 				finalize("stopped", code, null);
 				return;
@@ -818,10 +1043,154 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (code === 0 && !job.errorMessage) {
 				finalize("completed", 0, null);
-			} else {
-				const msg = job.errorMessage || (sig ? `terminated by signal ${sig}` : `exited with code ${code}`);
-				finalize("failed", code ?? 1, msg);
+				return;
 			}
+
+			const msg = job.errorMessage || (sig ? `terminated by signal ${sig}` : `exited with code ${code}`);
+			let hasSessionFile = false;
+			try {
+				hasSessionFile = fs.existsSync(job.sessionPath) && fs.statSync(job.sessionPath).size > 0;
+			} catch {
+				hasSessionFile = false;
+			}
+			const canAutoResume =
+				!settled &&
+				job.generation === myGen &&
+				!shuttingDown &&
+				!bridge?.shutdownSignaled &&
+				!finishRequested &&
+				!job.stopRequested &&
+				!job.timeoutTriggered &&
+				job.autoResumeCount < MAX_AUTO_RESUMES &&
+				hasSessionFile &&
+				isTransientStreamRetryableError(msg, stderrTail);
+
+			if (canAutoResume) {
+				const backoffMs = resolveAutoResumeBackoffMs(job.autoResumeCount);
+				const remainingAfterBackoffMs =
+					roundDeadlineMs !== null ? roundDeadlineMs - Date.now() - backoffMs : null;
+				if (remainingAfterBackoffMs !== null && remainingAfterBackoffMs <= 0) {
+					job.timeoutTriggered = true;
+					finalize(
+						"timeout",
+						124,
+						`subagent timed out after ${timeoutSec}s (auto-resume backoff ${backoffMs}ms exceeds deadline)`,
+					);
+					return;
+				}
+				settled = true;
+				cleanupDirectorModelsFile(job, childAgentDir);
+				if (job.timeoutTimer) {
+					clearTimeout(job.timeoutTimer);
+					job.timeoutTimer = null;
+				}
+				logStream.end();
+				stderrStream.end();
+				job.child = null;
+				job.pid = null;
+				job.exitCode = code;
+				job.autoResumeCount += 1;
+				job.round += 1;
+				if (!sawErrorEventThisRound) {
+					job.transientErrors += 1;
+				}
+				job.errorMessage = null;
+				job.status = "running";
+				job.slotHeld = true;
+				writeJsonAtomic(job.metaPath, serializeMeta(job));
+				job.autoResumeTimer = setTimeout(() => {
+					job.autoResumeTimer = null;
+					if (job.generation !== myGen) return;
+					if (
+						shuttingDown ||
+						bridge?.shutdownSignaled ||
+						finishRequested ||
+						job.stopRequested ||
+						job.timeoutTriggered
+					) {
+						job.slotHeld = false;
+						job.terminating = false;
+						job.status = job.stopRequested ? "stopped" : job.timeoutTriggered ? "timeout" : "failed";
+						if (job.status === "failed" && !job.errorMessage) job.errorMessage = msg;
+						job.finishedAt = Date.now() / 1000;
+						const meta = serializeMeta(job);
+						writeJsonAtomic(job.metaPath, meta);
+						writeJsonAtomic(job.summaryPath, meta);
+						notifyWakeup("subagent", job.jobId);
+						return;
+					}
+					if (roundDeadlineMs !== null && Date.now() >= roundDeadlineMs) {
+						job.timeoutTriggered = true;
+						job.slotHeld = false;
+						job.terminating = false;
+						job.child = null;
+						job.pid = null;
+						job.status = "timeout";
+						job.exitCode = 124;
+						job.errorMessage = `subagent timed out after ${timeoutSec}s`;
+						job.finishedAt = Date.now() / 1000;
+						const meta = serializeMeta(job);
+						writeJsonAtomic(job.metaPath, meta);
+						writeJsonAtomic(job.summaryPath, meta);
+						if (!shuttingDown && !job.stopRequested) {
+							try {
+								pi.sendMessage(
+									{
+										customType: "subagent_done",
+										content:
+											`[subagent_done] job_id=${job.jobId} agent=${job.agent} status=timeout round=${job.round} elapsed=${meta.elapsed_sec}s\n` +
+											(job.errorMessage || "").slice(0, STATUS_PREVIEW_CHARS),
+										display: true,
+										details: briefStatus(meta),
+									},
+									{ triggerTurn: true, deliverAs: "followUp" },
+								);
+							} catch {
+								// session may already be disposed
+							}
+						}
+						notifyWakeup("subagent", job.jobId);
+						return;
+					}
+					const nextRemainingSec =
+						roundDeadlineMs !== null ? (roundDeadlineMs - Date.now()) / 1000 : timeoutSec;
+					try {
+						launchChild(job, AUTO_RESUME_PROMPT, nextRemainingSec, directorOnlyModelIds, roundDeadlineMs);
+					} catch (err) {
+						const errText = err instanceof Error ? err.message : String(err);
+						job.slotHeld = false;
+						job.terminating = false;
+						job.child = null;
+						job.status = "failed";
+						job.errorMessage = errText;
+						job.finishedAt = Date.now() / 1000;
+						const meta = serializeMeta(job);
+						writeJsonAtomic(job.metaPath, meta);
+						writeJsonAtomic(job.summaryPath, meta);
+						if (!shuttingDown && !job.stopRequested) {
+							try {
+								pi.sendMessage(
+									{
+										customType: "subagent_done",
+										content:
+											`[subagent_done] job_id=${job.jobId} agent=${job.agent} status=failed round=${job.round} elapsed=${meta.elapsed_sec}s\n` +
+											errText.slice(0, STATUS_PREVIEW_CHARS),
+										display: true,
+										details: briefStatus(meta),
+									},
+									{ triggerTurn: true, deliverAs: "followUp" },
+								);
+							} catch {
+								// session may already be disposed
+							}
+						}
+						notifyWakeup("subagent", job.jobId);
+					}
+				}, backoffMs);
+				return;
+			}
+
+			finalize("failed", code ?? 1, msg);
 		});
 	};
 
@@ -838,6 +1207,10 @@ export default function (pi: ExtensionAPI) {
 			if (job.timeoutTimer) {
 				clearTimeout(job.timeoutTimer);
 				job.timeoutTimer = null;
+			}
+			if (job.autoResumeTimer) {
+				clearTimeout(job.autoResumeTimer);
+				job.autoResumeTimer = null;
 			}
 			if (job.slotHeld || job.status === "running" || job.terminating) {
 				job.stopRequested = true;
@@ -997,10 +1370,13 @@ export default function (pi: ExtensionAPI) {
 				lastTool: null,
 				finalOutput: "",
 				errorMessage: null,
+				transientErrors: 0,
+				autoResumeCount: 0,
 				retryable: false,
 				failureKind: null,
 				child: null,
 				timeoutTimer: null,
+				autoResumeTimer: null,
 				stopRequested: false,
 			};
 			jobs.set(jobId, job);
@@ -1062,8 +1438,10 @@ export default function (pi: ExtensionAPI) {
 						ok: true,
 						...meta,
 						final_output: job.finalOutput.slice(0, 8000),
-						recent_log_lines: readTailLines(job.logPath, tailLines),
-						recent_stderr_lines: readTailLines(job.stderrPath, 10),
+						recent_log_lines: readSummarizedLogEvents(job.logPath, tailLines),
+						recent_stderr_lines: readTailLines(job.stderrPath, 10).map((l) =>
+							truncateUtf8Bytes(collapseWhitespace(l), SUBAGENT_STATUS_EVENT_PREVIEW_BYTES),
+						),
 					};
 					return {
 						content: [{ type: "text", text: JSON.stringify(payload, null, full ? 2 : undefined) }],
@@ -1078,7 +1456,7 @@ export default function (pi: ExtensionAPI) {
 					const payload = !full ? { ok: true, ...briefStatus(normalized, true) } : {
 						ok: true,
 						...normalized,
-						recent_log_lines: logPath ? readTailLines(logPath, tailLines) : [],
+						recent_log_lines: logPath ? readSummarizedLogEvents(logPath, tailLines) : [],
 					};
 					return {
 						content: [{ type: "text", text: JSON.stringify(payload, null, full ? 2 : undefined) }],
@@ -1199,7 +1577,9 @@ export default function (pi: ExtensionAPI) {
 
 			const prevStatus = job.status;
 			const prevRound = job.round;
+			const prevAutoResumeCount = job.autoResumeCount;
 			job.round += 1;
+			job.autoResumeCount = 0;
 			const timeoutSec = params.timeout_sec ?? DEFAULT_SUBAGENT_TIMEOUT_SEC;
 			const directorOnlyModelIds = collectDirectorOnlyModelIds(discoverProfiles(ctx.cwd));
 			try {
@@ -1207,6 +1587,7 @@ export default function (pi: ExtensionAPI) {
 			} catch (err) {
 				const errMsg = err instanceof Error ? err.message : String(err);
 				job.round = prevRound;
+				job.autoResumeCount = prevAutoResumeCount;
 				job.slotHeld = false;
 				job.terminating = false;
 				job.child = null;
@@ -1278,6 +1659,10 @@ export default function (pi: ExtensionAPI) {
 			if (job.timeoutTimer) {
 				clearTimeout(job.timeoutTimer);
 				job.timeoutTimer = null;
+			}
+			if (job.autoResumeTimer) {
+				clearTimeout(job.autoResumeTimer);
+				job.autoResumeTimer = null;
 			}
 			if (wasRunning) {
 				job.stopRequested = true;

@@ -329,7 +329,6 @@ def test_http_api_lines_and_gen2_notes_endpoints(tmp_path: Path) -> None:
         harvest_jobs_path=None,
         enable_live_kaggle=False,
         shared_gpu_sched_path=tmp_path / "no-sched.json",
-        legacy_gpu_sched_path=None,
     )
     store = BoardStateStore(cfg, systemd_discoverer=lambda: [], cockpit_fetcher=lambda u, t: None)
     srv = create_server(cfg, store)
@@ -583,3 +582,106 @@ def test_gen2_writer_lock_liveness_without_gpu_lease(tmp_path: Path) -> None:
     )
     parsed_locks = _read_proc_flock_writes(mock_locks)
     assert parsed_locks == {(0x103, 0x02, 99999)}
+
+
+def test_gen2_skips_aborted_dirs_and_expires_stale_unleased_runs(tmp_path: Path) -> None:
+    disk4 = tmp_path / "disk4"
+    evo_runs = disk4 / "rsi-research" / "surface_evo_r1_20261208" / "runs"
+    t_now = 1800000000.0
+
+    # 1) Underscore-prefixed aborted scratch directories must be skipped by discovery
+    for prefix in ("_aborted-gpu-switch-", "_aborted2-gpu-switch-"):
+        _write_json(
+            evo_runs / f"{prefix}evo-r1-v0-denoising-dirty-documents-s1337" / "BOARD_SUMMARY.json",
+            {
+                "schema": "gen2-thin-board-v1",
+                "run_id": "evo-r1-v0-denoising-dirty-documents-s1337",
+                "phase": "research",
+                "heartbeat": t_now - 3600.0,
+                "remaining_sec": 486,
+            },
+        )
+
+    # Normal sealed sibling run under /rsi-research/ must stay discovered and infer line="research"
+    _write_json(
+        evo_runs / "evo-r1-v0-denoising-dirty-documents-s1337" / "BOARD_SUMMARY.json",
+        {
+            "schema": "gen2-thin-board-v1",
+            "run_id": "evo-r1-v0-denoising-dirty-documents-s1337",
+            "phase": "sealed",
+            "heartbeat": t_now - 3600.0,
+        },
+    )
+
+    # 2) Non-underscore run with no gpu_lease / no private_dir and expired research_end/submission_end + stale heartbeat
+    _write_json(
+        disk4 / "gen2-runs" / "stale-deadline-run" / "BOARD_SUMMARY.json",
+        {
+            "schema": "gen2-thin-board-v1",
+            "run_id": "stale-deadline-run",
+            "phase": "research",
+            "heartbeat": t_now - 3600.0,
+            "research_end": t_now - 1000.0,
+            "submission_end": t_now - 950.0,
+            "remaining_sec": 500,
+            "container_id": "cid-stale-deadline",
+        },
+    )
+
+    # 3) Non-underscore run without research_end/submission_end whose updated_at + remaining_sec expired
+    _write_json(
+        disk4 / "gen2-runs" / "stale-rem-run" / "BOARD_SUMMARY.json",
+        {
+            "schema": "gen2-thin-board-v1",
+            "run_id": "stale-rem-run",
+            "phase": "research",
+            "heartbeat": t_now - 1800.0,
+            "remaining_sec": 300,
+            "container_id": "cid-stale-rem",
+        },
+    )
+
+    # 4) Control run with fresh heartbeat and future deadline stays running
+    _write_json(
+        disk4 / "gen2-runs" / "fresh-run" / "BOARD_SUMMARY.json",
+        {
+            "schema": "gen2-thin-board-v1",
+            "run_id": "fresh-run",
+            "phase": "research",
+            "heartbeat": t_now - 30.0,
+            "research_end": t_now + 1200.0,
+            "remaining_sec": 1200,
+            "container_id": "cid-fresh",
+        },
+    )
+
+    runs = load_gen2_runs([str(disk4)], now=t_now)
+    by_name = {r["name"]: r for r in runs}
+
+    assert "_aborted-gpu-switch-evo-r1-v0-denoising-dirty-documents-s1337" not in by_name
+    assert "_aborted2-gpu-switch-evo-r1-v0-denoising-dirty-documents-s1337" not in by_name
+    assert len(runs) == 4
+
+    evo = by_name["evo-r1-v0-denoising-dirty-documents-s1337"]
+    assert evo["phase"] == "sealed"
+    assert evo["line"] == "research"
+
+    stale_dl = by_name["stale-deadline-run"]
+    assert stale_dl["effective_status"] == "crashed"
+    assert stale_dl["phase"] == "expired"
+    assert stale_dl["remaining_sec"] is None
+    assert stale_dl["container_id"] is None
+    assert "deadline expired" in (stale_dl["last_error"] or "")
+
+    stale_rem = by_name["stale-rem-run"]
+    assert stale_rem["effective_status"] == "crashed"
+    assert stale_rem["phase"] == "expired"
+    assert stale_rem["remaining_sec"] is None
+    assert stale_rem["container_id"] is None
+
+    fresh = by_name["fresh-run"]
+    assert fresh["effective_status"] == "running"
+    assert fresh["phase"] == "research"
+    assert fresh["remaining_sec"] == 1200
+    assert fresh["container_id"] == "cid-fresh"
+

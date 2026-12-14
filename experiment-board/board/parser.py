@@ -48,6 +48,9 @@ _COMPETITION_PREFIXES: Tuple[Tuple[str, str], ...] = (
     ("ntl_", "name-that-llm"),
     ("ntl-", "name-that-llm"),
     ("soil", "soil-grain-size-from-photos"),
+    ("rogii2", "rogii-2-wellbore-curve-tracing"),
+    ("rogii-2", "rogii-2-wellbore-curve-tracing"),
+    ("rogii_", "rogii-2-wellbore-curve-tracing"),
 )
 _TASK_STATUS_ORDER = {
     "running": 0,

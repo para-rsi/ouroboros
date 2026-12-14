@@ -921,5 +921,5 @@ def test_p1_6_rsi_research_tab_wires_uistate_to_gen2_ai_summary() -> None:
     gen2_ui_src = (web_root / "gen2_ui.js").read_text(encoding="utf-8")
     overview_src = (web_root / "overview.js").read_text(encoding="utf-8")
     assert "export function renderRsiResearchLineView(rsiData, gen2Runs, nowEpoch, uiState = null)" in gen2_ui_src
-    assert 'renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Gen 2 / Pi 1.8.0 实跑轨迹", uiState })' in gen2_ui_src
+    assert 'renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Ouroboros / Pi 1.8.0 实跑轨迹", uiState })' in gen2_ui_src
     assert overview_src.count("renderRsiResearchLineView(rsiResearchData, gen2Runs, nowEpoch, uiState)") == 2

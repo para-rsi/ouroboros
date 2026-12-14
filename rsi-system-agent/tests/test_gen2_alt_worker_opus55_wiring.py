@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sys
 
 import pytest
 
+from test_gen2_thin_ops import fixture_task
 from integrations.gen2_thin.executor import Pi
 from integrations.gen2_thin.profile import (
     DEFAULT_ALT_WORKER_KEY_FILE,
@@ -140,47 +142,73 @@ def test_rsi_research_strictly_forbids_alt_worker_profile_and_cli(tmp_path: Path
         gen2_run.resolve_launch_controls(args)
 
 
+def _write_kaggle_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    budget_doc: dict,
+    rules_text: str = "# Rules\nZero NIST.\n",
+) -> tuple[Path, Path]:
+    monkeypatch.setattr("integrations.gen2_ops.control_plane.current_host", lambda: "gpu16")
+    binding = fixture_task(tmp_path / "kaggle-task")
+    binding.root.chmod(0o700)
+    contract = {
+        **asdict(binding.task),
+        "online_tools": ["web_search"],
+        "auth_mode": "subscription",
+        "pi_api": "openai-responses",
+        "env_root": str(gen2_run.LOCAL / "alt-worker-test-env"),
+        "model_budget": budget_doc,
+        "model": budget_doc["pricing"]["model"],
+        "context_window": budget_doc["pricing"]["context_window"],
+    }
+    contract_path = tmp_path / "kaggle_contract.json"
+    rules_file = tmp_path / "rules.md"
+    contract_path.write_text(json.dumps(contract), encoding="utf-8")
+    rules_file.write_text(rules_text, encoding="utf-8")
+    contract_path.chmod(0o600)
+    rules_file.chmod(0o600)
+    return contract_path, rules_file
+
+
 def test_preflight_and_pi_agent_wiring_enabled_vs_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_key_file(tmp_path, monkeypatch)
     # Build minimal gateway env for subagent
     gw_env = tmp_path / "gw.env"
     gw_env.write_text("OPENAI_API_KEY=sk-test-subagent\nOPENAI_BASE_URL=http://127.0.0.1:4001/v1\n", encoding="utf-8")
+    gw_env.chmod(0o600)
 
-    # Minimal synthetic model_budget
-    budget_file = tmp_path / "model_budget.json"
-    budget_file.write_text(
-        json.dumps({
-            "max_cost_usd": "10.00",
-            "pricing": {
-                "model": "gpt-6.2-astra",
-                "context_window": 200000,
-                "max_output_tokens": 8192,
-                "input_per_million": "1.25",
-                "output_per_million": "10.0",
-            },
-            "subagent_model": "phanrouter-PR-O-6.2-sol",
-            "subagent_pricing": {
-                "model": "phanrouter-PR-O-6.2-sol",
-                "context_window": 200000,
-                "max_output_tokens": 8192,
-                "input_per_million": "0.5",
-                "output_per_million": "2.0",
-            },
-        }),
-        encoding="utf-8",
-    )
-    rules_file = tmp_path / "rules.md"
-    rules_file.write_text("# Rules\nZero NIST.\n", encoding="utf-8")
+    budget_doc = {
+        "max_cost_usd": "10.00",
+        "pricing": {
+            "model": "gpt-6.2-astra",
+            "context_window": 200000,
+            "max_output_tokens": 8192,
+            "input_per_million": "1.25",
+            "output_per_million": "10.0",
+        },
+        "subagent_model": "phanrouter-PR-O-6.2-sol",
+        "subagent_pricing": {
+            "model": "phanrouter-PR-O-6.2-sol",
+            "context_window": 200000,
+            "max_output_tokens": 8192,
+            "input_per_million": "0.5",
+            "output_per_million": "2.0",
+        },
+    }
+    contract_path, rules_file = _write_kaggle_fixture(tmp_path, monkeypatch, budget_doc=budget_doc)
 
     parser = gen2_run.build_parser()
     base_argv = [
         "--preflight-only",
-        "--task", "traffic",
+        "--task", "kaggle",
         "--mode", "live",
-        "--dry-run",
         "--worker", "gpu16",
         "--auth-mode", "subscription",
-        "--model-budget", str(budget_file),
+        "--disable-search",
+        "--disable-egress",
+        "--disable-dr",
+        "--kaggle-contract", str(contract_path),
         "--subagent-model", "phanrouter-PR-O-6.2-sol",
         "--subagent-upstream", "gateway",
         "--subagent-gateway-env", str(gw_env),
@@ -223,7 +251,7 @@ def test_preflight_and_pi_agent_wiring_enabled_vs_disabled(tmp_path: Path, monke
     )
     pi.configure(
         pub, pf_on["opening_md_preview"],
-        rules_summary=gen2_run.traffic.task_briefing(args_on.judge_case.resolve()),
+        rules_summary=rules_file.read_text(encoding="utf-8"),
     )
     alt_md = (pub / "agents" / "alt-worker.md").read_text(encoding="utf-8")
     assert "claude-opus-5-5" in alt_md
@@ -347,32 +375,29 @@ def test_finding3_kaggle_profile_omitting_alt_worker_model_defaults_to_opus55(tm
 
 def test_finding4_subagent_and_primary_model_conflict_with_director_only_alt_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_key_file(tmp_path, monkeypatch)
-    budget_file = tmp_path / "model_budget.json"
-    budget_file.write_text(
-        json.dumps({
-            "max_cost_usd": "10.00",
-            "pricing": {
-                "model": "gpt-6.2-astra",
-                "context_window": 200000,
-                "max_output_tokens": 8192,
-                "input_per_million": "1.25",
-                "output_per_million": "10.0",
-            },
-        }),
-        encoding="utf-8",
-    )
-    rules_file = tmp_path / "rules.md"
-    rules_file.write_text("# Rules\n", encoding="utf-8")
+    budget_doc = {
+        "max_cost_usd": "10.00",
+        "pricing": {
+            "model": "gpt-6.2-astra",
+            "context_window": 200000,
+            "max_output_tokens": 8192,
+            "input_per_million": "1.25",
+            "output_per_million": "10.0",
+        },
+    }
+    contract_path, rules_file = _write_kaggle_fixture(tmp_path, monkeypatch, budget_doc=budget_doc, rules_text="# Rules\n")
 
     # --subagent-model claude-opus-5-5 collides with director_only alt_worker (claude-opus-5-5) -> fail closed in preflight
     _, args_clash = gen2_run.parse_and_validate_args([
         "--preflight-only",
-        "--task", "traffic",
+        "--task", "kaggle",
         "--mode", "live",
-        "--dry-run",
         "--worker", "gpu16",
         "--auth-mode", "subscription",
-        "--model-budget", str(budget_file),
+        "--disable-search",
+        "--disable-egress",
+        "--disable-dr",
+        "--kaggle-contract", str(contract_path),
         "--subagent-model", "claude-opus-5-5",
         "--rules", str(rules_file),
         "--run-dir", str(tmp_path / "run-clash"),
@@ -401,12 +426,14 @@ def test_finding4_subagent_and_primary_model_conflict_with_director_only_alt_wor
     # Disabling alt_worker resolves the conflict cleanly
     _, args_ok = gen2_run.parse_and_validate_args([
         "--preflight-only",
-        "--task", "traffic",
+        "--task", "kaggle",
         "--mode", "live",
-        "--dry-run",
         "--worker", "gpu16",
         "--auth-mode", "subscription",
-        "--model-budget", str(budget_file),
+        "--disable-search",
+        "--disable-egress",
+        "--disable-dr",
+        "--kaggle-contract", str(contract_path),
         "--subagent-model", "claude-opus-5-5",
         "--rules", str(rules_file),
         "--run-dir", str(tmp_path / "run-ok"),

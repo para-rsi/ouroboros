@@ -40,10 +40,14 @@ class LauncherHooksMixin:
         tree_writeback_reserved: bool = False,
         python_path: str,
         target_slug: str = "",
+        prior_u_local_dirs: Optional[list[str]] = None,
+        explicit_memory_mode: bool = False,
+        frozen_memory_manifest_path: Optional[str] = None,
     ) -> str:
         """Generate a fault-tolerant systemd ExecStopPost hook running Item #114 Scheme A `trajectory-ops u-local`."""
         output_root = self.darvin_output_root if line == "darvin" else self.kaggle_output_root
         slug_tok = target_slug or (target_id.split(":", 1)[-1] if ":" in target_id else target_id)
+        auto_u = bool(post_run.get("auto_u_local", False))
         cfg = {
             "run_id": run_id,
             "run_dir": str(run_dir),
@@ -61,10 +65,14 @@ class LauncherHooksMixin:
             "trajectory_ops_dir": str(self.trajectory_ops_dir),
             "python_path": python_path,
             "tree_path": tree_path,
+            "frozen_memory_manifest_path": frozen_memory_manifest_path,
+            "prior_u_local_dirs": list(prior_u_local_dirs or ()),
+            "explicit_memory_mode": bool(explicit_memory_mode),
             "tree_writeback_reserved": bool(tree_writeback_reserved),
-            "auto_u_local": bool(post_run.get("auto_u_local", False)),
+            "auto_u_local": auto_u,
+            "save_assets": bool(post_run.get("save_assets", True)) and auto_u,
             "tech_memory_mode": "agent",
-            "update_tree_if_uncontested": bool(post_run.get("update_tree_if_uncontested", False)) and bool(tree_writeback_reserved),
+            "update_tree_if_uncontested": bool(post_run.get("update_tree_if_uncontested", False)) and bool(tree_writeback_reserved) and auto_u,
             "notify_on_complete": bool(post_run.get("notify_on_complete", True)),
         }
         return render_post_run_hook_script(cfg)

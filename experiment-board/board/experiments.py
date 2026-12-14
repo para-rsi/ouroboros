@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from board import experiment_darvin
+from board.owned_submissions import confirmed_receipts, document, platform_records
 from board.experiment_records import (
     benchmark, children, event, gen2, ident, iso, jobs, legacy, number, obj, read, status,
 )
@@ -173,6 +174,20 @@ def _index(config):
             add(row)
     except (KeyError, ValueError, TypeError, OSError):
         warnings.add("独立测量索引不可读")
+    for receipt in confirmed_receipts(config):
+        target = receipt["competition"]
+        if "run_id" in receipt:
+            row = records.get(("kaggle", target, receipt["run_id"]))
+            if row and row.get("_host"):
+                row.setdefault("_registered", []).append(receipt)
+            continue
+        # A submission without an attested run is its own record, never a parent run.
+        at = receipt["observed_at"]
+        add(dict(line="kaggle", target=target, run_id="submission-"+receipt["submission_ref"],
+                 title="独立平台提交 · "+target, kind="job", status="completed", updated_at=at,
+                 source="Kaggle 公榜回执", _events=[
+                     event("platform", "completed", "Kaggle 公榜回执", at=at,
+                           label="独立提交，未绑定科研轮", score=receipt["public_score"], metric="Public LB")]))
     ordered = [_public(records[k]) for k in sorted(records)]
     ordered.sort(key=lambda x:x["updated_at"] or "", reverse=True)
     return records, [targets[k] for k in sorted(targets)], ordered, sorted(warnings)
@@ -207,16 +222,24 @@ def curves(events):
 
 
 def _detail(config, row):
+    if row["line"] == "kaggle":
+        cache = document(config.benchmark_cache_path) if config.benchmark_cache_path else {}
+        standing = obj(obj(cache.get("standings")).get(row["target"]))
+        proofs = platform_records(standing)
+    else:
+        proofs = None
     if "_events" in row:
         events, usage = [dict(e) for e in row["_events"]], {}
         warnings = {"独立测量，名称中的数字仅标识起点。运行状态取自最近回执。"} if row["kind"]=="job" else {"无运行记录"}
+        if row["source"] == "Kaggle 公榜回执":
+            warnings = set()
     elif row["line"]=="darvin":
         d = experiment_darvin.detail(config, row["target"], row["run_id"])
         events, usage, warnings = d["events"], d.get("resources", {}), d.get("warnings", [])
     elif "_state" in row:
-        events, usage, warnings = gen2(row)
+        events, usage, warnings = gen2(row, proofs)
     elif "_path" in row:
-        events, usage, warnings = legacy(row)
+        events, usage, warnings = legacy(row, proofs)
     else:
         events, usage, warnings = benchmark(row)
     curves(events)

@@ -12,8 +12,6 @@ import pytest
 
 from trajectory_ops.cli import main as cli_main
 from trajectory_ops.common import assert_confined_to, sha256_file, strict_json_loads
-from trajectory_ops.legacy_pool import extract_legacy_disk3_pool
-from trajectory_ops.pipeline import build_or_load_l1_cache, build_stage_b_pipeline
 from trajectory_ops.receipts import inspect_run_receipts, recompute_host_artifact_hash, resolve_resumed_from_chain
 from trajectory_ops.redactor import (
     ChainRedactionContext,
@@ -23,14 +21,7 @@ from trajectory_ops.redactor import (
     dry_run_redact_jsonl_sample,
     redact_batch,
 )
-from trajectory_ops.rule0 import RULE0_CONFIG_SCHEMA_VERSION, Rule0Firewall, Rule0LaneConfig
 from trajectory_ops.rulers import canonical_judge_digest, recompute_eval_id
-from trajectory_ops.schemas import (
-    DualRaterAudit,
-    compute_cohens_kappa,
-    evaluate_rm_freeze_status,
-    validate_observation_lesson,
-)
 from trajectory_ops.sidecar import ARCHIVE_SCHEMA_VERSION, LocalAndSshTransport, run_sidecar_archive
 from trajectory_ops.u_local import ResearchArmGate, StructuredClaimProposal, run_u_local, verify_brief_g5
 
@@ -122,35 +113,13 @@ def test_mustfix2_and_3_host_locked_g6_non_dev_tier_and_grade_only_unbound_l2_is
     assert r_override["status"] == "blocked" and r_override["blocked_reason"] == "caller_gate_conflicts_with_host_locked_research_arm"
     assert not out_ctrl.exists()
 
-    # Case C: build_stage_b_pipeline enforces G6 on control arm AND blocks grade_only across ALL L2 surfaces (SFT, eval_pair, lessons)!
+    # Case C: unbound Research run writes ZERO unauthorized scores anywhere (examiner_diagnostic is None!)
     sr3, rid3, prereg3, psha3 = _build_synthetic_research_run(tmp_path / "go_l2", grade_matches_seal=False)
-    # Add a parent session so SFT would otherwise be generated if allow_l2 weren't enforced!
     rp3 = tmp_path / "go_l2/research-runs" / rid3
-    sess3 = rp3 / "trajectory/pi-session.jsonl"
-    sess3.parent.mkdir(parents=True, exist_ok=True)
-    sess3.write_text(
-        '{"type":"session","id":"s1"}\n'
-        '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"work"}]}}\n'
-        '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}\n',
-        encoding="utf-8",
-    )
-    r0_res = Rule0LaneConfig(lane="research_dev", terms=("synth-exam-secret",))
-    # Without RESEARCH_ARM.json -> build_stage_b_pipeline MUST raise PermissionError!
-    with pytest.raises(PermissionError, match="G6 research gate blocked"):
-        build_stage_b_pipeline([rid3], lane="research_dev", output_root=tmp_path / "go_l2/out_block", state_root=sr3, rule0_config=r0_res)
-
-    # With Host-locked treatment arm, grade_only run MUST emit 0 SFT, 0 eval_pair, 0 lessons!
     _write_json(
         sr3 / rid3 / "RESEARCH_ARM.json",
         {"arm": "treatment", "preregistration_path": str(prereg3), "expected_preregistration_sha256": psha3, "u_local_enabled": True},
     )
-    sb_go = build_stage_b_pipeline([rid3], lane="research_dev", output_root=tmp_path / "go_l2/out_ok", state_root=sr3, rule0_config=r0_res)
-    assert len(sb_go["blocked_l2_runs"]) == 1
-    assert sb_go["sft_manifest"]["sample_count"] == 0
-    assert sb_go["rm_freeze_status"]["valid_eval_pairs"] == 0
-    assert sb_go["lessons_manifest"]["single_domain_observation_count"] == 0
-
-    # Case D: unbound Research run writes ZERO unauthorized scores anywhere (examiner_diagnostic is None!)
     (sr3 / rid3 / "host/SEAL.json").unlink()
     _write_json(sr3 / rid3 / "host/SEAL.json", {"refs": [], "official_grade": {"grader_verified": False, "raw_score": 0.99}})
     _write_json(rp3 / "SEAL.json", {"refs": [], "official_grade": {"grader_verified": False, "raw_score": 0.99}})
@@ -299,93 +268,56 @@ def test_mustfix8_9_path_escape_unsealed_block_sidecar_lane_manifests_and_quickf
     finally:
         os.chmod(unreadable, 0o700)
 
-    # Quick-Fix #3: Empty inputs / non-positive limits rejected & truncated flag set!
-    assert cli_main(["build-stage-b", "--lane", "live", "--output-root", str(tmp_path / "empty_out")]) == 2
-    leg_dir = tmp_path / "leg_pool_src"
-    leg_dir.mkdir()
-    for i in range(3):
-        (leg_dir / f"rollout-{i}.jsonl").write_text('{"type":"event_msg","text":"line1"}\n{"type":"event_msg","text":"line2"}\n', encoding="utf-8")
-    with pytest.raises(ValueError, match="positive integer"):
-        extract_legacy_disk3_pool(leg_dir, output_dir=tmp_path / "leg_bad", allowed_legacy_roots=(tmp_path,), max_files=0)
-    leg_trunc = extract_legacy_disk3_pool(
-        leg_dir,
-        output_dir=tmp_path / "leg_ok",
-        allowed_legacy_roots=(tmp_path,),
-        max_files=1,
-        max_lines_per_file=1,
-    )
-    assert leg_trunc["truncated"] is True and leg_trunc["total_files_available"] == 3
-
-
-def test_mustfix10_11_12_13_14_sft_rm_audit_rule0_cross_field_and_l1_salt_invalidation(tmp_path: Path) -> None:
-    # Must-Fix #12: DualRaterAudit rejects identical raters, <20 samples, degenerate labels; computes real kappa in [-1, 1]
-    bad_same_rater = DualRaterAudit("r1", "r1", tuple(f"s{i}" for i in range(20)), ("a",) * 20, ("a",) * 20)
-    assert compute_cohens_kappa(bad_same_rater)["valid"] is False
-    bad_small = DualRaterAudit("r1", "r2", tuple(f"s{i}" for i in range(5)), ("a", "b", "a", "b", "a"), ("a", "b", "a", "b", "a"))
-    assert compute_cohens_kappa(bad_small)["valid"] is False
-    assert evaluate_rm_freeze_status([], dual_rater_audit=bad_same_rater)["rm_training_frozen"] is True
-
-    # Must-Fix #13: Cross-lane ev_ref & uncontrolled condition_key rejected by schema; cross-field Rule 0 splice caught!
-    bad_lesson = {
-        "schema_version": "v1",
-        "asset": "observation_lesson",
-        "lane": "live",
-        "level": "observation",
-        "lesson_id": "obs-1",
-        "domain_id": "d1",
-        "mechanism_tag": "cache_invalidation",
-        "condition_keys": ["uncontrolled_free_key_xyz"],
-        "effect_sign": "positive",
-        "ev_ref": "ev:obs/live/valid_ref",
-        "sanitized_single_domain_note": "note",
-    }
-    assert any("not in enum" in e for e in validate_observation_lesson(bad_lesson))
-    bad_cross_ref = {**bad_lesson, "condition_keys": ["seed_fixed"], "ev_ref": "ev:obs/research_dev/cross_lane_attempt"}
-    assert any("cross_lane_ev_ref_forbidden" in e for e in validate_observation_lesson(bad_cross_ref))
-
-    # Cross-field splice across two real cross-problem cards caught by Rule 0!
-    fw = Rule0Firewall(Rule0LaneConfig(lane="live", terms=("alpha_splice_beta",)))
-    card1 = {"schema_version": "v1", "asset": "observation_lesson_cross_view", "lane": "live", "level": "observation", "lesson_id": "l1", "mechanism_tag": "alpha_splice", "condition_keys": ["seed_fixed"], "effect_sign": "positive", "ev_ref": "ev:obs/live/r1/a"}
-    card2 = {"schema_version": "v1", "asset": "observation_lesson_cross_view", "lane": "live", "level": "observation", "lesson_id": "l2", "mechanism_tag": "cache_invalidation", "condition_keys": ["_beta"], "effect_sign": "positive", "ev_ref": "ev:obs/live/r2/b"}
-    assert fw.check_cumulative_session([card1, card2], lane="live")["status"] == "blocked"
-
-    # Must-Fix #13: LaneDenyList rejects cross-lane JSON config!
-    r0_path = tmp_path / "r0_live.json"
-    _write_json(r0_path, {"schema": RULE0_CONFIG_SCHEMA_VERSION, "lane": "live", "terms": ["secret_title"]})
-    with pytest.raises(ValueError, match="Cross-lane deny list rejected"):
-        LaneDenyList.from_file(r0_path, expected_lane="research_dev")
-
-    # Must-Fix #14: L1 cache invalidates on salt change AND verifies ARCHIVED.json lane/SHA (ignores tampered/wrong-lane L0!)
+    # Active CLI smoke tests (`audit-receipts`, `u-local`) + retired offline-training CLI rejection
     from tests.test_u_local_g5_g6 import _build_synthetic_kaggle_run
 
-    sr, rid, _t0_eid, best_eid = _build_synthetic_kaggle_run(tmp_path / "l1_case")
-    sess = tmp_path / "l1_case/runs" / rid / "trajectory/pi-session.jsonl"
-    sess.parent.mkdir(parents=True, exist_ok=True)
-    sess.write_text(
-        '{"type":"session","id":"sp1"}\n'
-        '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"step"}]}}\n'
-        '{"type":"message","message":{"role":"toolResult","toolName":"rsi_eval","content":[{"type":"text","text":"dev_score=0.85"}]}}\n',
-        encoding="utf-8",
+    cli_sr, cli_rid, _t0_eid, _best_eid = _build_synthetic_kaggle_run(tmp_path / "cli_smoke")
+    assert cli_main(["audit-receipts", "--run-id", cli_rid, "--state-root", str(cli_sr)]) == 0
+    assert (
+        cli_main(
+            [
+                "u-local",
+                "--run-id",
+                cli_rid,
+                "--lane",
+                "live",
+                "--output-dir",
+                str(tmp_path / "cli_ulocal"),
+                "--state-root",
+                str(cli_sr),
+            ]
+        )
+        == 0
     )
-    l0_root = tmp_path / "l1_case/l0"
-    bad_job = l0_root / "live" / rid / "sub-tampered-001"
-    bad_job.mkdir(parents=True)
-    (bad_job / "session.jsonl").write_text('{"type":"session","id":"sc1"}\n', encoding="utf-8")
-    _write_json(
-        bad_job / "ARCHIVED.json",
-        {"schema": ARCHIVE_SCHEMA_VERSION, "lane": "live", "run_id": rid, "job_id": "sub-tampered-001", "files": {"session.jsonl": {"sha256": "0" * 64}}},
-    )
-    l1_out = tmp_path / "l1_case/l1_out"
-    m1 = build_or_load_l1_cache(rid, lane="live", l1_root=l1_out, state_root=sr, l0_subagents_root=l0_root, lane_salt="salt-alpha-1111")
-    assert m1["status"] == "passed" and m1["subagent_session_count"] == 0  # Tampered SHA L0 job rejected!
-    m2 = build_or_load_l1_cache(rid, lane="live", l1_root=l1_out, state_root=sr, l0_subagents_root=l0_root, lane_salt="salt-beta-2222")
-    assert m2["cache_hit"] is False and m2["rebuilt"] is True  # Salt change invalidated cache!
+    for retired_argv in (
+        ["build-stage-b", "--lane", "live", "--output-root", str(tmp_path / "retired_sb")],
+        ["quarantine-pairs", "--eval-pairs", str(tmp_path / "retired_pairs.jsonl")],
+        ["housekeep", "--trigger-stage-b"],
+        ["housekeep", "--rule0-config", str(tmp_path / "r0.json")],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(retired_argv)
+        assert exc_info.value.code == 2
+
+
+def test_mustfix13_lane_deny_list_cross_lane_and_schema_guard(tmp_path: Path) -> None:
+    # Must-Fix #13: LaneDenyList rejects cross-lane JSON config and rule0-lane-config-v1 without lane!
+    r0_path = tmp_path / "r0_live.json"
+    _write_json(r0_path, {"schema": "rule0-lane-config-v1", "lane": "live", "terms": ["secret_title"]})
+    with pytest.raises(ValueError, match="Cross-lane deny list rejected"):
+        LaneDenyList.from_file(r0_path, expected_lane="research_dev")
+    ok_deny = LaneDenyList.from_file(r0_path, expected_lane="live")
+    assert ok_deny.find_hit("secret_title") is True
+
+    r0_missing_lane = tmp_path / "r0_missing_lane.json"
+    _write_json(r0_missing_lane, {"schema": "rule0-lane-config-v1", "terms": ["secret_title"]})
+    with pytest.raises(ValueError, match="missing required lane field"):
+        LaneDenyList.from_file(r0_missing_lane, expected_lane="live")
 
 
 def test_darvin_task_named_judge_section_fail_closed() -> None:
     """Real-data adaptation: Darvin JUDGE.json with a single task-named section resolves cleanly; ambiguity fails closed."""
     from trajectory_ops.common import extract_darvin_judge_config
-    from trajectory_ops.pipeline import _infer_domain_id
     from trajectory_ops.u_local import _extract_direction_and_metric
 
     std_doc = {"task": "darvin", "darvin": {"metric": "case_mean_score", "slug": "synth-std"}}
@@ -395,9 +327,6 @@ def test_darvin_task_named_judge_section_fail_closed() -> None:
     assert extract_darvin_judge_config(single_custom)["slug"] == "synth-doc-dev"
     direction, metric, min_eff = _extract_direction_and_metric(single_custom, {"direction": 1})
     assert direction == 1 and metric == "case_mean_score" and min_eff == 0.0
-    dom_custom = _infer_domain_id("run-a", single_custom)
-    dom_fallback = _infer_domain_id("run-b", single_custom)
-    assert dom_custom == dom_fallback  # Both runs of the same custom Darvin suite hash to the same anonymized domain
 
     # Ambiguous multi-section dict must fail closed to {}
     ambiguous = {"task": "darvin", "suite_a": {"metric": "m1"}, "suite_b": {"metric": "m2"}}

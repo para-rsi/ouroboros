@@ -26,6 +26,7 @@ from integrations.gen2_thin.platform import (
     has_pending_platform_work,
 )
 from integrations.gen2_thin.runner import select
+from integrations.gen2_ops import kaggle_runtime, run_preflight
 from scripts import gen2_run
 
 
@@ -245,8 +246,8 @@ def test_direct_zip_contract_score_delivery_and_judge_job(tmp_path, monkeypatch,
     write_object(private / "host" / "eval" / f"{cid}.json", {"id": cid, "identity": identity, "oof": None, "test_pred": None})
     write_object(private / "JUDGE.json", {"task": "kaggle", "kaggle": asdict(binding.task), "platform": {}})
 
-    monkeypatch.setattr(gen2_run, "gpu16_only", lambda: None)
-    monkeypatch.setattr(gen2_run, "private_directory", lambda p: Path(p))
+    monkeypatch.setattr(kaggle_runtime, "gpu16_only", lambda: None)
+    monkeypatch.setattr(kaggle_runtime, "private_directory", lambda p: Path(p))
     monkeypatch.setattr("integrations.gen2_ops.kaggle_task.LOCAL", tmp_path / "nvme")
 
     gen2_run.judge_job(private, cid, "score")
@@ -438,9 +439,9 @@ def test_gen2_run_setup_direct_zip_live_caps_round_window(tmp_path, monkeypatch)
     )
     write_object(tmp_path / "accounts.json", {"accounts": {"aodiwang": {"token_file": str(tmp_path / "tok")}}})
 
-    monkeypatch.setattr(gen2_run, "private_file", lambda p: Path(p))
-    monkeypatch.setattr(gen2_run, "private_directory", lambda p: Path(p))
-    monkeypatch.setattr(gen2_run, "local_private", lambda p: Path(p))
+    monkeypatch.setattr(run_preflight, "private_file", lambda p: Path(p))
+    monkeypatch.setattr(run_preflight, "private_directory", lambda p: Path(p))
+    monkeypatch.setattr(run_preflight, "local_private", lambda p: Path(p))
     monkeypatch.setattr("integrations.gen2_ops.kaggle_task.LOCAL", tmp_path / "nvme")
 
     args = SimpleNamespace(

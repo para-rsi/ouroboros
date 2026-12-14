@@ -30,7 +30,6 @@ from integrations.gen2_thin.model_relay import UnixHTTPConnection, serve
 from integrations.gen2_thin.platform import Submissions
 from integrations.gen2_thin.runner import Runner
 from integrations.gen2_thin.service import EARLY_FINISH_MODES, Host, HostSocket
-from integrations.gen2_thin.traffic import format_probe_delivery
 from scripts.gen2_run import budget_route, frozen_policy, parse_and_validate_args
 
 V010_ASYNC_RUNTIME_SHA256 = "779560536c250fd3efa20fe1d30c784daadfbf06306d9acb63963958e8900002"
@@ -179,7 +178,7 @@ def _make_runner_env(
                 "state": "scored",
                 "dev_score": 0.9412,
                 "proxy_score": None,
-                "delivery": format_probe_delivery({"probe_ok": True, "queue_prefix_invariant": True, "blackout_rows_checked": 10}),
+                "delivery": {"probe_ok": True, "delivery_probe_ok": True, "delivery_ready": True},
                 "identity": {"sha256": "deadbeef1234", "entry": "replay.py"},
             }
         ],
@@ -212,7 +211,7 @@ def _make_runner_env(
         gpu=False, owner_pid=12345, gpu_index=None, gpu_indices=None, gpus=1,
         limits=None, crash_limit=2, final_slots=1, early_finish=early_finish,
     )
-    runner = Runner(host, docker, "traffic", pi, tmp_path / "socks", tunnel_up or (lambda: True), args, {})
+    runner = Runner(host, docker, "kaggle", pi, tmp_path / "socks", tunnel_up or (lambda: True), args, {})
     return runner, host, evals, docker, run_dir, private, t0
 
 
@@ -264,7 +263,7 @@ def test_default_allow_preserves_short_smoke_and_offline_behavior(tmp_path):
     state = read_object(private / "RUN.json", "run state")
     assert state["research_stop"] == "agent_finished"
     assert state["early_finish"] == "allow"
-    assert state["gen2_thin_version"] == "0.1.5"
+    assert state["gen2_thin_version"] == "0.1.7"
     assert "denied_then_idle_exit" not in state
     assert state["pi_extensions_sha256"]["async-runtime.ts"] == sha256(Path(ASYNC_RUNTIME_EXTENSION).read_bytes()).hexdigest()
 
@@ -470,7 +469,7 @@ def test_deny_then_3_empty_exits_marks_denied_then_idle_exit_in_run_json(tmp_pat
     assert state["denied_then_idle_exit"] is True
     assert state["finish_denied_count"] == 1
     assert state["finish_anchor"]["reason"] == "want to quit"
-    assert state["gen2_thin_version"] == "0.1.5"
+    assert state["gen2_thin_version"] == "0.1.7"
     assert state["early_finish"] == "deny"
     assert state["pi_extensions_sha256"]["async-runtime.ts"] == sha256(Path(ASYNC_RUNTIME_EXTENSION).read_bytes()).hexdigest()
     assert (run_dir / "FINISH_ANCHOR.json").is_file()
@@ -569,7 +568,7 @@ def test_deny_preserves_priority_of_deadline_budget_tunnel_and_inflight_drain(tm
 
 
 def test_version_and_async_runtime_hash_preserve_v010_release():
-    assert GEN2_THIN_VERSION == "0.1.5"
+    assert GEN2_THIN_VERSION == "0.1.7"
     hashes = pi_extensions_sha256((ASYNC_RUNTIME_EXTENSION,))
     assert hashes["async-runtime.ts"] == sha256(Path(ASYNC_RUNTIME_EXTENSION).read_bytes()).hexdigest()
 

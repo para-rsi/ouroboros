@@ -17,6 +17,19 @@ DEFAULT_EGGUO_REGISTRY_PATH = DEFAULT_RUNTIME_SNAPSHOTS_DIR / "BASELINE_REGISTRY
 DEFAULT_GEN1_ARCHIVE_PATH = DEFAULT_RUNTIME_SNAPSHOTS_DIR / "gen1_runs_snapshot.json"
 DEFAULT_DARVIN_RUNS_DIRS = ["/mnt/disk3/zengzhitao/darvin-rsi", "/mnt/zt/disk4/darvin-rsi"]
 DEFAULT_RUN_SUMMARY_ENV_PATH = Path("/home/zengzhitao/.config/rsi-secrets/rsi-lab-kaggle-provider.env")
+BUILTIN_KAGGLE_DELIVERY_SRC = "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/integrations/kaggle_delivery"
+LEGACY_HOST_SRC = "/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/src"
+
+
+def _default_host_src_path() -> str:
+    return BUILTIN_KAGGLE_DELIVERY_SRC
+
+
+def _resolve_host_src_path(raw: Optional[str] = None) -> str:
+    val = str(raw or "").strip()
+    if not val or val.rstrip("/") == LEGACY_HOST_SRC:
+        return BUILTIN_KAGGLE_DELIVERY_SRC
+    return val
 
 
 def _parse_roots(raw: str | None, default: Optional[List[str]] = None) -> List[str]:
@@ -197,7 +210,7 @@ class BoardConfig:
         default_factory=lambda: DEFAULT_BENCH_LEDGER_PATH
     )
     kaggle_python: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python"
-    host_src_path: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/src"
+    host_src_path: str = field(default_factory=_default_host_src_path)
     kaggle_owner: str = "zhitaoz"
     kaggle_pool_path: Optional[Path] = field(
         default_factory=lambda: Path.home() / ".config/kaggle-pool/pool.json"
@@ -229,9 +242,6 @@ class BoardConfig:
     native_events_tail_bytes: int = 65536
     shared_gpu_sched_path: Optional[Path] = field(
         default_factory=lambda: Path("/mnt/disk3/zengzhitao/rsi-global-gpu-sched.json")
-    )
-    legacy_gpu_sched_path: Optional[Path] = field(
-        default_factory=lambda: Path("/mnt/disk3/zengzhitao/rsi-gpu-pool/gpu-sched.json")
     )
     web_dir: Path = field(
         default_factory=lambda: Path(__file__).resolve().parent.parent / "web"
@@ -390,10 +400,7 @@ class BoardConfig:
                 os.environ.get("RSI_BOARD_KAGGLE_PYTHON")
                 or "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python"
             ).strip(),
-            host_src_path=(
-                os.environ.get("RSI_BOARD_HOST_SRC")
-                or "/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/src"
-            ).strip(),
+            host_src_path=_resolve_host_src_path(os.environ.get("RSI_BOARD_HOST_SRC")),
             kaggle_owner=(os.environ.get("RSI_BOARD_KAGGLE_OWNER") or "zhitaoz").strip(),
             kaggle_pool_path=kaggle_pool_path,
             operator_token=op_token,

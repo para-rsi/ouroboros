@@ -1,4 +1,0 @@
-[
-  {"source": "/absolute/path/to/required-python-prefix", "target": "/absolute/path/to/required-python-prefix"},
-  {"source": "/absolute/path/to/training-environment", "target": "/absolute/path/to/training-environment"}
-]

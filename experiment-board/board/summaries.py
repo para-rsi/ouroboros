@@ -54,6 +54,7 @@ _TREE_PREFIX_BY_SLUG: Dict[str, str] = {
     "the-3lc-low-light-detection-challenge": "3lc",
     "santa-2026": "santa-2026",
     "sharechat": "sharechat",
+    "rogii-2-wellbore-curve-tracing": "rogii2",
 }
 
 _REQUIRED_FIELDS = ("status_tag", "strategy", "blocker", "next_step")

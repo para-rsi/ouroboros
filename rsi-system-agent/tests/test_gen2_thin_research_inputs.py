@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
-import sys
 import time
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,26 +14,8 @@ from integrations.gen2_thin.executor import SUBAGENT_EXTENSION, Pi, opening
 from integrations.gen2_thin.model_budget import Pricing, RelayError, RequestBudget
 from integrations.gen2_thin.model_relay import ModelRelay, SocketTransport, UnixHTTPConnection, serve
 from integrations.gen2_thin.progress import ProgressTracker
-from integrations.gen2_thin.traffic import JUDGE_RUNTIME_FACTS, stage_dev_brief, task_briefing
 from integrations.gen2_thin.trajectory import assemble_trajectory
 from scripts.gen2_run import DEFAULT_CORE_SKILLS, resolve_skill_paths, resolve_subagent_config, stage_skills
-
-
-def _load_worker_aggregate_fn(monkeypatch):
-    """Import scripts/gen2_traffic_worker.py::_aggregate_error_slices with lightweight grader module stubs."""
-    stub_names = ("replay_execute", "score_dev", "delivery_validate", "prepare_state", "replay_common", "seal_case")
-    for name in stub_names:
-        mod = ModuleType(name)
-        for attr in ("receipts", "validate", "keys_from_mask", "FIXTURES", "GRADER", "HISTORY",
-                     "PANELS", "PRIVATE", "QUEUE_KEYS", "STATE_KEYS", "STATIC", "prediction_keys", "verify"):
-            setattr(mod, attr, None)
-        monkeypatch.setitem(sys.modules, name, mod)
-    worker_path = Path(__file__).resolve().parents[1] / "scripts/gen2_traffic_worker.py"
-    spec = importlib.util.spec_from_file_location("_test_gen2_traffic_worker", worker_path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(module)
-    return module._aggregate_error_slices
 
 
 def _make_fake_skills_tree(root: Path) -> Path:
@@ -71,25 +51,9 @@ def test_default_skills_gm_memo_dev_brief_and_runtime_facts(tmp_path):
     for item in staged_root.rglob("SKILL.md"):
         assert (item.stat().st_mode & 0o222) == 0  # strictly read-only
 
-    # Traffic case + DEV_BRIEF + factual Training-GPU vs Judge-CPU runtime boundary
-    case = tmp_path / "traffic-case"
-    case.mkdir()
-    (case / "CANDIDATE_CONTRACT.md").write_text("# Contract\n`replay.py state`\n", encoding="utf-8")
-    src_brief = tmp_path / "src_DEV_BRIEF.md"
-    src_brief.write_text("# Public Dev Brief\nBaseline slices.\n", encoding="utf-8")
-
     public = run_dir / "public-config"
     public.mkdir()
-    staged_brief = stage_dev_brief(case, public, source_brief=src_brief)
-    assert staged_brief is not None and staged_brief.is_file()
-    assert (staged_brief.stat().st_mode & 0o222) == 0
-
-    rules = task_briefing(case)
-    assert "Python 3.10.12" in rules
-    assert "CPU-only" in rules
-    assert "lightgbm==4.7.0" in rules
-    assert "NOT installed in the isolated judge: torch, xgboost, catboost, onnxruntime" in rules
-    assert JUDGE_RUNTIME_FACTS in rules
+    rules = "# Task Contract\nEvaluate candidate submissions against the frozen public development split.\n"
 
     pi = Pi(
         "gpt-6.2-astra",
@@ -106,7 +70,7 @@ def test_default_skills_gm_memo_dev_brief_and_runtime_facts(tmp_path):
         has_tree=False,
         has_platform=False,
         artifact="candidate",
-        entry="replay.py",
+        entry="predict.py",
         has_gm_memo=True,
         has_dev_brief=True,
         subagent_info=("sol-worker", "gpt-6.2-sol"),
@@ -118,29 +82,21 @@ def test_default_skills_gm_memo_dev_brief_and_runtime_facts(tmp_path):
     assert "sol-worker" in prompt and "gen2/gpt-6.2-sol" in prompt
 
 
-def test_traffic_error_slices_non_leaky_telemetry_progress_and_trajectory(tmp_path, monkeypatch):
-    _aggregate_error_slices = _load_worker_aggregate_fn(monkeypatch)
-    panel_rows = [
-        {"corridor": "D12_I5", "panel": "D12_I5_N", "regime": "R1", "S_state": 0.90, "S_speed": 0.92, "S_flow": 0.88,
-         "rmse_speed_kmh": 4.0, "rmse_flow_vph_per_lane": 60.0, "n_target_cells": 1000},
-        {"corridor": "D12_I5", "panel": "D12_I5_N", "regime": "R2", "S_state": 0.82, "S_speed": 0.85, "S_flow": 0.79,
-         "rmse_speed_kmh": 7.5, "rmse_flow_vph_per_lane": 105.0, "n_target_cells": 2000},
-        {"corridor": "D12_I5", "panel": "D12_I5_N", "regime": "R3", "S_state": 0.75, "S_speed": 0.78, "S_flow": 0.72,
-         "rmse_speed_kmh": 11.0, "rmse_flow_vph_per_lane": 140.0, "n_target_cells": 3000},
-        {"corridor": "D7_I10", "panel": "D7_I10_E", "regime": "R1", "S_state": 0.86, "S_speed": 0.88, "S_flow": 0.84,
-         "rmse_speed_kmh": 6.0, "rmse_flow_vph_per_lane": 80.0, "n_target_cells": 1500},
-        {"corridor": "D7_I10", "panel": "D7_I10_E", "regime": "R2", "S_state": 0.80, "S_speed": 0.82, "S_flow": 0.78,
-         "rmse_speed_kmh": 9.0, "rmse_flow_vph_per_lane": 110.0, "n_target_cells": 2500},
-        {"corridor": "D7_I10", "panel": "D7_I10_E", "regime": "R3", "S_state": 0.70, "S_speed": 0.72, "S_flow": 0.68,
-         "rmse_speed_kmh": 14.0, "rmse_flow_vph_per_lane": 160.0, "n_target_cells": 3500},
-    ]
-    slices = _aggregate_error_slices(panel_rows)
-    assert set(slices["by_regime"]) == {"R1", "R2", "R3"}
-    assert set(slices["by_corridor"]) == {"D12_I5", "D7_I10"}
-    assert slices["by_regime"]["R1"]["S_state"] == pytest.approx(0.88)
-    assert slices["by_regime"]["R3"]["n"] == 6500
-    assert slices["worst_slices"][0]["panel"] == "D7_I10_E"
-    assert slices["worst_slices"][0]["regime"] == "R3"
+def test_error_slices_non_leaky_telemetry_progress_and_trajectory(tmp_path):
+    slices = {
+        "by_regime": {
+            "R1": {"S_state": 0.88, "S_speed": 0.90, "S_flow": 0.86, "speed_rmse_kmh": 5.0, "flow_rmse_vph_per_lane": 70.0, "n": 2500},
+            "R2": {"S_state": 0.81, "S_speed": 0.835, "S_flow": 0.785, "speed_rmse_kmh": 8.25, "flow_rmse_vph_per_lane": 107.5, "n": 4500},
+            "R3": {"S_state": 0.725, "S_speed": 0.75, "S_flow": 0.70, "speed_rmse_kmh": 12.5, "flow_rmse_vph_per_lane": 150.0, "n": 6500},
+        },
+        "by_corridor": {
+            "D12_I5": {"S_state": 0.8233, "n": 6000},
+            "D7_I10": {"S_state": 0.7867, "n": 7500},
+        },
+        "worst_slices": [
+            {"panel": "D7_I10_E", "corridor": "D7_I10", "regime": "R3", "S_state": 0.70, "n": 3500},
+        ],
+    }
 
     # Inject forbidden row-level secret keys into raw slices and confirm strict stripping
     poisoned = {
@@ -187,7 +143,7 @@ def test_traffic_error_slices_non_leaky_telemetry_progress_and_trajectory(tmp_pa
     lines = tracker.poll({"phase": "research", "remaining_sec": 3000}, eval_rows=[eval_row])
     assert any("slices(R1=0.8800,R2=0.8100,R3=0.7250; worst=D7_I10_E/R3:0.7000)" in ln for ln in lines)
 
-    assemble_trajectory(run_dir, private_dir, research_stop="research_deadline", task="traffic")
+    assemble_trajectory(run_dir, private_dir, research_stop="research_deadline", task="kaggle")
     traj_md = (run_dir / "trajectory/TRAJECTORY.md").read_text(encoding="utf-8")
     assert "R1:0.8800 R2:0.8100 R3:0.7250" in traj_md
     ledger_line = (run_dir / "trajectory/eval-ledger.jsonl").read_text(encoding="utf-8").strip()
@@ -229,7 +185,7 @@ def test_thinking_flag_and_pi_subagent_profile_provisioning(tmp_path):
     agent_text = agent_md.read_text(encoding="utf-8")
     assert "name: sol-worker" in agent_text
     assert "model: gen2/gpt-6.2-sol:high" in agent_text
-    assert "tools: read, bash, edit, write, find, grep, ls" in agent_text
+    assert "tools: read, bash, edit, write, grep, ls" in agent_text
 
     # resolve_subagent_config picks up subagent_model from budget JSON and respects --no-subagent
     args_auto = SimpleNamespace(no_subagent=False, subagent_model=None, subagent_thinking=None, thinking="high", subagent_name="sol-worker")
@@ -243,7 +199,7 @@ def test_thinking_flag_and_pi_subagent_profile_provisioning(tmp_path):
 
 
 def test_model_relay_multi_model_allowlist_and_unknown_rejection(tmp_path):
-    from scripts.gen2_native_precheck import fake_gateway
+    from tests._gateway_fixture import fake_gateway
 
     budget_cfg = {
         "max_requests": 10,

@@ -219,7 +219,6 @@ class DeadlineFinalSelectionBoardTests(unittest.TestCase):
             mlebench_source_dir=None,
             mlebench_data_dir=None,
             shared_gpu_sched_path=None,
-            legacy_gpu_sched_path=None,
             enable_live_kaggle=False,
             enable_auto_summary=False,
         )
@@ -365,7 +364,6 @@ class DeadlineFinalSelectionBoardTests(unittest.TestCase):
             mlebench_source_dir=None,
             mlebench_data_dir=None,
             shared_gpu_sched_path=None,
-            legacy_gpu_sched_path=None,
             enable_live_kaggle=False,
             enable_auto_summary=False,
         )

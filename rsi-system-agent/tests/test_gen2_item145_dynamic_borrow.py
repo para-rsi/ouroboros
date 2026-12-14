@@ -20,6 +20,7 @@ from integrations.gen2_thin.executor import opening
 from integrations.gen2_thin.gpu_runner import GpuJobRunner, GpuProcess, RawGpuCard
 from integrations.gen2_thin.profile import parse_profile, validate_resume_policy
 from integrations.gen2_thin.service import Host, HostSocket
+from integrations.gen2_ops import run_preflight
 from scripts import gen2_run
 from tests.test_gen2_gpu_runner import _FakeDocker, _card
 
@@ -394,10 +395,10 @@ def test_kaggle_preflight_only_cpu_dynamic_borrow_passes_without_whole_gpu_and_d
         schema=SimpleNamespace(document={"fold": "cv5", "seed": 42}),
         lock=SimpleNamespace(direction=-1),
     )
-    monkeypatch.setattr(gen2_run.KaggleTask, "binding", lambda self, validate_private=None: fake_binding)
-    monkeypatch.setattr(gen2_run, "check_deployment_parity", lambda b: None)
-    monkeypatch.setattr(gen2_run, "private_file", lambda p: Path(p))
-    monkeypatch.setattr(gen2_run, "DISK4", tmp_path)
+    monkeypatch.setattr(run_preflight.KaggleTask, "binding", lambda self, validate_private=None: fake_binding)
+    monkeypatch.setattr(run_preflight, "check_deployment_parity", lambda b: None)
+    monkeypatch.setattr(run_preflight, "private_file", lambda p: Path(p))
+    monkeypatch.setattr(run_preflight, "DISK4", tmp_path)
 
     # 1. cpu_dynamic_borrow on gpu224 (24G host, fails 60G dedicated contract) -> preflight ok=True!
     prof_cpu = _base_kaggle_profile(
@@ -465,7 +466,7 @@ def test_cli_flags_validation_for_dynamic_borrow() -> None:
 
     with pytest.raises(SystemExit):
         gen2_run.parse_and_validate_args([
-            "--task", "traffic", "--mode", "replay",
+            "--task", "kaggle", "--mode", "replay",
             "--gpu-borrow-mode", "cpu_dynamic_borrow",
         ])
     with pytest.raises(SystemExit):
@@ -632,7 +633,7 @@ def test_p1_3_shared_disk_consistency_between_preflight_start_and_gpu_runner(
     local_dir = tmp_path / "local-disk1" / "run-a"
     (local_dir / "work").mkdir(parents=True)
 
-    monkeypatch.setattr(gen2_run, "DISK4", fake_disk4)
+    monkeypatch.setattr(run_preflight, "DISK4", fake_disk4)
     monkeypatch.setattr(gr_mod, "DISK4", fake_disk4)
 
     # 1. Shared validator rejects non-disk4 gpu16 cpu_dynamic_borrow consistently
@@ -815,10 +816,10 @@ def test_p2_3_type_c_cpu_dynamic_borrow_preflight_requires_platform_config(
         schema=SimpleNamespace(document={"fold": "cv5", "seed": 42}),
         lock=SimpleNamespace(direction=1),
     )
-    monkeypatch.setattr(gen2_run.KaggleTask, "binding", lambda self, validate_private=None: fake_binding)
-    monkeypatch.setattr(gen2_run, "check_deployment_parity", lambda b: None)
-    monkeypatch.setattr(gen2_run, "private_file", lambda p: Path(p))
-    monkeypatch.setattr(gen2_run, "DISK4", tmp_path)
+    monkeypatch.setattr(run_preflight.KaggleTask, "binding", lambda self, validate_private=None: fake_binding)
+    monkeypatch.setattr(run_preflight, "check_deployment_parity", lambda b: None)
+    monkeypatch.setattr(run_preflight, "private_file", lambda p: Path(p))
+    monkeypatch.setattr(run_preflight, "DISK4", tmp_path)
 
     prof = _base_kaggle_profile(
         tmp_path,

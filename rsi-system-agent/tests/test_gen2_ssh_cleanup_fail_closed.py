@@ -15,6 +15,7 @@ sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
 from integrations.gen2_thin.box import Docker
 from integrations.gen2_thin.runner import Runner
+from integrations.gen2_ops import run_preflight
 from scripts import gen2_run
 
 
@@ -30,7 +31,7 @@ def test_verify_container_ssh_255_on_inspect_fails_closed(monkeypatch: pytest.Mo
             stderr="ssh: connect to host 172.28.4.52 port 22: Connection timed out\n",
         )
 
-    monkeypatch.setattr(gen2_run.subprocess, "run", fake_run)
+    monkeypatch.setattr(run_preflight.subprocess, "run", fake_run)
     docker = SimpleNamespace(ssh=("ssh", "gpu52"), stop=lambda name: "unknown")
 
     assert gen2_run._verify_container_stopped_and_removed(docker, "gen2-box-1") is False
@@ -44,7 +45,7 @@ def test_verify_container_ssh_255_on_rm_or_recheck_fails_closed(monkeypatch: pyt
         subprocess.CompletedProcess(["docker", "inspect"], 0, stdout='[{"Id":"abc"}]', stderr=""),
         subprocess.CompletedProcess(["docker", "rm"], 255, stdout="", stderr="Connection reset by peer\n"),
     ])
-    monkeypatch.setattr(gen2_run.subprocess, "run", lambda cmd, **kw: next(seq_a))
+    monkeypatch.setattr(run_preflight.subprocess, "run", lambda cmd, **kw: next(seq_a))
     docker = SimpleNamespace(ssh=("ssh", "gpu52"), stop=lambda name: "running")
     assert gen2_run._verify_container_stopped_and_removed(docker, "gen2-box-a") is False
 
@@ -54,7 +55,7 @@ def test_verify_container_ssh_255_on_rm_or_recheck_fails_closed(monkeypatch: pyt
         subprocess.CompletedProcess(["docker", "rm"], 0, stdout="gen2-box-b\n", stderr=""),
         subprocess.CompletedProcess(["docker", "inspect"], 255, stdout="", stderr="ssh: connect failed\n"),
     ])
-    monkeypatch.setattr(gen2_run.subprocess, "run", lambda cmd, **kw: next(seq_b))
+    monkeypatch.setattr(run_preflight.subprocess, "run", lambda cmd, **kw: next(seq_b))
     assert gen2_run._verify_container_stopped_and_removed(docker, "gen2-box-b") is False
 
 
@@ -64,7 +65,7 @@ def test_verify_container_timeout_and_daemon_error_fail_closed(monkeypatch: pyte
     def raise_timeout(cmd, **kw):
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=15)
 
-    monkeypatch.setattr(gen2_run.subprocess, "run", raise_timeout)
+    monkeypatch.setattr(run_preflight.subprocess, "run", raise_timeout)
     assert gen2_run._verify_container_stopped_and_removed(docker, "gen2-box-timeout") is False
 
     monkeypatch.setattr(
@@ -98,7 +99,7 @@ def test_verify_container_confirmed_removed_returns_true(monkeypatch: pytest.Mon
             ["docker", "inspect"], 1, stdout="", stderr="Error response from daemon: No such container: gen2-box-rm\n"
         ),
     ])
-    monkeypatch.setattr(gen2_run.subprocess, "run", lambda cmd, **kw: next(seq))
+    monkeypatch.setattr(run_preflight.subprocess, "run", lambda cmd, **kw: next(seq))
     assert gen2_run._verify_container_stopped_and_removed(docker, "gen2-box-rm") is True
 
 

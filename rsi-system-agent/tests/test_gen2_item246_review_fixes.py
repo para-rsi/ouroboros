@@ -17,6 +17,7 @@ from integrations.gen2_thin import cli
 from integrations.gen2_thin.board import publish_board
 from integrations.gen2_thin.runner import select
 from integrations.gen2_thin.service import Host
+from integrations.gen2_ops import kaggle_runtime, run_preflight
 from scripts import gen2_run
 
 
@@ -119,7 +120,7 @@ def test_historical_reconcile_reads_existing_submission_with_legacy_lock(tmp_pat
     # Keep the real frozen contract validation and change only the test machine's NVMe root.
     binding = type(task).binding
     monkeypatch.setattr(type(task), "binding", lambda self, **kwargs: binding(self, local=local, **kwargs))
-    monkeypatch.setattr(gen2_run, "gpu16_only", lambda: None)
+    monkeypatch.setattr(kaggle_runtime, "gpu16_only", lambda: None)
     run = tmp_path / "run"
     run.mkdir()
     state_root = tmp_path / "state"
@@ -143,7 +144,7 @@ def test_historical_reconcile_reads_existing_submission_with_legacy_lock(tmp_pat
         calls.append((operation, row["ref"]))
         return {"status": "scored", "ref": row["ref"], "public_score": 0.740}
 
-    monkeypatch.setattr(gen2_run, "kaggle_platform", lambda *_a, **_kw: SimpleNamespace(
+    monkeypatch.setattr(kaggle_runtime, "kaggle_platform", lambda *_a, **_kw: SimpleNamespace(
         resolved_owner=lambda _account: "approved-test", call=call))
     receipt = gen2_run.reconcile_platform(private.name, SimpleNamespace(state_root=state_root, tree_writeback=None))
     assert calls == [("score", "already-submitted")]
@@ -246,10 +247,10 @@ def test_turn0_timeouts_remove_preallocated_name(tmp_path, monkeypatch, failure_
             return True
 
     primary, borrow = Docker("primary"), Docker("borrow")
-    monkeypatch.setattr(gen2_run, "LOCAL", tmp_path)
-    monkeypatch.setattr(gen2_run, "Docker", lambda *_a, **_kw: primary)
-    monkeypatch.setattr(gen2_run, "verify_worker_image", lambda *_a, **_kw: "sha:test")
-    monkeypatch.setattr(gen2_run, "GpuJobRunner", lambda *_a, **_kw: SimpleNamespace(
+    monkeypatch.setattr(run_preflight, "LOCAL", tmp_path)
+    monkeypatch.setattr(run_preflight, "Docker", lambda *_a, **_kw: primary)
+    monkeypatch.setattr(run_preflight, "verify_worker_image", lambda *_a, **_kw: "sha:test")
+    monkeypatch.setattr(run_preflight, "GpuJobRunner", lambda *_a, **_kw: SimpleNamespace(
         _make_docker=lambda _worker: borrow,
         _create_ephemeral_container=lambda docker, *, container_name, **kwargs: docker.create(container_name)))
     args = SimpleNamespace(worker="gpu16", image="test", image_profile="full", python_env=None, image_manifest=None,

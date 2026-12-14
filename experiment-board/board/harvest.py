@@ -23,6 +23,7 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from board.config import _resolve_host_src_path
 from board.late_writeback import MainAccountPromotionError, _bundle_fp_and_diff, _resolve_owner, sync_late_public_scores, validate_main_account_promotion
 
 TERMINAL_JOB_PHASES = frozenset({"scored", "failed", "rejected_quota"})
@@ -126,11 +127,6 @@ def _detect_explicit_run_submission_filename(artifact_path: Path) -> Optional[st
     except (OSError, ValueError, TypeError):
         pass
     return None
-
-
-def _detect_run_submission_filename(artifact_path: Path, is_kernels_only: bool) -> str:
-    """Inspect parent run CONFIG.json (if present) for explicit `mid_submissions.submission_filename`."""
-    return _detect_explicit_run_submission_filename(artifact_path) or "submission.csv"
 
 
 def stage_harvest_artifact(
@@ -335,7 +331,7 @@ class HarvestSubmitManager:
         jobs_path: Optional[Path],
         staging_root: Path,
         kaggle_python: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python",
-        host_src_path: str = "/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/src",
+        host_src_path: str = "",
         kaggle_owner: str = "zhitaoz",
         proxy_url: Optional[str] = None,
         poll_interval_seconds: float = 20.0,
@@ -347,7 +343,7 @@ class HarvestSubmitManager:
         self._jobs_path = jobs_path
         self._staging_root = staging_root
         self._kaggle_python = kaggle_python
-        self._host_src_path = host_src_path
+        self._host_src_path = _resolve_host_src_path(host_src_path)
         self._kaggle_owner = kaggle_owner
         self._proxy_url = proxy_url
         self._poll_interval = max(1.0, float(poll_interval_seconds))

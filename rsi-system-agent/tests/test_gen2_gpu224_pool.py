@@ -11,17 +11,15 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
 from gen2_harness import gpu_switch, presets
-from gen2_harness.gpu_switch import GpuSwitch
 from gen2_harness.host_handoff import (
     DEFAULT_WORKER_ORDER,
     SITES,
-    HostHandoff,
     choose_worker_site,
     cockpit_probe,
     select_worker_sites,
     site_matches_gpu_contract,
 )
-from integrations.gen2_ops.gpu_ledger import GpuContract
+from integrations.gen2_thin._gpu import GpuContract, GpuContract as ThinGpuContract, GpuLedger as ThinGpuLedger
 from integrations.gen2_thin.boundary import mount_arg
 from integrations.gen2_thin.box import Docker
 import scripts.gen2_run as gen2_run
@@ -105,33 +103,7 @@ def test_choose_worker_site_priority_and_auto_fallback():
     assert choose_worker_site({"gpu224": all_80g_busy_224_free["gpu224"]}, min_free_gib=80, gpu=False) == "gpu224"
 
 
-def test_host_handoff_never_downgrades_80g_to_24g_but_allows_small_vram(tmp_path):
-    root = tmp_path / "run1"
-    root.mkdir()
-    inv_only_224_free = {
-        "gpu52": [dict(index=0, model="NVIDIA H100", used_mib=70000, free_mib=11920)],
-        "gpu16": [dict(index=0, model="NVIDIA A100-SXM4-80GB", used_mib=70000, free_mib=11920)],
-        "gpu03": [dict(index=0, model="NVIDIA A100-SXM4-80GB", used_mib=70000, free_mib=11920)],
-        "gpu81": [dict(index=0, model="NVIDIA A100-SXM4-80GB", used_mib=70000, free_mib=11920)],
-        "gpu224": [dict(index=0, model="NVIDIA GeForce RTX 3090", used_mib=11, free_mib=24565)],
-    }
-    # Default 80G-origin handoff from gpu52 must not downgrade to 24G gpu224
-    handoff_80g = HostHandoff(root, "gpu52", 0, probe=lambda: inv_only_224_free, shared_root=tmp_path)
-    assert handoff_80g.request("oom")["status"] == "no_free_gpu_in_cluster"
-
-    # Explicit >=40G requirement also never targets gpu224
-    handoff_40g = HostHandoff(root, "gpu52", 0, probe=lambda: inv_only_224_free, shared_root=tmp_path, min_free_gib=40)
-    assert handoff_40g.request("oom")["status"] == "no_free_gpu_in_cluster"
-
-    # Small 16G requirement CAN hand off to gpu224
-    handoff_16g = HostHandoff(root, "gpu52", 0, probe=lambda: inv_only_224_free, shared_root=tmp_path, min_free_gib=16)
-    res = handoff_16g.request("contended")
-    assert res["status"] == "handoff_scheduled"
-    assert res["target_host"] == "gpu224"
-    assert res["target_gpu_index"] == 0
-
-
-def test_gpu_switch_handles_24g_rtx3090_without_false_contention(tmp_path, monkeypatch):
+def test_gpu_ledger_handles_24g_rtx3090_without_false_contention(tmp_path, monkeypatch):
     gpu_rows = [
         "0, GPU-3090-0, NVIDIA GeForce RTX 3090, 24576, 24565",
         "1, GPU-3090-1, NVIDIA GeForce RTX 3090, 24576, 24565",
@@ -143,13 +115,10 @@ def test_gpu_switch_handles_24g_rtx3090_without_false_contention(tmp_path, monke
         return ""
 
     monkeypatch.setattr(gpu_switch.subprocess, "check_output", fake_smi)
-    monkeypatch.delenv("RSI_GPU_ALLOWED_INDICES", raising=False)
-    scheduler = tmp_path / "sched.json"
-    scheduler.write_text('{"reservations": {}}')
-    with GpuSwitch(0, "gpu224", leases=tmp_path / "leases", scheduler=scheduler, claim_idle=True) as sw:
-        st = sw.status()
-        assert st["gpu_contention"] is False
-        assert st["available_free_gpus"] == [1]
+    cards = gpu_switch.card_inventory()
+    ledger = ThinGpuLedger(tmp_path / "sched.json")
+    assert [c.index for c in ledger.available("gpu224", cards.values(), ThinGpuContract(16))] == [0, 1]
+    assert ledger.available("gpu224", cards.values(), ThinGpuContract(40)) == []
 
 
 def test_gen2_run_worker_cli_and_resolve_worker_tier_guard():

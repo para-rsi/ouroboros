@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run bounded GPU16 Docker, Traffic, and subscription fixtures with no paid calls."""
+"""Run bounded GPU16 Docker and subscription fixtures with no paid calls."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -22,8 +22,8 @@ sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
 from gen2_harness.cluster_probe import COCKPIT
 from gen2_harness.host_handoff import SITES, cockpit_probe
-from integrations.gen2_ops._host import read_object, write_object
-from integrations.gen2_ops.control_plane import gpu16_only
+from integrations.gen2_ops._host import write_object
+from integrations.gen2_ops.control_plane import gpu16_only, thin_box_sockets
 from integrations.gen2_ops.subscription_auth import Subscription, TokenStore
 from integrations.gen2_thin._gpu import GpuContract, GpuLedger, IDLE_MIB, TargetBusy
 from integrations.gen2_thin.assets import Assets
@@ -31,11 +31,24 @@ from integrations.gen2_thin.boundary import DISK4, LOCAL, SHARED_CUDA
 from integrations.gen2_thin.box import DEFAULT_IMAGE, VLLM_IMAGE, Docker, Limits
 from integrations.gen2_thin.egress_gate import DEFAULT_DIRECT_DOMAINS, EgressGate, host_addresses
 from integrations.gen2_thin.model_relay import GatewayTransport, ModelRelay, RequestBudget, UnixHTTPConnection, serve
-from integrations.gen2_thin.retention import assert_not_trajectory, clean as retention_clean
 from integrations.gen2_thin.service import Host, HostSocket
-from scripts.gen2_cluster_supervisor import thin_box_sockets
 from scripts.gen2_run import fixture_budget
-from scripts.gen2_native_precheck import responses_events
+
+
+def responses_events(model, number, step=None, text="local fixture response", input_tokens=3):
+    item = {"id": f"msg_{number}", "type": "message", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]}
+    if step:
+        name, parameters = step
+        item = {"id": f"fc_{number}", "type": "function_call", "call_id": f"call_{number}",
+                "name": name, "arguments": json.dumps(parameters), "status": "completed"}
+    response = {"id": f"resp_{number}", "object": "response", "model": model, "output": [], "status": "in_progress"}
+    yield {"type": "response.created", "response": response}
+    yield {"type": "response.output_item.added", "output_index": 0, "item": item}
+    yield {"type": "response.output_item.done", "output_index": 0, "item": item}
+    yield {"type": "response.completed", "response": {**response, "status": "completed", "output": [item],
+                                                     "usage": {"input_tokens": input_tokens, "output_tokens": 2,
+                                                               "total_tokens": input_tokens + 2}}}
 
 CHECK_SCRIPT = r"""
 import json
@@ -637,66 +650,6 @@ def vllm_probe(roots, vllm_image, *, worker="gpu16"):
         work_ctx.cleanup()
 
 
-def traffic_probe(root, image):
-    run = root / "traffic"
-    state = root / "authority"
-    started = time.monotonic()
-    result = subprocess.run([sys.executable, "-B", str(REPO / "scripts/gen2_run.py"),
-                             "--task", "traffic", "--dry-run", "--run-dir", str(run), "--state-root", str(state),
-                             "--image", image, "--seconds", "210", "--seal-buffer", "20", "--score-timeout", "95",
-                             "--delivery-timeout", "60", "--cpus", "4", "--memory-gib", "16", "--shm-gib", "2"],
-                            capture_output=True, text=True, timeout=210)
-    detail = json.loads(result.stdout) if result.returncode == 0 else result.stderr.strip()
-    checks = [{"name": "native_pi_traffic_arm_b_rsi_cli_and_blackout", "ok": result.returncode == 0,
-               "seconds": round(time.monotonic() - started, 3), "detail": detail}]
-    if result.returncode == 0:
-        # Verify LIVE_PROGRESS.log, --watch, durable trajectory archive, and retention protection
-        try:
-            live_log = run / "LIVE_PROGRESS.log"
-            live_status = run / "LIVE_STATUS.json"
-            assert live_log.is_file() and live_log.stat().st_size > 0, "LIVE_PROGRESS.log missing/empty"
-            assert live_status.is_file(), "LIVE_STATUS.json missing"
-            watch_res = subprocess.run(
-                [sys.executable, "-B", str(REPO / "scripts/gen2_run.py"),
-                 "--watch", str(run), "--state-root", str(state), "--no-follow"],
-                capture_output=True, text=True, timeout=15, check=True,
-            )
-            assert "Gen2 Watch:" in watch_res.stdout and "[EVAL]" in watch_res.stdout, watch_res.stdout
-            traj = run / "trajectory"
-            required = ("TRAJECTORY.md", "manifest.json", "pi-session.jsonl", "pi-events.jsonl",
-                        "LIVE_PROGRESS.log", "eval-ledger.jsonl", "model-relay-summary.jsonl",
-                        "NOTES.md", "FINAL_SELECTION_RECEIPT.json", "BOARD_SUMMARY.json")
-            missing = [f for f in required if not (traj / f).is_file()]
-            assert not missing, f"missing trajectory files: {missing}"
-            assert (traj / "candidate_diffs").is_dir(), "candidate_diffs dir missing"
-            manifest = read_object(traj / "manifest.json", "trajectory manifest")
-            assert manifest["file_count"] >= len(required) - 1
-            # Verify retention refuses to delete trajectory/ and clean() preserves it
-            refused = False
-            try:
-                assert_not_trajectory(traj, run_path=run)
-            except ValueError:
-                refused = True
-            assert refused, "assert_not_trajectory did not refuse trajectory/"
-            clean_res = retention_clean(run.name, state, top_k=1)
-            assert clean_res["trajectory_preserved"] == str(traj) and (traj / "TRAJECTORY.md").is_file()
-            checks.append({
-                "name": "live_progress_watch_trajectory_and_retention_protection",
-                "ok": True,
-                "detail": {
-                    "live_progress_bytes": live_log.stat().st_size,
-                    "watch_first_line": watch_res.stdout.splitlines()[0],
-                    "trajectory_dir": str(traj),
-                    "trajectory_files": manifest["file_count"],
-                    "candidate_diffs": sorted(p.name for p in (traj / "candidate_diffs").iterdir()),
-                    "retention_trajectory_preserved": clean_res["trajectory_preserved"],
-                },
-            })
-        except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as err:
-            checks.append({"name": "live_progress_watch_trajectory_and_retention_protection", "ok": False, "detail": str(err)})
-    return checks
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", choices=tuple(SITES), default="gpu16")
@@ -711,7 +664,7 @@ def main():
     persistent = args.report.with_name(args.report.stem + "-artifacts")
     persistent.mkdir(mode=0o700, exist_ok=True)
     ssh = () if args.worker == "gpu16" else SITES[args.worker].ssh
-    # Unix socket paths stay short. Frozen Traffic receipts stay readable after the probe.
+    # Unix socket paths stay short.
     with tempfile.TemporaryDirectory(prefix="g2p-", dir="/tmp") as directory, ThreadPoolExecutor(4) as pool:
         root = Path(directory)
         fixture_root = root / "fixtures"
@@ -721,10 +674,7 @@ def main():
         if args.vllm_image:
             extra.append(("vllm_overlay", pool.submit(vllm_probe, root, args.vllm_image, worker=args.worker)))
         if args.worker == "gpu16":
-            extra.extend([
-                ("subscription_fixture", pool.submit(subscription_probe, fixture_root)),
-                ("traffic_fixture", pool.submit(traffic_probe, persistent, args.image)),
-            ])
+            extra.append(("subscription_fixture", pool.submit(subscription_probe, fixture_root)))
         checks, cuda = boxes.result()
         for name, future in extra:
             try:

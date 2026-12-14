@@ -20,14 +20,16 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 GEN2_THIN_SRC = REPO_ROOT / "integrations" / "gen2_thin"
 PACKAGE_NAME = "gen2_thin"
 DIST_NAME = "gen2-thin"
-EXCLUDED_MODULES = frozenset({"platform.py", "traffic.py"})
+EXCLUDED_MODULES = frozenset({"platform.py"})
 FORBIDDEN_IMPORTS = (
     "integrations",
     "gen2_ops",
     "gen2_harness",
     "kaggle",
     "kagglesdk",
+    "kaggle_delivery",
     "rsi_agent",
+    "rsi_ml",
     "rsi_skills",
     "scripts",
 )

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from board.gen2 import _is_within_root, _read_json_safe, discover_gen2_run_dirs, resolve_gen2_run_dir_fast
+from board.launcher.memory import resolve_memory_plan
 
 MAX_BUNDLE_FILE_BYTES = 262144  # 256 KB hard cap
 MAX_SCAN_DEPTH = 4
@@ -654,6 +655,21 @@ def _build_darvin_curated_items(
     return items, allowed_rels
 
 
+def _make_virtual_file_entry(rel_path: str, content: str) -> Dict[str, Any]:
+    raw_b = content.encode("utf-8")
+    name = Path(rel_path).name
+    ext = Path(rel_path).suffix.lower()
+    return {
+        "name": name,
+        "rel_path": rel_path,
+        "kind": "file",
+        "size_bytes": len(raw_b),
+        "readable": True,
+        "is_markdown": ext == ".md",
+        "virtual": True,
+    }
+
+
 def _resolve_launcher_sections(
     launcher_mgr: Any,
     *,
@@ -666,22 +682,30 @@ def _resolve_launcher_sections(
     dev_brief_id: Optional[str] = None,
     tree_source_id: Optional[str] = None,
     isolate_cache: Optional[bool] = None,
-) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Tuple[Path, Sequence[Path], Optional[Set[str]]]], Optional[str]]:
+    memory_spec: Optional[Dict[str, Any]] = None,
+) -> Tuple[
+    Optional[Dict[str, Any]],
+    List[Dict[str, Any]],
+    Dict[str, Tuple[Path, Sequence[Path], Optional[Set[str]]]],
+    Dict[Tuple[str, str], str],
+    Optional[Dict[str, Any]],
+    Optional[str],
+]:
     tid = (target_id or "").strip()
     if not tid:
-        return None, [], {}, "invalid_target_id"
+        return None, [], {}, {}, None, "invalid_target_id"
 
     reg = launcher_mgr._build_internal_registry(gen2_runs=gen2_runs)
     target = reg.get("targets", {}).get(tid)
     if target is None:
-        return None, [], {}, "target_not_found"
+        return None, [], {}, {}, None, "target_not_found"
 
     startpoints = list(target.get("startpoints") or ())
     defaults = target.get("defaults") or {}
     sp_id = (startpoint_id or "").strip() or str(defaults.get("startpoint_id") or "")
     sp = next((s for s in startpoints if s.get("id") == sp_id), None)
     if sp_id and sp is None:
-        return None, [], {}, "invalid_startpoint_id"
+        return None, [], {}, {}, None, "invalid_startpoint_id"
 
     eff_default_skills = _coerce_opt_bool(default_skills, bool(defaults.get("default_skills", True)))
     eff_tree_enabled = _coerce_opt_bool(tree_enabled, bool(defaults.get("tree_enabled", False)))
@@ -690,14 +714,37 @@ def _resolve_launcher_sections(
 
     sections: List[Dict[str, Any]] = []
     root_map: Dict[str, Tuple[Path, Sequence[Path], Optional[Set[str]]]] = {}
+    virtual_files: Dict[Tuple[str, str], str] = {}
+    memory_plan: Optional[Dict[str, Any]] = None
+
+    if isinstance(memory_spec, dict) and (memory_spec.get("sources") or memory_spec.get("delivery_mode") == "best_selected"):
+        m_sources = memory_spec.get("sources") if isinstance(memory_spec.get("sources"), list) else []
+        m_dmode = str(memory_spec.get("delivery_mode") or "manual")
+        memory_plan, mem_err = resolve_memory_plan(
+            target=target,
+            startpoint=sp or (startpoints[0] if startpoints else {"id": sp_id}),
+            start_mode="warm",
+            memory_sources_req=m_sources,
+            memory_delivery_mode=m_dmode,
+            isolate_cache=isolated,
+            trajectory_ops_dir=getattr(launcher_mgr, "trajectory_ops_dir", None),
+            merged_tree_output_path=None,
+        )
+        if mem_err:
+            return None, [], {}, {}, None, mem_err
+        if memory_plan and memory_plan.get("selected_darvin_startpoint_id"):
+            matched_sp = next((s for s in startpoints if s.get("id") == memory_plan["selected_darvin_startpoint_id"]), None)
+            if matched_sp is not None:
+                sp = matched_sp
+                sp_id = str(sp["id"])
 
     brief_obj = next((b for b in target.get("briefs", ()) if b["id"] == eff_brief_id), None)
-    if eff_brief_id != "none" and not brief_obj:
-        return None, [], {}, "invalid_dev_brief_id"
-    handoff = (brief_obj or {}).get("handoff")
+    if memory_plan is None and eff_brief_id != "none" and not brief_obj:
+        return None, [], {}, {}, None, "invalid_dev_brief_id"
+    handoff = (brief_obj or {}).get("handoff") if memory_plan is None else None
     if handoff:
         if "task:" + handoff["task"] != sp_id:
-            return None, [], {}, "incompatible_solver_handoff"
+            return None, [], {}, {}, None, "incompatible_solver_handoff"
         for section, folder in (("handoff", Path(handoff["public_dir"])), ("handoff_skill", Path(handoff["skill"]))):
             items, truncated = _scan_dir_items(folder, max_depth=2, summary_dirs=False)
             pins = handoff.get("pins") or {}
@@ -705,6 +752,58 @@ def _resolve_launcher_sections(
             sections.append({"id": section, "label": folder.name, "category": "research", "enabled": True,
                              "summary": f"{len(items)} 项只读材料", "truncated": truncated, "items": items})
             root_map[section] = (folder, [folder], {it["rel_path"] for it in items})
+
+    # Multi-source explicit memory materials & skills preview sections
+    def _short_mem_tag(bnd: Dict[str, Any]) -> str:
+        rid = str(bnd.get("run_id") or "").strip()
+        hid = str(bnd.get("handoff_id") or "").strip()
+        sid = str(bnd.get("source_id") or "").strip()
+        if rid:
+            short_rid = rid if len(rid) <= 24 else f"{rid[:14]}…{rid[-6:]}"
+            return f"{short_rid} · 交接包" if hid else short_rid
+        if hid:
+            return f"交接包 {hid[:8]}"
+        if sid.startswith("handoff:") and len(sid) > 20:
+            return f"交接包 {sid[8:16]}"
+        return sid if len(sid) <= 24 else f"{sid[:18]}…"
+
+    if memory_plan is not None:
+        for bnd in memory_plan.get("memory_bindings") or ():
+            src_tag = _short_mem_tag(bnd)
+            full_sid = str(bnd.get("source_id") or "")
+            for mat in bnd.get("materials") or ():
+                m_dir = Path(str(mat["path"]))
+                m_mount = str(mat["mount"])
+                if m_dir.is_dir():
+                    m_items, m_trunc = _scan_dir_items(m_dir, max_depth=2, summary_dirs=False)
+                    sec_id = f"mem_mat:{m_mount}"
+                    sections.append({
+                        "id": sec_id,
+                        "label": f"历史材料 · {m_mount} ({src_tag})",
+                        "category": "research",
+                        "enabled": True,
+                        "source_id": full_sid,
+                        "summary": f"{len(m_items)} 项只读材料 (/inputs/{m_mount}) · 来源 {full_sid}",
+                        "truncated": m_trunc,
+                        "items": m_items,
+                    })
+                    root_map[sec_id] = (m_dir, [m_dir], None)
+            for sk_raw in bnd.get("skills") or ():
+                sk_p = Path(str(sk_raw))
+                if sk_p.is_dir():
+                    sk_items, sk_trunc = _scan_dir_items(sk_p, max_depth=2, summary_dirs=False)
+                    sec_id = f"mem_skill:{sk_p.name}"
+                    sections.append({
+                        "id": sec_id,
+                        "label": f"专用 Skill · {sk_p.name} ({src_tag})",
+                        "category": "skills",
+                        "enabled": True,
+                        "source_id": full_sid,
+                        "summary": f"{len(sk_items)} 项只读技能 · 来源 {full_sid}",
+                        "truncated": sk_trunc,
+                        "items": sk_items,
+                    })
+                    root_map[sec_id] = (sk_p, [sk_p], None)
 
     # When no operator override exists, follow each runner's frozen default.
     if default_skills_dir == Path("/mnt/zt/disk4/runtimes/rsi-skills-2.0.0"):
@@ -752,45 +851,93 @@ def _resolve_launcher_sections(
             }
         )
 
-    # 2. Competition knowledge tree (TREE.md)
-    raw_tree = target.get("tree_path")
-    if brief_obj:
-        tree_source_id = brief_obj["source_label"].split("/")[0]
-    if tree_source_id and tree_source_id != "none":
-        tree = target.get("trees", {}).get(tree_source_id, {})
-        raw_tree = tree.get("path") if not tree.get("startpoint_ids") or sp_id in tree["startpoint_ids"] else None
-    tree_path = Path(str(raw_tree)) if raw_tree else None
-    if eff_tree_enabled and tree_path is not None and tree_path.is_file():
-        tree_root = tree_path.parent
-        entry = _make_file_entry(tree_root, tree_path)
-        tr_items, tr_trunc = ([entry] if entry else []), False
-        sections.append(
-            {
-                "id": "tree",
-                "label": f"竞赛知识树 ({tree_path.name})",
-                "category": "tree",
-                "enabled": True,
-                "summary": f"{len(tr_items)} 项",
-                "truncated": tr_trunc,
-                "items": tr_items,
-            }
-        )
-        root_map["tree"] = (tree_root, [tree_root], {tree_path.name})
+    # 2. Competition knowledge tree (TREE.md — multi-source merged with volumes/manifest or single-source)
+    if memory_plan is not None and memory_plan.get("merged_bundle") is not None:
+        mb = memory_plan["merged_bundle"]
+        tree_md = str(mb.get("tree_markdown") or "")
+        tr_items: List[Dict[str, Any]] = [_make_virtual_file_entry("TREE.md", tree_md)]
+        virtual_files[("tree", "TREE.md")] = tree_md
+        for vol in mb.get("volumes") or ():
+            v_rel = str(vol.get("path") or "").strip()
+            v_txt = str(vol.get("content") or "")
+            if v_rel:
+                tr_items.append(_make_virtual_file_entry(v_rel, v_txt))
+                virtual_files[("tree", v_rel)] = v_txt
+        if isinstance(mb.get("manifest"), dict):
+            m_txt = json.dumps(mb["manifest"], ensure_ascii=False, indent=2)
+            tr_items.append(_make_virtual_file_entry("MEMORY_MERGE_MANIFEST.json", m_txt))
+            virtual_files[("tree", "MEMORY_MERGE_MANIFEST.json")] = m_txt
+        mt_sum = memory_plan["memory_summary"]["merged_tree"]
+        sections.append({
+            "id": "tree",
+            "label": f"合并竞赛知识树 ({mt_sum['source_count']} 源 · {mt_sum['mode']})",
+            "category": "tree",
+            "enabled": True,
+            "summary": f"{len(tr_items)} 项（含 {mt_sum['volume_count']} 分卷 · 冲突 {mt_sum['conflict_count']} 处）",
+            "truncated": False,
+            "items": tr_items,
+        })
     else:
-        sections.append(
-            {
-                "id": "tree",
-                "label": "竞赛知识树 (TREE.md)",
-                "category": "tree",
-                "enabled": False,
-                "summary": "已关闭 tree_enabled" if not eff_tree_enabled else "当前目标暂无 TREE.md",
-                "truncated": False,
-                "items": [],
-            }
-        )
+        raw_tree = target.get("tree_path")
+        if memory_plan is not None:
+            raw_tree = memory_plan.get("effective_tree_path")
+            eff_tree_enabled = bool(raw_tree)
+        else:
+            if brief_obj:
+                tree_source_id = brief_obj["source_label"].split("/")[0]
+            if tree_source_id and tree_source_id != "none":
+                tree = target.get("trees", {}).get(tree_source_id, {})
+                raw_tree = tree.get("path") if not tree.get("startpoint_ids") or sp_id in tree["startpoint_ids"] else None
+        tree_path = Path(str(raw_tree)) if raw_tree else None
+        if eff_tree_enabled and tree_path is not None and tree_path.is_file():
+            tree_root = tree_path.parent
+            entry = _make_file_entry(tree_root, tree_path)
+            tr_items, tr_trunc = ([entry] if entry else []), False
+            sections.append(
+                {
+                    "id": "tree",
+                    "label": f"竞赛知识树 ({tree_path.name})",
+                    "category": "tree",
+                    "enabled": True,
+                    "summary": f"{len(tr_items)} 项",
+                    "truncated": tr_trunc,
+                    "items": tr_items,
+                }
+            )
+            root_map["tree"] = (tree_root, [tree_root], {tree_path.name})
+        else:
+            sections.append(
+                {
+                    "id": "tree",
+                    "label": "竞赛知识树 (TREE.md)",
+                    "category": "tree",
+                    "enabled": False,
+                    "summary": "已关闭 tree_enabled" if not eff_tree_enabled else "当前目标暂无 TREE.md",
+                    "truncated": False,
+                    "items": [],
+                }
+            )
 
-    # 3. Outer-loop U-Local DEV_BRIEF_NEXT.md
-    if brief_obj is not None and brief_obj.get("path"):
+    # 3. Outer-loop U-Local DEV_BRIEF_NEXT.md (supports multi-source briefs in order)
+    if memory_plan is not None and memory_plan.get("ordered_briefs"):
+        b_items: List[Dict[str, Any]] = []
+        for idx_b, ob in enumerate(memory_plan["ordered_briefs"], start=1):
+            bp = Path(str(ob["path"]))
+            if bp.is_file():
+                txt = bp.read_text(encoding="utf-8", errors="replace")
+                rel_v = f"{idx_b:02d}_{ob['source_id'].replace(':', '_')}_DEV_BRIEF_NEXT.md"
+                b_items.append(_make_virtual_file_entry(rel_v, txt))
+                virtual_files[("dev_brief", rel_v)] = txt
+        sections.append({
+            "id": "dev_brief",
+            "label": f"历史结算简报 ({len(b_items)} 份 · 按选序)",
+            "category": "research",
+            "enabled": bool(b_items),
+            "summary": " · ".join(ob["source_id"] for ob in memory_plan["ordered_briefs"]),
+            "truncated": False,
+            "items": b_items,
+        })
+    elif brief_obj is not None and brief_obj.get("path"):
         bp = Path(str(brief_obj["path"]))
         if bp.is_file():
             entry = _make_file_entry(bp.parent, bp)
@@ -957,7 +1104,7 @@ def _resolve_launcher_sections(
                 )
                 root_map["darvin_refs"] = (wd, [wd], d_allowed)
 
-    return target, sections, root_map, None
+    return target, sections, root_map, virtual_files, (memory_plan["memory_summary"] if memory_plan else None), None
 
 
 def inspect_launcher_bundle(
@@ -972,8 +1119,9 @@ def inspect_launcher_bundle(
     dev_brief_id: Optional[str] = None,
     tree_source_id: Optional[str] = None,
     isolate_cache: Optional[bool] = None,
+    memory_spec: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    target, sections, _root_map, err = _resolve_launcher_sections(
+    target, sections, _root_map, _vfiles, mem_summary, err = _resolve_launcher_sections(
         launcher_mgr,
         gen2_runs=gen2_runs,
         default_skills_dir=default_skills_dir,
@@ -984,6 +1132,7 @@ def inspect_launcher_bundle(
         dev_brief_id=dev_brief_id,
         tree_source_id=tree_source_id,
         isolate_cache=isolate_cache,
+        memory_spec=memory_spec,
     )
     if err or target is None:
         return None, err
@@ -998,6 +1147,11 @@ def inspect_launcher_bundle(
                 sp = (default_skills_dir / it["rel_path"]).resolve()
                 if _is_within_root(sp, default_skills_dir) and sp.is_file():
                     skills_detected.append(_extract_skill_name(sp))
+    for s in sections:
+        if str(s.get("id") or "").startswith("mem_skill:") and s.get("enabled"):
+            sk_name = str(s["id"]).split(":", 1)[1]
+            if sk_name and sk_name not in skills_detected:
+                skills_detected.append(sk_name)
 
     research_count = 0
     total_files = 0
@@ -1009,19 +1163,19 @@ def inspect_launcher_bundle(
                 1 for it in sec_items if it.get("readable") and it.get("is_markdown")
             )
 
-    return (
-        {
-            "mode": "launcher",
-            "target_id": target["id"],
-            "title": f"{target['name']} · 发车资源包预览",
-            "subtitle": f"{target['line'].upper()} · 起点 {startpoint_id or (target.get('defaults') or {}).get('startpoint_id') or '-'}",
-            "skills_detected": skills_detected,
-            "research_count": research_count,
-            "total_files": total_files,
-            "sections": sections,
-        },
-        None,
-    )
+    payload: Dict[str, Any] = {
+        "mode": "launcher",
+        "target_id": target["id"],
+        "title": f"{target['name']} · 发车资源包预览",
+        "subtitle": f"{target['line'].upper()} · 起点 {startpoint_id or (target.get('defaults') or {}).get('startpoint_id') or '-'}",
+        "skills_detected": skills_detected,
+        "research_count": research_count,
+        "total_files": total_files,
+        "sections": sections,
+    }
+    if mem_summary is not None:
+        payload["memory_summary"] = mem_summary
+    return payload, None
 
 
 def read_launcher_bundle_file(
@@ -1038,9 +1192,10 @@ def read_launcher_bundle_file(
     dev_brief_id: Optional[str] = None,
     tree_source_id: Optional[str] = None,
     isolate_cache: Optional[bool] = None,
+    memory_spec: Optional[Dict[str, Any]] = None,
     max_bytes: int = MAX_BUNDLE_FILE_BYTES,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    _target, _sections, root_map, err = _resolve_launcher_sections(
+    _target, _sections, root_map, virtual_files, _mem_summary, err = _resolve_launcher_sections(
         launcher_mgr,
         gen2_runs=gen2_runs,
         default_skills_dir=default_skills_dir,
@@ -1051,18 +1206,37 @@ def read_launcher_bundle_file(
         dev_brief_id=dev_brief_id,
         tree_source_id=tree_source_id,
         isolate_cache=isolate_cache,
+        memory_spec=memory_spec,
     )
     if err:
         return None, err
 
     sec_key = (section_id or "").strip()
+    clean_rel = _validate_rel_path(rel_path)
+    if clean_rel is None:
+        return None, "invalid_path"
+
+    if (sec_key, clean_rel) in virtual_files:
+        raw_text = virtual_files[(sec_key, clean_rel)]
+        raw_bytes = raw_text.encode("utf-8")
+        truncated = len(raw_bytes) > max_bytes
+        if truncated:
+            raw_text = raw_bytes[:max_bytes].decode("utf-8", errors="ignore")
+        return {
+            "section": sec_key,
+            "target_id": target_id,
+            "rel_path": clean_rel,
+            "name": Path(clean_rel).name,
+            "content": raw_text,
+            "size_bytes": len(raw_bytes),
+            "truncated": truncated,
+            "is_markdown": Path(clean_rel).suffix.lower() == ".md",
+        }, None
+
     if sec_key not in root_map:
         return None, "section_not_found"
 
     sec_root, sec_allowed, whitelist_rels = root_map[sec_key]
-    clean_rel = _validate_rel_path(rel_path)
-    if clean_rel is None:
-        return None, "invalid_path"
     if whitelist_rels is not None and clean_rel not in whitelist_rels:
         return None, "forbidden_path"
 

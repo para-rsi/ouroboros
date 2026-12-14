@@ -18,13 +18,17 @@ packages = [
     "gen2_harness",
     "integrations.gen2_ops",
     "integrations.gen2_thin",
+    "rsi_ml",
 ]
-package-dir = {gen2_harness = "integrations/gen2_harness"}
+package-dir = {gen2_harness = "integrations/gen2_harness", rsi_ml = "integrations/kaggle_delivery/rsi_ml"}
 
 [tool.setuptools.package-data]
-gen2_harness = ["README.md", "namespace.sh", "extensions/*.mjs"]
+gen2_harness = ["namespace.sh"]
 "integrations.gen2_ops" = ["README.md"]
 "integrations.gen2_thin" = ["pi_extensions/*.ts", "pi_extensions/*.mjs"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "integrations", "integrations/kaggle_delivery"]
 
 [tool.uv.sources]
 rsi-skills = { path = "rsi-skills", editable = true }

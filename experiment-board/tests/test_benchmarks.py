@@ -11,6 +11,8 @@ from pathlib import Path
 from board.benchmarks import (
     BenchmarkStore,
     compute_medal_ranks,
+    fetch_egguo_live_dashboard,
+    fetch_kaggle_competition_metadata,
     fetch_kaggle_live_standings,
     load_portfolio_snapshot,
     scan_competition_score_latencies,
@@ -1490,14 +1492,14 @@ class BenchmarkTests(unittest.TestCase):
                     return zbytes
                 if auth == "Bearer SECRET_TOKEN_AODI_999":
                     return json.dumps(
-                        [{"teamName": "aodi_wang", "submittedBy": "aodiwang", "publicScore": "0.550", "status": "complete"}]
+                        [{"ref": 123456, "teamName": "aodi_wang", "submittedBy": "aodiwang", "publicScore": "0.550", "status": "complete"}]
                     ).encode("utf-8")
                 if auth == "Bearer SECRET_TOKEN_MA_888":
                     raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", None, None)
                 if auth == "Bearer SECRET_TOKEN_LILA_777":
                     # Team name missing from LB CSV -> tests _estimate_rank_from_rows fallback
                     return json.dumps(
-                        [{"teamName": "lilac_new_team", "submittedBy": "lilac1996", "publicScore": "0.556", "status": "complete"}]
+                        [{"ref": 123457, "teamName": "lilac_new_team", "submittedBy": "lilac1996", "publicScore": "0.556", "status": "complete"}]
                     ).encode("utf-8")
                 return json.dumps(
                     [{"teamName": "zhitaoz", "submittedBy": "zhitaoz", "publicScore": "0.509", "status": "complete"}]
@@ -1511,6 +1513,9 @@ class BenchmarkTests(unittest.TestCase):
                     "max",
                     proxy_url=None,
                     pool_path=pool_file,
+                    owned_refs={("enveda-CASMI26-molecule-id-mass-spectra","aodiwang","123456"):None,
+                                ("excluded-comp","aodiwang","123456"):None,
+                                ("enveda-CASMI26-molecule-id-mass-spectra","lilac1996","123457"):None},
                     primary_owner="zhitaoz",
                 )
 
@@ -1543,6 +1548,9 @@ class BenchmarkTests(unittest.TestCase):
                     "max",
                     proxy_url=None,
                     pool_path=pool_file,
+                    owned_refs={("enveda-CASMI26-molecule-id-mass-spectra","aodiwang","123456"):None,
+                                ("excluded-comp","aodiwang","123456"):None,
+                                ("enveda-CASMI26-molecule-id-mass-spectra","lilac1996","123457"):None},
                     primary_owner="zhitaoz",
                 )
             self.assertNotIn("Bearer SECRET_TOKEN_LILA_777", seen_auths)
@@ -1836,14 +1844,14 @@ class BenchmarkTests(unittest.TestCase):
                                 "ref": 59043668,
                                 "teamName": "aodi_wang",
                                 "submittedBy": "aodiwang",
-                                "publicScore": "0.721",
+                                "status": "complete", "publicScore": "0.721",
                                 "description": "rsi-mid allds-ntl-r2 t0-baseline kv1",
                             },
                             {
                                 "ref": 59999999,
                                 "teamName": "aodi_wang",
                                 "submittedBy": "aodiwang",
-                                "publicScore": "0.735",
+                                "status": "complete", "publicScore": "0.735",
                                 "description": "Medal-GPU2 Cand1: clean verified [rsi-opt:aodiwang:1]",
                             },
                         ]
@@ -1855,14 +1863,14 @@ class BenchmarkTests(unittest.TestCase):
                                 "ref": 59005070,
                                 "teamName": "Qiancheng Ma",
                                 "submittedBy": "maqiancheng93",
-                                "publicScore": "0.729",
+                                "status": "complete", "publicScore": "0.729",
                                 "description": "Medal-GPU2 Cand1: clean verified 0.730 PB115",
                             },
                             {
                                 "ref": 59328213,
                                 "teamName": "Qiancheng Ma",
                                 "submittedBy": "maqiancheng93",
-                                "publicScore": "0.725",
+                                "status": "complete", "publicScore": "0.725",
                                 "description": "ntl-r4 rescue seat2_t2_paired_reader",
                             },
                         ]
@@ -1874,13 +1882,13 @@ class BenchmarkTests(unittest.TestCase):
                                 "ref": 58960739,
                                 "teamName": "Zhuoju",
                                 "submittedBy": "zhuoju",
-                                "publicScore": "0.728",
+                                "status": "complete", "publicScore": "0.728",
                                 "description": "Overnight RSI-GPU4 [rsi-opt:zhuoju:1]",
                             }
                         ]
                     ).encode("utf-8")
                 return json.dumps(
-                    [{"ref": 58928171, "teamName": "zhitaoz", "submittedBy": "zhitaoz", "publicScore": "0.720"}]
+                    [{"ref": 58928171, "teamName": "zhitaoz", "submittedBy": "zhitaoz", "status": "complete", "publicScore": "0.720"}]
                 ).encode("utf-8")
 
             with mock.patch("board.benchmarks._load_kaggle_auth_header", return_value="Bearer TOK_PRI"), mock.patch(
@@ -1892,12 +1900,13 @@ class BenchmarkTests(unittest.TestCase):
                     proxy_url=None,
                     pool_path=pool_file,
                     primary_owner="zhitaoz",
-                    owned_refs={"59328213"},
+                    owned_refs={("name-that-llm","maqiancheng93","59328213"):None,
+                                ("name-that-llm","aodiwang","59043668"):None},
                 )
 
             self.assertIsNotNone(rec)
             assert rec is not None
-            self.assertEqual(rec["pool_ownership_v"], 2)
+            self.assertEqual(rec["pool_ownership_v"], 3)
             self.assertAlmostEqual(rec["my_public"], 0.720)
             self.assertEqual(rec["rank"], 20)
             self.assertAlmostEqual(rec["pool_public"], 0.725)
@@ -1921,26 +1930,30 @@ class BenchmarkTests(unittest.TestCase):
                 encoding="utf-8",
             )
             # 2. Shallow manual submit receipt (both int & str refs)
-            man_dir = ws_root / "enveda-clean-push" / "arm2"
+            man_dir = ws_root / "demo-clean-push-20261201" / "arm2"
             man_dir.mkdir(parents=True, exist_ok=True)
+            (man_dir/"kernel").mkdir()
+            (man_dir/"kernel/kernel-metadata.json").write_text(json.dumps(
+                {"id":"lilac1996/demo","competition_sources":["demo"]}))
             (man_dir / "submit_receipt.json").write_text(
-                json.dumps({"account": "lilac1996", "submission_ref": 59305923}),
+                json.dumps({"account": "lilac1996", "submission_ref": 59305923, "kernel_ref":"lilac1996/demo"}),
                 encoding="utf-8",
             )
             # 3. Gen 2 state dir
             g2_dir = root / "gen2-state"
             (g2_dir / "g2-q" / "host").mkdir(parents=True, exist_ok=True)
+            (g2_dir/"g2-q/JUDGE.json").write_text('{"kaggle":{"competition":"demo"}}')
             (g2_dir / "g2-q" / "host" / "PUBLIC_LB.json").write_text(
-                json.dumps({"ref": "59443621", "score": 33.66662}), encoding="utf-8"
+                json.dumps({"e1":{"public_lb_verified":{"ref": "59443621", "score": 33.66662}}}), encoding="utf-8"
             )
             (g2_dir / "g2-q" / "kaggle-outbox" / "items").mkdir(parents=True, exist_ok=True)
             (g2_dir / "g2-q" / "kaggle-outbox" / "items" / "cand1.json").write_text(
-                json.dumps({"submission_ref": "59438315"}), encoding="utf-8"
+                json.dumps({"competition":"demo","submission_ref": "59438315"}), encoding="utf-8"
             )
             # 4. Harvest jobs file
             hj_path = root / "harvest_jobs.json"
             hj_path.write_text(
-                json.dumps({"jobs": {"hv-1": {"submission_ref": "59246900"}}}), encoding="utf-8"
+                json.dumps({"jobs": {"hv-1": {"competition":"demo","submission_ref": "59246900"}}}), encoding="utf-8"
             )
             # 5. TREE.md mentioning foreign Hongjie ref MUST NOT be picked up
             tree_dir = ws_root / "notes"
@@ -2151,6 +2164,416 @@ class BenchmarkTests(unittest.TestCase):
             self.assertAlmostEqual(q_bm["score_latency"]["avg_seconds"], 1850.0, places=1)
             q_st = next(s for s in standings if s["competition"] == "google-verifiable-quantum-circuit-compilation")
             self.assertEqual(q_st["score_latency"], q_bm["score_latency"])
+
+    def test_egguo_public_dashboard_parses_new_schema_without_auth_and_strips_accounts(self) -> None:
+        from unittest import mock
+
+        payload = {
+            "read_only": True,
+            "accounts": ["secret_acct_a", "secret_acct_b"],
+            "last_successful_refresh": "2026-12-14T05:00:00+00:00",
+            "competitions": [
+                {
+                    "slug": "enveda-CASMI26-molecule-id-mass-spectra",
+                    "title": "Enveda CASMI 2026",
+                    "direction": "higher",
+                    "deadline": "2026-12-14T23:59:00Z",
+                    "status": "active",
+                    "team_count": 7358,
+                    "awards_medals": True,
+                    "has_leaderboard": True,
+                    "leader": {"score": 0.591},
+                    "open_best": {
+                        "score": 0.532,
+                        "url": "https://www.kaggle.com/code/cosmorin/casmi26-0-532?scriptVersionId=1",
+                        "title": "CASMI26 0.532 Reproduction",
+                    },
+                    "accounts": {"secret_acct_a": {"score": 0.555, "rank": 12}},
+                },
+                {
+                    "slug": "dal-tabular-turing",
+                    "title": "Dal Tabular Turing Test",
+                    "direction": "higher",
+                    "deadline": "2026-12-28T20:59:59Z",
+                    "status": "active",
+                    "team_count": 5,
+                    "awards_medals": False,
+                    "has_leaderboard": True,
+                    "leader": {"score": 0.819},
+                    "open_best": None,
+                    "accounts": {},
+                },
+                {
+                    "slug": "nfl-big-data-bowl-2027",
+                    "title": "NFL Big Data Bowl 2027",
+                    "direction": None,
+                    "deadline": "2027-01-06T23:59:00Z",
+                    "status": "active",
+                    "team_count": 1087,
+                    "awards_medals": False,
+                    "has_leaderboard": False,
+                    "leader": None,
+                    "open_best": None,
+                },
+                {
+                    "slug": "legacy-schema-comp",
+                    "title": "Legacy Comp",
+                    "direction": "lower",
+                    "deadline": "2027-02-01T00:00:00Z",
+                    "status": "active",
+                    "leaderboard": {"status": "complete", "total": 420},
+                    "leader": {"score": 0.12},
+                    "candidates": [
+                        {
+                            "title": "Legacy NB",
+                            "url": "https://www.kaggle.com/code/alice/legacy-nb",
+                            "report": {"score": 0.18},
+                            "score_validation": {"status": "valid"},
+                        }
+                    ],
+                },
+            ],
+        }
+        seen_urls: list[str] = []
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(payload).encode("utf-8")
+
+        class _FakeOpener:
+            def open(self, req, timeout=25.0):
+                seen_urls.append(req.full_url)
+                return _FakeResp()
+
+        env_clean = {k: "" for k in ("RSI_BOARD_EGGUO_USER", "RSI_BOARD_EGGUO_PASS", "EGGUO_USER", "EGGUO_PASS")}
+        with mock.patch.dict(os.environ, env_clean, clear=False), mock.patch(
+            "board.benchmarks.build_opener", return_value=_FakeOpener()
+        ):
+            res = fetch_egguo_live_dashboard(proxy_url="http://127.0.0.1:17891", timeout=10.0)
+
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(seen_urls, ["https://kaggle.egguo.com/api/public/dashboard"])
+        self.assertNotIn("accounts", res)
+        comps = res["competitions"]
+        self.assertEqual(len(comps), 4)
+        self.assertNotIn("accounts", comps["enveda-CASMI26-molecule-id-mass-spectra"])
+        self.assertNotIn("secret_acct_a", json.dumps(res))
+
+        ev = comps["enveda-CASMI26-molecule-id-mass-spectra"]
+        self.assertTrue(ev["awards_medals"])
+        self.assertTrue(ev["has_numeric_lb"])
+        self.assertEqual(ev["total_teams"], 7358)
+        self.assertAlmostEqual(ev["lb_top1"], 0.591)
+        self.assertEqual(ev["open_source_candidates"][0]["score"], 0.532)
+        self.assertEqual(ev["open_source_candidates"][0]["ref"], "cosmorin/casmi26-0-532")
+
+        dal = comps["dal-tabular-turing"]
+        self.assertFalse(dal["awards_medals"])
+        self.assertTrue(dal["has_numeric_lb"])
+        self.assertEqual(dal["total_teams"], 5)
+        self.assertAlmostEqual(dal["lb_top1"], 0.819)
+
+        nfl = comps["nfl-big-data-bowl-2027"]
+        self.assertFalse(nfl["awards_medals"])
+        self.assertFalse(nfl["has_numeric_lb"])
+        self.assertEqual(nfl["total_teams"], 1087)
+
+        leg = comps["legacy-schema-comp"]
+        self.assertTrue(leg["has_numeric_lb"])
+        self.assertEqual(leg["total_teams"], 420)
+        self.assertEqual(leg["open_source_candidates"][0]["ref"], "alice/legacy-nb")
+
+    def test_egguo_sync_triggers_without_credentials_in_benchmark_store(self) -> None:
+        import time as _t
+        from unittest import mock
+
+        called = []
+
+        def fake_default_egguo(_proxy, _timeout):
+            called.append(True)
+            return {
+                "fetched_at": 1797225000.0,
+                "source_refreshed_at": "2026-12-14T05:00:00+00:00",
+                "competitions": {
+                    "dal-tabular-turing": {
+                        "competition": "dal-tabular-turing",
+                        "title": "Dal Tabular Turing Test",
+                        "direction": "max",
+                        "has_numeric_lb": True,
+                        "awards_medals": False,
+                        "egguo_status": "active",
+                        "deadline": "2026-12-28 20:59",
+                        "lb_top1": 0.819,
+                        "total_teams": 5,
+                        "open_source_candidates": [],
+                        "egguo_tracked": True,
+                    }
+                },
+            }
+
+        env_clean = {k: "" for k in ("RSI_BOARD_EGGUO_USER", "RSI_BOARD_EGGUO_PASS", "EGGUO_USER", "EGGUO_PASS")}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env_clean, clear=False), mock.patch(
+            "board.benchmarks.fetch_egguo_live_dashboard", side_effect=fake_default_egguo
+        ):
+            cache_file = Path(tmp) / "kaggle_live_cache.json"
+            store = BenchmarkStore(
+                portfolio_dir=None,
+                egguo_registry_path=None,
+                roots=[],
+                cache_path=cache_file,
+                enable_live_kaggle=True,
+                live_fetcher=lambda *_: None,
+                standings_fetcher=lambda *_: None,
+                clock=lambda: 1797225005.0,
+            )
+            store.build_benchmarks([], {"running"})
+            for _ in range(40):
+                bms, standings, sync = store.build_benchmarks([], {"running"})
+                if sync.get("egguo_live_count") == 1 and not sync.get("in_flight"):
+                    break
+                _t.sleep(0.05)
+
+            self.assertTrue(called)
+            self.assertTrue(sync["has_egguo_auth"])
+            self.assertEqual(sync["egguo_live_count"], 1)
+            self.assertIn("dal-tabular-turing", bms)
+            self.assertIs(bms["dal-tabular-turing"]["awards_points"], False)
+            self.assertEqual([s["competition"] for s in standings], ["dal-tabular-turing"])
+
+    def test_metadata_backfill_reward_awards_points_and_featured_non_medal_guard(self) -> None:
+        import time as _t
+        from unittest import mock
+
+        # 1) Direct test of fetch_kaggle_competition_metadata (bulk general/entered + search fallback)
+        def fake_open_bytes(_opener, req, _timeout):
+            url = req.full_url
+            if "group=general" in url:
+                return json.dumps(
+                    [
+                        {
+                            "ref": "https://www.kaggle.com/competitions/physical-engineerings-last-exam",
+                            "title": "Physical-Engineering's Last Exam",
+                            "category": "Featured",
+                            "reward": "400,000 Usd",
+                            "awardsPoints": False,
+                            "deadline": "2027-01-05T23:59:59Z",
+                            "teamCount": 265,
+                            "maxDailySubmissions": 1,
+                        },
+                        {
+                            "ref": "https://www.kaggle.com/competitions/nfl-big-data-bowl-2027",
+                            "title": "NFL Big Data Bowl 2027",
+                            "category": "Featured",
+                            "reward": "100,000 Usd",
+                            "awardsPoints": False,
+                            "deadline": "2027-01-06T23:59:00Z",
+                            "teamCount": 1087,
+                            "maxDailySubmissions": 5,
+                        },
+                        {
+                            "ref": "https://www.kaggle.com/competitions/generalist-gaming-agent",
+                            "title": "Generalist Gaming Agent",
+                            "category": "Research",
+                            "reward": "50,000 Usd",
+                            "awardsPoints": True,
+                            "deadline": "2027-03-01T23:59:00Z",
+                            "teamCount": 2620,
+                            "maxDailySubmissions": 5,
+                        },
+                    ]
+                ).encode("utf-8")
+            if "group=entered" in url:
+                return json.dumps([]).encode("utf-8")
+            if "search=rogii-2-wellbore-curve-tracing" in url:
+                return json.dumps(
+                    [
+                        {
+                            "ref": "https://www.kaggle.com/competitions/rogii-2-wellbore-curve-tracing",
+                            "title": "ROGII Wellbore curves recognition",
+                            "category": "Community",
+                            "reward": "10,001 Usd",
+                            "awardsPoints": False,
+                            "deadline": "2026-12-20T23:00:00Z",
+                            "teamCount": 503,
+                            "maxDailySubmissions": 5,
+                        }
+                    ]
+                ).encode("utf-8")
+            if "search=dal-tabular-turing" in url:
+                return json.dumps(
+                    [
+                        {
+                            "ref": "https://www.kaggle.com/competitions/dal-tabular-turing",
+                            "title": "Dal Tabular Turing Test",
+                            "category": "Community",
+                            "reward": "2,500 Usd",
+                            "awardsPoints": False,
+                            "deadline": "2026-12-28T20:59:59Z",
+                            "teamCount": 5,
+                            "maxDailySubmissions": 5,
+                        }
+                    ]
+                ).encode("utf-8")
+            return json.dumps([]).encode("utf-8")
+
+        with mock.patch("board.benchmarks._load_kaggle_auth_header", return_value="Bearer tok"), mock.patch(
+            "board.benchmarks._open_bytes_with_retry", side_effect=fake_open_bytes
+        ):
+            meta = fetch_kaggle_competition_metadata(
+                ["rogii-2-wellbore-curve-tracing", "dal-tabular-turing", "nfl-big-data-bowl-2027"],
+                proxy_url=None,
+            )
+
+        self.assertEqual(meta["rogii-2-wellbore-curve-tracing"]["reward"], "10,001 Usd")
+        self.assertIs(meta["rogii-2-wellbore-curve-tracing"]["awards_points"], False)
+        self.assertEqual(meta["rogii-2-wellbore-curve-tracing"]["category"], "Community")
+        self.assertEqual(meta["dal-tabular-turing"]["reward"], "2,500 Usd")
+        self.assertIs(meta["dal-tabular-turing"]["awards_points"], False)
+        self.assertEqual(meta["physical-engineerings-last-exam"]["category"], "Featured")
+        self.assertIs(meta["physical-engineerings-last-exam"]["awards_points"], False)
+        self.assertEqual(meta["nfl-big-data-bowl-2027"]["category"], "Featured")
+        self.assertIs(meta["nfl-big-data-bowl-2027"]["awards_points"], False)
+        self.assertIs(meta["generalist-gaming-agent"]["awards_points"], True)
+
+        # 2) End-to-end BenchmarkStore integration + disk cache persistence (including non-LB Featured comps)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "kaggle_live_cache.json"
+            now_ts = 1797225000.0
+
+            def fake_egguo(_proxy, _timeout):
+                return {
+                    "fetched_at": now_ts,
+                    "source_refreshed_at": "2026-12-14T05:00:00+00:00",
+                    "competitions": {
+                        "rogii-2-wellbore-curve-tracing": {
+                            "competition": "rogii-2-wellbore-curve-tracing",
+                            "title": "ROGII",
+                            "direction": "max",
+                            "has_numeric_lb": True,
+                            "awards_medals": False,
+                            "egguo_status": "active",
+                            "deadline": "2026-12-20 23:00",
+                            "lb_top1": 0.9128,
+                            "total_teams": 503,
+                            "open_source_candidates": [],
+                            "egguo_tracked": True,
+                        },
+                        "dal-tabular-turing": {
+                            "competition": "dal-tabular-turing",
+                            "title": "Dal Tabular Turing Test",
+                            "direction": "max",
+                            "has_numeric_lb": True,
+                            "awards_medals": False,
+                            "egguo_status": "active",
+                            "deadline": "2026-12-28 20:59",
+                            "lb_top1": 0.819,
+                            "total_teams": 5,
+                            "open_source_candidates": [],
+                            "egguo_tracked": True,
+                        },
+                        "nfl-big-data-bowl-2027": {
+                            "competition": "nfl-big-data-bowl-2027",
+                            "title": "NFL Big Data Bowl 2027",
+                            "direction": None,
+                            "has_numeric_lb": False,
+                            "awards_medals": False,
+                            "egguo_status": "active",
+                            "deadline": "2027-01-06 23:59",
+                            "lb_top1": None,
+                            "total_teams": 1087,
+                            "open_source_candidates": [],
+                            "egguo_tracked": True,
+                        },
+                        "physical-engineerings-last-exam": {
+                            "competition": "physical-engineerings-last-exam",
+                            "title": "Physical-Engineering's Last Exam",
+                            "direction": None,
+                            "has_numeric_lb": False,
+                            "awards_medals": False,
+                            "egguo_status": "active",
+                            "deadline": "2027-01-05 23:59",
+                            "lb_top1": None,
+                            "total_teams": 265,
+                            "open_source_candidates": [],
+                            "egguo_tracked": True,
+                        },
+                        "generalist-gaming-agent": {
+                            "competition": "generalist-gaming-agent",
+                            "title": "Generalist Gaming Agent",
+                            "direction": "max",
+                            "has_numeric_lb": True,
+                            "awards_medals": True,
+                            "egguo_status": "active",
+                            "deadline": "2027-03-01 23:59",
+                            "lb_top1": 0.588,
+                            "total_teams": 2620,
+                            "open_source_candidates": [],
+                            "egguo_tracked": True,
+                        },
+                    },
+                }
+
+            seen_meta_slugs: list[str] = []
+
+            def fake_meta(slugs, _proxy, _timeout):
+                seen_meta_slugs.extend(slugs)
+                return meta
+
+            store = BenchmarkStore(
+                portfolio_dir=None,
+                egguo_registry_path=None,
+                roots=[],
+                cache_path=cache_file,
+                enable_live_kaggle=True,
+                live_fetcher=lambda *_: None,
+                standings_fetcher=lambda *_: None,
+                egguo_fetcher=fake_egguo,
+                meta_fetcher=fake_meta,
+                clock=lambda: now_ts + 5.0,
+            )
+            store.build_benchmarks([], {"running"})
+            for _ in range(40):
+                bms, standings, sync = store.build_benchmarks([], {"running"})
+                if not sync.get("in_flight") and bms.get("dal-tabular-turing", {}).get("reward") == "2,500 Usd":
+                    break
+                _t.sleep(0.05)
+
+            self.assertIn("nfl-big-data-bowl-2027", seen_meta_slugs)
+            self.assertIn("dal-tabular-turing", seen_meta_slugs)
+            self.assertEqual(bms["rogii-2-wellbore-curve-tracing"]["reward"], "10,001 Usd")
+            self.assertIs(bms["rogii-2-wellbore-curve-tracing"]["awards_points"], False)
+            self.assertEqual(bms["dal-tabular-turing"]["reward"], "2,500 Usd")
+            self.assertIs(bms["dal-tabular-turing"]["awards_points"], False)
+            self.assertEqual(bms["nfl-big-data-bowl-2027"]["category"], "Featured")
+            self.assertEqual(bms["nfl-big-data-bowl-2027"]["reward"], "100,000 Usd")
+            self.assertIs(bms["nfl-big-data-bowl-2027"]["awards_points"], False)
+            self.assertEqual(bms["physical-engineerings-last-exam"]["category"], "Featured")
+            self.assertEqual(bms["physical-engineerings-last-exam"]["reward"], "400,000 Usd")
+            self.assertIs(bms["physical-engineerings-last-exam"]["awards_points"], False)
+            self.assertIs(bms["generalist-gaming-agent"]["awards_points"], True)
+
+            # Verify reload from disk cache retains comp_meta
+            reloaded = BenchmarkStore(
+                portfolio_dir=None,
+                egguo_registry_path=None,
+                roots=[],
+                cache_path=cache_file,
+                enable_live_kaggle=False,
+                clock=lambda: now_ts + 10.0,
+            )
+            bms2, _, _ = reloaded.build_benchmarks([], {"running"})
+            self.assertEqual(bms2["rogii-2-wellbore-curve-tracing"]["reward"], "10,001 Usd")
+            self.assertIs(bms2["nfl-big-data-bowl-2027"]["awards_points"], False)
+            self.assertEqual(bms2["nfl-big-data-bowl-2027"]["category"], "Featured")
 
 
 if __name__ == "__main__":

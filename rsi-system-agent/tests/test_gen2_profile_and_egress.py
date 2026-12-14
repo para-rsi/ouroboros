@@ -25,6 +25,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
+from integrations.gen2_ops import run_preflight, run_routing
 from integrations.gen2_thin.deep_research import DeepResearchError, DisabledDRAdapter
 from integrations.gen2_thin.egress_gate import (
     DEFAULT_BLOCKED_DOMAINS,
@@ -456,7 +457,7 @@ def test_automatic_assets_preflight_preview_is_live_and_shared_only(live_kaggle_
     ])
     blocked = gen2_run.preflight_only(args)
     assert any("automatic assets require" in error for error in blocked["errors"])
-    monkeypatch.setattr(gen2_run, "is_shared_disk_path", lambda path, **_: path == args.run_dir)
+    monkeypatch.setattr(run_preflight, "is_shared_disk_path", lambda path, **_: path == args.run_dir)
     prepared = gen2_run.preflight_only(args)
     assert prepared["ok"], prepared["errors"]
     assert prepared["resolved_policy"]["asset_policy"]["automatic"] is True
@@ -630,7 +631,8 @@ def test_dynamic_opening_capabilities_and_greenfield_omissions():
 
 
 @pytest.mark.parametrize("tree_state", ["no_tree", "tree_only", "tree_and_notes"])
-def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp_path, tree_state):
+def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(live_kaggle_launch, tmp_path, tree_state):
+    _profile, argv = live_kaggle_launch
     tree = tmp_path / "TREE.md"
     tree.write_text("# Prior Tree\n\n`NOTES_REDACTED.md#L2`\n", encoding="utf-8")
     notes = tmp_path / "readonly_notes_bundle"
@@ -645,11 +647,10 @@ def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp
     run_dir = tmp_path / "never-created-run"
     state_root = tmp_path / "never-created-state"
     _, args = gen2_run.parse_and_validate_args([
-        "--task", "traffic",
-        "--mode", "replay",
-        "--dry-run",
-        "--run-dir", str(run_dir),
+        *argv,
         "--state-root", str(state_root),
+        "--disable-search",
+        "--disable-egress",
         *(["--tree", str(tree)] if tree_state != "no_tree" else []),
         "--no-tree-writeback",
         "--no-default-skills",
@@ -657,7 +658,7 @@ def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp
     ])
     fixed_now = 1796600000.0
     out = gen2_run.preflight_only(args, clock=lambda: fixed_now)
-    assert out["ok"] is True
+    assert out["ok"] is True, out["errors"]
     assert not run_dir.exists()
     assert not state_root.exists()
     assert out["resolved_policy"]["startpoint"]["tree_enabled"] is (tree_state != "no_tree")
@@ -672,17 +673,18 @@ def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp
     assert "gemini_chat" not in out["opening_md_preview"]
 
     # Exact parity with render_run_opening
-    from integrations.gen2_thin import traffic as traffic_mod
-    _lock, source, _ = traffic_mod.contract(args.judge_case.resolve())
+    raw_contract = gen2_run.load_contract(gen2_run.private_file(args.kaggle_contract))
+    task = gen2_run.KaggleTask(**raw_contract)
+    binding = task.binding(validate_private=gen2_run.private_directory)
     expected = gen2_run.render_run_opening(
-        rules=traffic_mod.task_briefing(args.judge_case.resolve()),
+        rules=args.rules.read_text(encoding="utf-8"),
         deadline=fixed_now + args.seconds - args.seal_buffer,
         started_at=fixed_now,
         has_tree=tree_state != "no_tree",
         has_prior_notes=has_notes,
         has_platform=False,
-        artifact="candidate" if source.t0_artifact.is_dir() else source.t0_artifact.name,
-        entry=source.t0_entry,
+        artifact="candidate" if binding.t0.is_dir() else binding.t0.name,
+        entry=binding.task.t0_entry,
         has_gm_memo=True,
         has_dev_brief=False,
         subagent_info=None,
@@ -691,6 +693,11 @@ def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(tmp
         has_search=False,
         has_dr=False,
         has_egress=False,
+        has_gpu_borrow=True,
+        eval_needs_oof=task.type in ("csv", "type_c"),
+        eval_needs_test_pred=task.type in ("csv", "type_c"),
+        type_c=task.type_c,
+        task_round_id=task.round_id,
     )
     assert out["opening_md_preview"] == expected
 
@@ -706,7 +713,7 @@ def test_discussions_mounts_and_opening_only_for_live_kaggle(live_kaggle_launch,
         (prior_art / name).touch()
     db = tmp_path / "corpus.sqlite"
     db.touch()
-    monkeypatch.setattr(gen2_run, "DEFAULT_DISCUSSIONS_2026_SQLITE", db)
+    monkeypatch.setattr(run_routing, "DEFAULT_DISCUSSIONS_2026_SQLITE", db)
     for name in gen2_run.DEFAULT_CORE_SKILLS_2_0:
         skill = runtime / "skills" / name / "SKILL.md"
         skill.parent.mkdir(parents=True)
@@ -751,7 +758,7 @@ def test_no_tree_writeback_allows_ro_tree_but_blocks_writeback(tmp_path):
     tree = tmp_path / "TREE.md"
     tree.write_text("# Tree\n", encoding="utf-8")
     _, args = gen2_run.parse_and_validate_args([
-        "--task", "traffic",
+        "--task", "kaggle",
         "--tree", str(tree),
         "--tree-writeback", str(tree),
         "--no-tree-writeback",
@@ -909,3 +916,20 @@ def test_submissions_multi_account_ordered_fallback_and_account_recording(tmp_pa
     assert st2["jobs"][0]["phase"] == "failed"
     assert st2["jobs"][0]["failure"] == "all_accounts_quota_exhausted_or_unavailable"
     assert len(st2["jobs"][0]["account_fallback_attempts"]) == 2
+
+
+def test_gen2_run_rejects_retired_traffic_task_and_tolerates_legacy_null_resume_field(tmp_path):
+    with pytest.raises(SystemExit):
+        gen2_run.parse_and_validate_args(["--task", "traffic"])
+
+    _, args_missing = gen2_run.parse_and_validate_args(["--preflight-only", "--no-default-skills"])
+    assert args_missing.task is None
+    pf = gen2_run.preflight_only(args_missing)
+    assert pf["ok"] is False
+    assert any("missing --task" in e for e in pf["errors"])
+
+    _, args_kaggle = gen2_run.parse_and_validate_args(["--task", "kaggle", "--mode", "live"])
+    current_lp = gen2_run.build_launch_policy(args_kaggle, resolved_vision=False)
+    assert "traffic_dev_public" not in current_lp
+    legacy_frozen = {**current_lp, "traffic_dev_public": None}
+    gen2_run._compare_resume_launch_policy(legacy_frozen, current_lp)

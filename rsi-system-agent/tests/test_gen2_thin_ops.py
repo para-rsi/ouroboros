@@ -21,7 +21,7 @@ sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 from gen2_harness.contracts import artifact_hash, digest
 from integrations.gen2_ops._host import read_object, write_object
 from integrations.gen2_ops.control_plane import reverse_sockets
-from integrations.gen2_ops.kaggle_account import KaggleProcess
+from integrations.gen2_ops.kaggle_account import BUILTIN_KAGGLE_DELIVERY_SRC, KaggleProcess
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge, PlatformUnavailable, normalize_quota
 from integrations.gen2_ops.kaggle_task import AccountPolicy, KaggleTask
 from integrations.gen2_ops.proxy_guard import DOWNLOAD_PROXY, SearchTransport, download_environment, enforce_proxy
@@ -268,7 +268,7 @@ def test_kaggle_type_c_real_staging_and_specific_version(tmp_path, monkeypatch):
     monkeypatch.setattr('integrations.gen2_ops.control_plane.current_host', lambda: 'gpu16')
     binding = fixture_task(tmp_path, kind='type_c')
     run, identity = setup_delivery(tmp_path, binding)
-    setup = KaggleProcess(FIXTURE_HOST / '.venv/bin/python', FIXTURE_HOST, tmp_path / 'unused',
+    setup = KaggleProcess(sys.executable, BUILTIN_KAGGLE_DELIVERY_SRC, tmp_path / 'unused',
                           outbox=run / 'kaggle-outbox')
     platform = MockKaggle(real_stage=setup, disconnect=True)
     bridge = KaggleBridge(run, binding, platform)
@@ -294,7 +294,7 @@ def test_kaggle_type_c_real_staging_and_specific_version(tmp_path, monkeypatch):
 def test_kaggle_type_c_visibility_reads_sdk_dataset_files(monkeypatch):
     from integrations.gen2_ops.kaggle_account import _sdk
 
-    monkeypatch.syspath_prepend(str(FIXTURE_HOST / 'src'))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     response = SimpleNamespace(dataset_files=[SimpleNamespace(name='fixture.txt')])
     client = SimpleNamespace(get_config_value=lambda _name: 'approved-test', CONFIG_NAME_USER='username',
                              dataset_list_files=lambda _ref, *, page_size: response)

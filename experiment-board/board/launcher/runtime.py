@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from board.launcher.hooks import _systemd_quote, verify_published_tree_next_candidate
 from board.launcher.host import _host_profile_payload
+from board.launcher.memory import materialize_merged_bundle_via_t
 from board.launcher.schema import (
     _ACTIVE_PHASES,
     _ALLOWED_START_KEYS,
@@ -364,6 +365,61 @@ class LauncherRuntimeMixin:
 
         stop_sem = _stop_semantics_for_line(line)
 
+        # Read-only #357 context reset capability & live generation status (never faked!)
+        manifest_doc = _read_json_safe(run_dir / "RUN_MANIFEST.json") if run_dir.is_dir() else None
+        ctx_doc = _read_json_safe(priv_dir / "CONTEXT.json") if priv_dir is not None else None
+        manifest_can_reset = bool(isinstance(manifest_doc, dict) and manifest_doc.get("can_context_reset") is True)
+        ctx_can_reset = bool(isinstance(ctx_doc, dict) and ctx_doc.get("can_context_reset") is True)
+        has_reset_cap = manifest_can_reset or ctx_can_reset
+        can_context_reset = bool(is_running and is_managed and sd_active and has_reset_cap)
+        if can_context_reset:
+            context_reset_disabled_reason = None
+        elif not is_running:
+            context_reset_disabled_reason = "运行未处于活动状态"
+        elif not is_managed or not sd_active:
+            context_reset_disabled_reason = "仅支持本面板托管且活动中的运行执行清空对话"
+        else:
+            context_reset_disabled_reason = "该轮由旧版运行器启动（无 can_context_reset 能力位），不支持手动清空对话"
+
+        context_status: Optional[Dict[str, Any]] = None
+        if isinstance(ctx_doc, dict):
+            hist_list = (
+                ctx_doc.get("events")
+                if isinstance(ctx_doc.get("events"), list)
+                else (ctx_doc.get("history") if isinstance(ctx_doc.get("history"), list) else [])
+            )
+            context_status = {
+                "generation": int(ctx_doc.get("generation") or 0),
+                "state": str(ctx_doc.get("state") or "idle"),
+                "request_id": str(ctx_doc["request_id"]) if ctx_doc.get("request_id") else None,
+                "ready": bool(ctx_doc.get("ready", False)),
+                "stop": bool(ctx_doc.get("stop", False)),
+                "blocked_reason": str(ctx_doc["blocked_reason"]) if ctx_doc.get("blocked_reason") else None,
+                "token_warning": ctx_doc.get("token_warning"),
+                "can_context_reset": can_context_reset,
+                "session_id": str(ctx_doc["session_id"]) if ctx_doc.get("session_id") else None,
+                "reasons": [str(x) for x in (ctx_doc.get("reasons") or ()) if str(x)],
+                "tokens": int(ctx_doc["tokens"]) if isinstance(ctx_doc.get("tokens"), int) and not isinstance(ctx_doc.get("tokens"), bool) else None,
+                "requested_at": ctx_doc.get("requested_at"),
+                "history_count": len(hist_list),
+                "history": [
+                    {
+                        "generation": h.get("generation"),
+                        "request_id": h.get("request_id"),
+                        "state": h.get("state"),
+                        "reason": (
+                            h.get("reason")
+                            or h.get("blocked_reason")
+                            or (",".join(str(x) for x in h["reasons"]) if isinstance(h.get("reasons"), list) and h["reasons"] else None)
+                        ),
+                        "requested_at": h.get("requested_at") or h.get("time") or h.get("ts"),
+                        "completed_at": h.get("completed_at"),
+                    }
+                    for h in hist_list[-8:]
+                    if isinstance(h, dict)
+                ],
+            }
+
         # Resume eligibility: strictly not running, not sealed, writer explicitly exited, policy intact
         can_resume = False
         resume_kind: Optional[str] = None
@@ -413,6 +469,9 @@ class LauncherRuntimeMixin:
             "can_note": can_note,
             "can_stop": can_stop,
             "stop_disabled_reason": stop_disabled_reason,
+            "can_context_reset": can_context_reset,
+            "context_reset_disabled_reason": context_reset_disabled_reason,
+            "context_status": context_status,
             "can_resume": can_resume,
             "resume_kind": resume_kind,
             "writer_exited_at": writer_exited_at,
@@ -681,6 +740,14 @@ class LauncherRuntimeMixin:
 
         try:
             meta_dir.mkdir(parents=True, exist_ok=True)
+            if isinstance(ex.get("merged_bundle"), dict):
+                _mat, mat_err = materialize_merged_bundle_via_t(
+                    ex["merged_bundle"],
+                    meta_dir / "merged_memory",
+                    trajectory_ops_dir=self.trajectory_ops_dir,
+                )
+                if mat_err:
+                    raise OSError(mat_err)
             if isinstance(ex.get("launch_profile"), dict):
                 _atomic_write_json(profile_path, _host_profile_payload(ex["launch_profile"]), mode=0o600)
             if post_run_hook_path is not None:
@@ -698,6 +765,9 @@ class LauncherRuntimeMixin:
                     tree_writeback_reserved=bool(ex.get("tree_writeback_reserved")),
                     python_path=str(ex.get("python_path") or ""),
                     target_slug=str(ex.get("target_slug") or ""),
+                    prior_u_local_dirs=list(ex.get("prior_u_local_dirs") or ()),
+                    explicit_memory_mode=bool(ex.get("explicit_memory_mode")),
+                    frozen_memory_manifest_path=ex.get("frozen_memory_manifest_path"),
                 )
                 tmp_h = post_run_hook_path.with_suffix(".py.tmp")
                 hfd = os.open(str(tmp_h), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
@@ -1038,6 +1108,194 @@ class LauncherRuntimeMixin:
             self._jobs.insert(0, audit_row)
             self._save_jobs_locked()
         return {**safe_receipt, "receipt": safe_receipt, "audit": audit_row}, None, 200
+
+    # ── Public API: GET / POST /api/launcher/context-reset (Item #357) ───────
+
+    def _resolve_line_runner_for_run(self, assessed: Dict[str, Any]) -> Tuple[Optional[Path], Optional[Path], Optional[Path]]:
+        line = str(assessed.get("line") or "kaggle")
+        if line == "kaggle":
+            py_p = self.kaggle_repo_dir / ".venv/bin/python"
+            sc_p = self.kaggle_repo_dir / "scripts/gen2_run.py"
+            return py_p, sc_p, self.kaggle_repo_dir
+        darvin_repo = self.darvin_repo_dir if (self.darvin_repo_dir / "darvin_service_runner.py").is_file() else (self.darvin_workspace_root / "darvin-rsi")
+        py_p = darvin_repo / ".venv/bin/python"
+        sc_p = darvin_repo / "darvin_service_runner.py"
+        return py_p, sc_p, darvin_repo
+
+    def context_reset(
+        self,
+        *,
+        run_id: str,
+        action: str,
+        request_id: Optional[str] = None,
+        gen2_runs: Sequence[Dict[str, Any]] = (),
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        """Request, cancel, or query in-round safe session reset via per-line Host CLI (K/CONTRACT.md)."""
+        rid = str(run_id or "").strip()
+        act = str(action or "").strip().lower()
+        if not rid or not _SAFE_RUN_ID_RE.match(rid):
+            return None, "invalid_run_id", 400
+        if act not in ("request", "cancel", "status"):
+            return None, "invalid_context_reset_action", 400
+
+        req_id = str(request_id or "").strip() or None
+        if req_id is not None and not _SAFE_RUN_ID_RE.match(req_id):
+            return None, "invalid_request_id", 400
+
+        gen2_by_id = {str(r.get("run_id") or ""): r for r in gen2_runs if isinstance(r, dict)}
+        assessed = self._assess_run_state(rid, gen2_run=gen2_by_id.get(rid))
+        if assessed is None:
+            return None, "run_not_found", 404
+
+        if act == "status":
+            if not assessed["is_running"] or not assessed.get("can_context_reset"):
+                cs = assessed.get("context_status") or {}
+                return {
+                    "ok": True,
+                    "run_id": rid,
+                    "action": "status",
+                    "can_context_reset": bool(assessed.get("can_context_reset")),
+                    "disabled_reason": assessed.get("context_reset_disabled_reason"),
+                    "generation": cs.get("generation", 0),
+                    "state": cs.get("state", "idle"),
+                    "request_id": cs.get("request_id"),
+                    "ready": bool(cs.get("ready", False)),
+                    "stop": bool(cs.get("stop", False)),
+                    "blocked_reason": cs.get("blocked_reason"),
+                    "session_id": cs.get("session_id"),
+                    "reasons": list(cs.get("reasons") or ()),
+                    "tokens": cs.get("tokens"),
+                    "requested_at": cs.get("requested_at"),
+                    "history": list(cs.get("history") or ()),
+                }, None, 200
+        else:
+            if not assessed["is_running"] or assessed["phase"] == "sealed":
+                return None, "run_not_active", 409
+            if not assessed.get("managed"):
+                return None, "external_run_context_reset_unsupported", 409
+            if not assessed.get("can_context_reset"):
+                return None, "context_reset_not_supported_for_run", 409
+            if act == "request" and req_id is None:
+                req_id = f"ctxreq-{uuid.uuid4().hex[:12]}"
+            if act == "cancel" and req_id is None:
+                req_id = (assessed.get("context_status") or {}).get("request_id")
+                if not req_id:
+                    return None, "missing_pending_request_id", 400
+
+        run_dir = Path(assessed["run_dir"])
+        if not str(run_dir).startswith("/"):
+            return None, "invalid_run_dir", 400
+
+        py_bin, script_p, workdir = self._resolve_line_runner_for_run(assessed)
+        if py_bin is None or script_p is None or workdir is None or not py_bin.is_file() or not script_p.is_file():
+            return None, "context_reset_helper_unavailable", 500
+
+        cmd = [
+            str(py_bin),
+            "-B",
+            str(script_p),
+            "--context-reset",
+            act,
+            "--run-dir",
+            str(run_dir),
+            "--state-root",
+            str(self.gen2_state_dir),
+        ]
+        if req_id is not None:
+            cmd.extend(["--request-id", req_id])
+
+        env = dict(os.environ)
+        if assessed["line"] == "kaggle":
+            env["PYTHONPATH"] = f"{self.kaggle_repo_dir}:{self.kaggle_repo_dir / 'integrations'}"
+        elif assessed["line"] == "darvin":
+            env["PYTHONPATH"] = str(workdir)
+        proc = self._runner(cmd, cwd=str(workdir), env=env, timeout=15.0)
+
+        raw_doc: Dict[str, Any] = {}
+        stdout_lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if stdout_lines:
+            try:
+                parsed = json.loads(stdout_lines[-1])
+                if isinstance(parsed, dict):
+                    raw_doc = parsed
+            except ValueError:
+                raw_doc = {}
+
+        if proc.returncode != 0 or raw_doc.get("ok") is False:
+            err_msg = str(raw_doc.get("error") or raw_doc.get("blocked_reason") or f"context_reset_{act}_failed:rc={proc.returncode}")
+            status_code = 409 if act == "cancel" and "switching" in err_msg.lower() else 500
+            return None, err_msg, status_code
+
+        now = self._clock()
+        ctx_after = _read_json_safe(self.gen2_state_dir / rid / "CONTEXT.json")
+        hist_after: List[Any] = []
+        if isinstance(ctx_after, dict):
+            raw_hist = (
+                ctx_after.get("events")
+                if isinstance(ctx_after.get("events"), list)
+                else (ctx_after.get("history") if isinstance(ctx_after.get("history"), list) else [])
+            )
+            hist_after = [
+                {
+                    "generation": h.get("generation"),
+                    "request_id": h.get("request_id"),
+                    "state": h.get("state"),
+                    "reason": (
+                        h.get("reason")
+                        or h.get("blocked_reason")
+                        or (",".join(str(x) for x in h["reasons"]) if isinstance(h.get("reasons"), list) and h["reasons"] else None)
+                    ),
+                    "requested_at": h.get("requested_at") or h.get("time") or h.get("ts"),
+                    "completed_at": h.get("completed_at"),
+                }
+                for h in raw_hist[-8:]
+                if isinstance(h, dict)
+            ]
+        if not hist_after:
+            hist_after = list((assessed.get("context_status") or {}).get("history") or ())
+        resp = {
+            "ok": True,
+            "run_id": rid,
+            "action": act,
+            "can_context_reset": bool(raw_doc.get("can_context_reset", assessed.get("can_context_reset"))),
+            "generation": int(raw_doc.get("generation") or 0),
+            "state": str(raw_doc.get("state") or "idle"),
+            "request_id": str(raw_doc["request_id"]) if raw_doc.get("request_id") else req_id,
+            "ready": bool(raw_doc.get("ready", False)),
+            "stop": bool(raw_doc.get("stop", False)),
+            "blocked_reason": str(raw_doc["blocked_reason"]) if raw_doc.get("blocked_reason") else None,
+            "token_warning": raw_doc.get("token_warning"),
+            "session_id": str(raw_doc["session_id"]) if raw_doc.get("session_id") else None,
+            "reasons": [str(x) for x in (raw_doc.get("reasons") or ()) if str(x)],
+            "tokens": int(raw_doc["tokens"]) if isinstance(raw_doc.get("tokens"), int) and not isinstance(raw_doc.get("tokens"), bool) else None,
+            "requested_at": raw_doc.get("requested_at"),
+            "history_count": int(raw_doc["history_count"]) if isinstance(raw_doc.get("history_count"), int) else len(hist_after),
+            "history": hist_after,
+        }
+
+        if act in ("request", "cancel"):
+            audit_row = {
+                "job_id": f"lctx-{uuid.uuid4().hex[:8]}",
+                "action": f"context_reset_{act}",
+                "status": resp["state"],
+                "run_id": rid,
+                "line": assessed["line"],
+                "request_id": resp["request_id"],
+                "generation": resp["generation"],
+                "detail": (
+                    f"清空对话请求已排队 (gen {resp['generation']}, id={resp['request_id']})"
+                    if act == "request"
+                    else f"已撤回清空对话请求 (gen {resp['generation']}, id={resp['request_id']})"
+                ),
+                "created_at": round(now, 3),
+            }
+            with self._lock, _flock_path(self.jobs_path):
+                self._load_jobs_locked()
+                self._jobs.insert(0, audit_row)
+                self._save_jobs_locked()
+            resp["audit"] = audit_row
+
+        return resp, None, 200
 
     # ── Public API: POST /api/launcher/stop ──────────────────────────────────
 

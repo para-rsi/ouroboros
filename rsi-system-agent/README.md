@@ -8,7 +8,6 @@
 - [Director 与独立研究实例](docs/director.md)：可选 S/I/D 任务入口、隔离、总预算与明确的未验收边界。
 - [Gen 2 运行入口](scripts/gen2_run.py) 与 [纯管道 Wheel 构建](scripts/build_gen2_thin_wheel.py) 用于 Gen 2 执行、预算控制、模型中继和独立 `gen2_thin` 打包验证（旧第 1 代 `integrations/kaggle-auto/` 与 `scripts/launch_competition_rsi.py` 已归档退役）。
 - [P/M/U 方法与论文来源](docs/method.md)：研究方法、经验与更新，以及各部分的采用范围。
-- [部署启动器与研究树整理源码](deployment/README.md)：版本固定的本地部署与独立整理实现。
 - [CC 主线接入](integrations/kaggle-auto/README.md)：安装、任务、M、工具连接、恢复和候选。
 - [研究工具](docs/tools/README.md)与[Kaggle 交付](docs/tools/kaggle.md)：真实命令、源码和回执。
 
@@ -47,7 +46,7 @@ P 是研究方法，M 是带来源和条件的经验，U 是怎样根据真实�
 | 本地资产与资源发现 | `resources` MCP；主入口可按部署配置启动宿主资源服务，复用权重、数据与执行端只读引用 |
 | 远程 GPU / 中途反馈 | 提供客户端；依赖本任务已登记的资源或交付服务 |
 
-可选执行方式有各自明确入口：[DSH 原生适配器](integrations/kaggle-auto/dsh.md)使用 rsi-agent-dsh；[Pi 原生适配器](integrations/kaggle-auto/pi.md)使用 rsi-agent-pi，两者复用同一宿主工具协议；[Codex＋Astra 单回合对照助手](integrations/codex/README.md)需要单独准备工作区与登录态。它们不会自动参与 CC 主线，已有实验恢复沿用原执行器。
+可选执行方式有各自明确入口：[DSH 原生适配器](integrations/kaggle-auto/dsh.md)使用 rsi-agent-dsh；[Pi 原生适配器](integrations/kaggle-auto/pi.md)使用 rsi-agent-pi，两者复用同一宿主工具协议。它们不会自动参与 CC 主线，已有实验恢复沿用原执行器。
 
 DeepSeek/Astra 是控制 Agent 的研究模型，工作区训练的分类器、检测器等属于任务解法 T。配置生成和安装本身不开展比赛研发。
 

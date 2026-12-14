@@ -729,6 +729,7 @@ def test_proxy_download_streams_hf_redirects_through_17891(monkeypatch):
 
 
 def test_automatic_asset_profile_overrides_preserve_whitelist(tmp_path, monkeypatch):
+    from integrations.gen2_ops import run_policy
     from scripts import gen2_run
 
     round_ = _remote_round(tmp_path)
@@ -738,7 +739,7 @@ def test_automatic_asset_profile_overrides_preserve_whitelist(tmp_path, monkeypa
     policy = {**round_.policy, "approved": approved, "licenses": ["MIT"]}
     path = tmp_path / "asset_policy.json"
     write_object(path, policy)
-    monkeypatch.setattr(gen2_run, "private_file", lambda value: value)
+    monkeypatch.setattr(run_policy, "private_file", lambda value: value)
     parser = gen2_run.build_parser()
     common = ["--asset-policy", str(path), "--task", "kaggle", "--mode", "live"]
     inherited = gen2_run.resolve_launch_controls(parser.parse_args(common))

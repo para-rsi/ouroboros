@@ -984,18 +984,18 @@ def test_resume_inherits_frozen_skills_and_rejects_explicit_drift(tmp_path, froz
             p.write_text(f"# {name}\n", encoding="utf-8")
 
     parser = gen2_run.build_parser()
-    args_orig = parser.parse_args(["--task", "traffic", "--run-dir", str(tmp_path / "run1"), "--default-skills-dir", str(frozen_root)])
+    args_orig = parser.parse_args(["--task", "kaggle", "--run-dir", str(tmp_path / "run1"), "--default-skills-dir", str(frozen_root)])
     skills_orig = gen2_run.resolve_skill_paths(args_orig.skill, default_skills_dir=frozen_root, use_default_skills=True)
     frozen_lp = gen2_run.build_launch_policy(args_orig, resolved_vision=False, resolved_skills=skills_orig)
     assert all(str(frozen_root) in s for s in frozen_lp["skills"])
 
     # New runs use the current default.
-    args_new = parser.parse_args(["--task", "traffic", "--run-dir", str(tmp_path / "run2")])
+    args_new = parser.parse_args(["--task", "kaggle", "--run-dir", str(tmp_path / "run2")])
     assert args_new.default_skills_dir is None
     assert gen2_run.resolve_effective_default_skills_dir(args_new, None) == gen2_run.DEFAULT_SKILLS_DIR
 
     # Resume inherits the frozen skills directory when no override is provided.
-    args_res_ok = parser.parse_args(["--task", "traffic", "--run-dir", str(tmp_path / "run1"), "--resume"])
+    args_res_ok = parser.parse_args(["--task", "kaggle", "--run-dir", str(tmp_path / "run1"), "--resume"])
     assert args_res_ok.default_skills_dir is None
     eff_dir_ok = gen2_run.resolve_effective_default_skills_dir(args_res_ok, frozen_lp)
     assert eff_dir_ok.resolve() == frozen_root.resolve()
@@ -1005,7 +1005,7 @@ def test_resume_inherits_frozen_skills_and_rejects_explicit_drift(tmp_path, froz
 
     # An explicit override cannot change the frozen skills version.
     args_res_drift = parser.parse_args([
-        "--task", "traffic", "--run-dir", str(tmp_path / "run1"), "--resume",
+        "--task", "kaggle", "--run-dir", str(tmp_path / "run1"), "--resume",
         "--default-skills-dir", str(new_root),
     ])
     eff_dir_drift = gen2_run.resolve_effective_default_skills_dir(args_res_drift, frozen_lp)
@@ -1016,7 +1016,7 @@ def test_resume_inherits_frozen_skills_and_rejects_explicit_drift(tmp_path, froz
         validate_resume_policy(frozen_lp, cand_drift)
 
     # Case D: --resume WITH --no-default-skills is strictly rejected by policy lock!
-    args_res_nod = parser.parse_args(["--task", "traffic", "--run-dir", str(tmp_path / "run1"), "--resume", "--no-default-skills"])
+    args_res_nod = parser.parse_args(["--task", "kaggle", "--run-dir", str(tmp_path / "run1"), "--resume", "--no-default-skills"])
     skills_res_nod = gen2_run.resolve_skill_paths(args_res_nod.skill, default_skills_dir=eff_dir_ok, use_default_skills=False)
     cand_nod = gen2_run.build_launch_policy(args_res_nod, resolved_vision=False, resolved_skills=skills_res_nod)
     with pytest.raises(ValueError, match="skills"):

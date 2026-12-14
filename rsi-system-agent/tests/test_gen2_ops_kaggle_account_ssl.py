@@ -16,13 +16,12 @@ RESEARCH_HOST = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host")
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
 from integrations.gen2_ops import kaggle_account
-from integrations.gen2_ops.kaggle_account import KaggleProcess, _sdk
+from integrations.gen2_ops.kaggle_account import BUILTIN_KAGGLE_DELIVERY_SRC, KaggleProcess, _sdk
 from integrations.gen2_ops.kaggle_bridge import PlatformRejected, PlatformUnavailable
 
 
 def _install_fake_kaggle(monkeypatch, fake_api):
-    if RESEARCH_HOST.is_dir():
-        monkeypatch.syspath_prepend(str(RESEARCH_HOST / "src"))
+    monkeypatch.syspath_prepend(str(BUILTIN_KAGGLE_DELIVERY_SRC))
     monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace(api=fake_api))
 
 

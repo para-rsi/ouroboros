@@ -1,23 +1,13 @@
 """GPU16 owns credentials, platform services, and the upstream model relay."""
-from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import shlex
 from urllib.parse import urlsplit, urlunsplit
 
-from integrations.gen2_thin._control_plane import reverse_sockets as reverse_sockets
+from integrations.gen2_thin._control_plane import Gateway as Gateway, reverse_sockets as reverse_sockets
+from integrations.gen2_thin._errors import PreflightBlocked as PreflightBlocked
 from integrations.gen2_thin.boundary import local_private
 from gen2_harness.presets import current_host
-
-class PreflightBlocked(ValueError):
-    pass
-
-
-@dataclass(frozen=True)
-class Gateway:
-    origin: str = field(repr=False)
-    key: str = field(repr=False)
-    header: str = 'bearer'
 
 
 def private_file(path):
@@ -48,6 +38,14 @@ def env_file(path, allowed):
 def gpu16_only():
     if current_host() != 'gpu16':
         raise PreflightBlocked('gpu16_control_plane_required')
+
+
+def thin_box_sockets(directory, hostname):
+    """Open the GPU16-to-worker control tunnel for the thin entry point."""
+    from gen2_harness.host_handoff import SITES
+
+    gpu16_only()
+    return reverse_sockets(directory, None if hostname == 'gpu16' else SITES[hostname].ssh)
 
 
 def auth_preflight(mode, path=None, *, origin_var='RSI_MODEL_BASE_URL', key_var='KAGGLE_PHANROUTER_API_KEY',

@@ -58,7 +58,6 @@ from .common import (
     verify_run_sealed_exit,
 )
 from .note_synthesizer import resolve_llm_runtime_config
-from .pipeline import build_stage_b_pipeline
 from .receipts import inspect_darvin_receipts, inspect_run_receipts, resolve_resumed_from_chain
 from .redactor import (
     ChainRedactionContext,
@@ -1984,8 +1983,6 @@ def run_housekeeper_tick(
     llm_model: str | None = None,
     llm_timeout_sec: float = 180.0,
     run_u_local_enabled: bool = True,
-    trigger_stage_b: bool = False,
-    rule0_config_path: Path | None = None,
     dry_run: bool = False,
     execute_cleanup: bool = False,
     cleanup_min_age_days: float = HARD_MIN_CLEANUP_AGE_DAYS,
@@ -2000,7 +1997,7 @@ def run_housekeeper_tick(
     host_scratch_in_use_checker: Callable[[str, str, str], bool | None] | None = None,
     scratch_deleter: Callable[[str, str, tuple[Path, ...]], tuple[str, int, str | None]] | None = None,
 ) -> dict[str, Any]:
-    """Single idempotent housekeeper tick: flock -> protect active -> rescue -> Scheme A u-local -> Stage B -> 7d cleanup -> status."""
+    """Single idempotent housekeeper tick: flock -> protect active -> rescue -> Scheme A u-local -> ruler alerts -> 7d cleanup -> status."""
     validate_lane(lane)
     validated_min_age = validate_cleanup_min_age_days(cleanup_min_age_days)
     lake_root = Path(research_lake_root) if lane == "research_dev" else Path(live_lake_root)
@@ -2076,7 +2073,6 @@ def run_housekeeper_tick(
         eff_u_local_root = Path(u_local_root) if u_local_root is not None else (lake_root / "stage_b/u_local")
         u_local_runs_processed: list[dict[str, Any]] = []
         u_local_runs_planned: list[dict[str, Any]] = []
-        newly_updated_run_ids: list[str] = []
         u_local_reprojected_count = 0
         alert_candidate_dirs: list[tuple[str, Path]] = []
         active_cmdlines: list[str] = list(prot_info.get("_active_cmdlines") or [])
@@ -2261,11 +2257,10 @@ def run_housekeeper_tick(
                         proc_entry["reprojection_rev"] = reproj_rev
                     u_local_runs_processed.append(proc_entry)
                     if urep.get("status") in ("ok", "degraded"):
-                        newly_updated_run_ids.append(rec.run_id)
                         if is_reprojection:
                             u_local_reprojected_count += 1
-                        # Item #193 P1 #2: Keep `_reprojections/<run_id>/LATEST.json` synchronized so Stage B L2 export
-                        # always reads the newest isolated re-projection (and clears stale pointer on in-place refresh).
+                        # Item #193 P1 #2: Keep `_reprojections/<run_id>/LATEST.json` synchronized for the newest
+                        # isolated re-projection (and clear stale pointer on in-place refresh).
                         reproj_ptr = eff_u_local_root / "_reprojections" / rec.run_id / "LATEST.json"
                         if isolated_reprojection and reproj_rev is not None:
                             ensure_private_dir(reproj_ptr.parent, confined_root=eff_u_local_root)
@@ -2333,37 +2328,9 @@ def run_housekeeper_tick(
                     }
                 )
 
-        # Step 4: Optional incremental build-stage-b ONLY when newly archived or newly u-local processed sealed runs exist
         newly_rescued_jobs = int(rescue_manifest["totals"].get("archived_ok", 0))
-        stage_b_triggered = False
-        stage_b_result_summary: dict[str, Any] | None = None
-        if trigger_stage_b and not dry_run and (newly_rescued_jobs > 0 or newly_updated_run_ids):
-            sealed_lane_rids = [
-                rec.run_id
-                for rec in discovered
-                if rec.status == "verified_exited" and rec.run_id not in protected_ids
-            ]
-            if sealed_lane_rids:
-                try:
-                    sb = build_stage_b_pipeline(
-                        sealed_lane_rids,
-                        lane=lane,
-                        output_root=lake_root / "stage_b",
-                        state_root=state_root,
-                        l0_subagents_root=lake_root / "l0/subagents",
-                        u_local_root=eff_u_local_root,
-                        rule0_config_path=rule0_config_path,
-                    )
-                    stage_b_triggered = True
-                    stage_b_result_summary = {
-                        "run_count": len(sealed_lane_rids),
-                        "sft_samples": sb.get("sft_manifest", {}).get("sample_count"),
-                        "eval_pairs": sb.get("rm_freeze_status", {}).get("valid_eval_pairs"),
-                    }
-                except Exception:
-                    errors.append({"stage": "build_stage_b", "error_code": "build_stage_b_exception"})
 
-        # Step 5: 7-day SHA-verified cleanup engine (default dry-run!)
+        # Step 4: 7-day SHA-verified cleanup engine (default dry-run!)
         eff_audit_path = Path(audit_log_path) if audit_log_path is not None else None
         audit_confined = eff_audit_path.parent if eff_audit_path is not None else lake_root
         cleanup_summary = evaluate_and_run_7day_cleanup(
@@ -2410,8 +2377,6 @@ def run_housekeeper_tick(
             "ruler_alerts_skipped_existing_count": ruler_alerts_skipped_existing,
             "ruler_alerts_suppressed_rule0_count": ruler_alerts_suppressed_rule0,
             "ruler_alerts": ruler_alerts_summary,
-            "stage_b_triggered": stage_b_triggered,
-            "stage_b_summary": stage_b_result_summary,
             "cleanup_summary": cleanup_summary,
             "error_count": len(errors),
             "errors": errors,

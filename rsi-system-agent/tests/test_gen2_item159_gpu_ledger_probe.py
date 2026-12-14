@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from integrations.gen2_ops.gpu_ledger import GpuLedger as LegacyOpsGpuLedger
+from integrations.gen2_ops import kaggle_task
 from integrations.gen2_thin import cli
 from integrations.gen2_thin._gpu import GpuContract as ThinGpuContract
 from integrations.gen2_thin._gpu import GpuLedger as ThinGpuLedger
@@ -23,9 +23,10 @@ from tests.test_gen2_gpu_runner import _FakeDocker, _card
 
 
 def test_gen2_run_uses_canonical_thin_gpu_ledger_and_rejects_legacy_ledger(tmp_path: Path) -> None:
-    """gen2_run must bind gen2_thin._gpu.GpuLedger (not gen2_ops.gpu_ledger.GpuLedger)."""
+    """gen2_run and kaggle_task must bind canonical gen2_thin._gpu types, and GpuJobRunner rejects incomplete ledgers."""
     assert gen2_run.GpuLedger is ThinGpuLedger
     assert gen2_run.GpuContract is ThinGpuContract
+    assert kaggle_task.GpuContract is ThinGpuContract
 
     # Real instance constructed via gen2_run.GpuLedger has full borrow-slot + reservation API.
     sched = tmp_path / "sched.json"
@@ -34,8 +35,12 @@ def test_gen2_run_uses_canonical_thin_gpu_ledger_and_rejects_legacy_ledger(tmp_p
     assert active_res == [] and borrow_slots == []
     assert ledger.reap_stale_borrow_slots(lambda _h, _c: True, budget_sec=1.0) == 0
 
-    # Passing the legacy gen2_ops.gpu_ledger.GpuLedger into GpuJobRunner must fail fast on probe/submit.
-    legacy = LegacyOpsGpuLedger(tmp_path / "legacy.json")
+    # Passing an incomplete/legacy ledger missing snapshot & reap_stale_borrow_slots must fail fast on probe/submit.
+    class _IncompleteLedger:
+        def __init__(self, path: Path) -> None:
+            self.path = path
+
+    legacy = _IncompleteLedger(tmp_path / "legacy.json")
     run_dir = tmp_path / "run"
     priv_dir = tmp_path / "priv"
     (run_dir / "work").mkdir(parents=True)
@@ -212,14 +217,12 @@ def test_host_socket_unexpected_exception_returns_structured_500_and_cli_handles
         srv_sock.close()
 
 
-def test_p1_1_cross_process_borrow_slot_honored_and_preserved_by_legacy_ops_box_probe_and_gpu_switch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_p1_1_cross_process_borrow_slot_honored_and_preserved_by_legacy_ops_and_box_probe(
+    tmp_path: Path,
 ) -> None:
-    """Active borrow_slots block double-allocation across gen2_box_probe, gen2_ops.gpu_ledger, and GpuSwitch."""
-    from gen2_harness import gpu_switch as gpu_switch_mod
+    """Active borrow_slots block double-allocation across independent GpuLedger readers and gen2_box_probe."""
     from gen2_harness.gpu_switch import Card as SwitchCard
-    from gen2_harness.gpu_switch import GpuSwitch, TargetBusy as SwitchTargetBusy
-    from integrations.gen2_ops.gpu_ledger import GpuContract as LegacyOpsGpuContract
+    from gen2_harness.gpu_switch import TargetBusy as SwitchTargetBusy
     from scripts import gen2_box_probe
 
     # 1. gen2_box_probe must use canonical gen2_thin._gpu.GpuLedger & GpuContract directly.
@@ -228,7 +231,7 @@ def test_p1_1_cross_process_borrow_slot_honored_and_preserved_by_legacy_ops_box_
 
     sched = tmp_path / "sched.json"
     thin = ThinGpuLedger(sched)
-    ops = LegacyOpsGpuLedger(sched)
+    peer = ThinGpuLedger(sched)
 
     # 2. Reserve a borrow_slot on gpu16:0 via canonical gen2_thin ledger.
     slot_id, admitted, _ = thin.reserve_borrow_slot(
@@ -249,44 +252,29 @@ def test_p1_1_cross_process_borrow_slot_honored_and_preserved_by_legacy_ops_box_
     card1 = SwitchCard(1, "GPU-card1", "NVIDIA A100-SXM4-80GB", 81920, 81000, 0)
     inv = {0: card0, 1: card1}
 
-    # 3. Legacy gen2_ops.gpu_ledger must see card 0 as taken, reject index=0 with SwitchTargetBusy,
+    # 3. Independent GpuLedger reader must see card 0 as taken, reject index=0 with TargetBusy,
     #    allow claiming card 1, and preserve borrow_slots on both claim and release!
-    avail = ops.available("gpu16", [card0, card1], LegacyOpsGpuContract(16))
+    avail = peer.available("gpu16", [card0, card1], ThinGpuContract(16))
     assert [c.index for c in avail] == [1]
 
     with pytest.raises(SwitchTargetBusy):
-        ops.claim(
-            "gpu16", "run-legacy", 1111, time.time() + 600, LegacyOpsGpuContract(16), lambda: inv,
+        peer.claim(
+            "gpu16", "run-legacy", 1111, time.time() + 600, ThinGpuContract(16), lambda: inv,
             container_name="legacy-box-0", index=0,
         )
 
-    lease1 = ops.claim(
-        "gpu16", "run-legacy", 1111, time.time() + 600, LegacyOpsGpuContract(16), lambda: inv,
+    lease1 = peer.claim(
+        "gpu16", "run-legacy", 1111, time.time() + 600, ThinGpuContract(16), lambda: inv,
         container_name="legacy-box-1",
     )
     assert lease1["gpu_index"] == 1
     _, slots_after_claim = thin.snapshot()
     assert [s["slot_id"] for s in slots_after_claim] == [slot_id]
 
-    ops.bind_container(lease1, "a" * 64)
-    assert ops.release_container(lease1, lambda _c: "removed") is True
+    peer.bind_container(lease1, "a" * 64)
+    assert peer.release_container(lease1, lambda _c: "removed") is True
     _, slots_after_release = thin.snapshot()
     assert [s["slot_id"] for s in slots_after_release] == [slot_id]
-
-    # 4. GpuSwitch (Traffic path) treats borrow_slots as occupied on _reservations, claim_idle, and check_reservations.
-    monkeypatch.setattr(gpu_switch_mod, "card_inventory", lambda _root_pid=None: inv)
-    leases_dir = tmp_path / "leases"
-    with pytest.raises(SwitchTargetBusy):
-        with GpuSwitch(0, "gpu16", leases=leases_dir, scheduler=sched, claim_idle=True):
-            pass
-    with pytest.raises(SwitchTargetBusy):
-        with GpuSwitch(0, "gpu16", leases=leases_dir, scheduler=sched, check_reservations=True):
-            pass
-    # Card 1 is still free and usable by Traffic GpuSwitch; status() must not offer card 0 as available.
-    with GpuSwitch(1, "gpu16", leases=leases_dir, scheduler=sched, check_reservations=True) as sw:
-        st = sw.status()
-        assert 0 not in st["available_free_gpus"]
-        assert sw.request("test")["status"] == "no_free_gpu"
 
 
 def test_p2_3_dedicated_auto_resolve_worker_avoids_host_with_active_borrow_slot(tmp_path: Path) -> None:

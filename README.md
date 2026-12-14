@@ -24,8 +24,9 @@
 | [rsi-system-agent](rsi-system-agent/) | 纯执行底座、宿主机运维层与统一运行入口（[scripts/gen2_run.py](rsi-system-agent/scripts/gen2_run.py)）。 |
 | [experiment-board](experiment-board/) | 实时实验看板、声明式启动台、启动前预检与运行监控。 |
 | [trajectory-ops](trajectory-ops/) | 轨迹归档、三栏对账、只读记忆树重整（`U-Local`）、显式记忆合并与多代谱系管理。 |
-| [rsi-research-host](rsi-research-host/) | 外部评测平台候选验评、交付登记、合规提交与异步回执桥接。 |
+| [kaggle_delivery](rsi-system-agent/integrations/kaggle_delivery/) | 内置外部评测平台候选验评、交付登记、合规提交与异步回执核心（`rsi_ml`，替代已退役的 `rsi-research-host`）。 |
 | [e-agent](e-agent/) | 反向隔离的独立评估科学家（`E Agent`），负责冷启动建尺、告警校准与验证锁草案生成。 |
+| [u-rsi-agent](u-rsi-agent/) | 跨题系统自演进诊断与 `guard.py` 安全门禁。 |
 
 ## 实时实验看板与启动台
 
@@ -105,7 +106,7 @@ curl --noproxy '*' --fail --silent --show-error \
 ```bash
 (
   set -e
-  for module in rsi-system-agent experiment-board trajectory-ops rsi-research-host e-agent; do
+  for module in rsi-system-agent experiment-board trajectory-ops e-agent u-rsi-agent; do
     (cd "$module" && .venv/bin/python -m pytest -q tests \
       --basetemp "$(mktemp -d "/tmp/ouroboros-${module}.XXXXXX")")
   done

@@ -261,13 +261,13 @@ export function renderEvolution(container, data, uiState, handlers) {
     <section class="sec-block">
       <div class="sec-head">
         <h2 class="sec-title">
-          <span>三线投入产出与 Gen 2 进化总览</span>
-          <span class="sec-count mono">Pi 1.8.0 / Gen 2 主线 · 第一代数据已收归下方历史归档</span>
+          <span>三线投入产出与 Ouroboros 进化总览</span>
+          <span class="sec-count mono">Pi 1.8.0 / Ouroboros 主线 · 第一代数据已收归下方历史归档</span>
         </h2>
       </div>
       <div class="evo-lines-grid mono">
         <div class="evo-line-kpi">
-          <span class="evo-line-kpi-lbl">Gen 2 / Pi 1.8.0 实跑</span>
+          <span class="evo-line-kpi-lbl">Ouroboros / Pi 1.8.0 实跑</span>
           <span class="evo-line-kpi-val is-hot">${escapeHtml(lineSum.gen2_runs_total ?? gen2Runs.length)}</span>
           <span class="evo-line-kpi-sub">${escapeHtml(lineSum.gen2_runs_active ?? 0)} 路进行中 · /mnt/zt/disk4</span>
         </div>
@@ -290,8 +290,8 @@ export function renderEvolution(container, data, uiState, handlers) {
     </section>`;
 
   const gen2TrajHtml = gen2Runs.length
-    ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Gen 2 / Pi 1.8.0 实跑轨迹与 NOTES.md 演进", maxItems: 20 })
-    : `<section class="plate empty-box mono">暂未扫描到 Gen 2 实跑目录</section>`;
+    ? renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Ouroboros / Pi 1.8.0 实跑轨迹与 NOTES.md 演进", maxItems: 20 })
+    : `<section class="plate empty-box mono">暂未扫描到 Ouroboros 实跑目录</section>`;
 
   const gen1LegacyBodyHtml = `
     <section class="sec-block">

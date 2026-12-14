@@ -36,7 +36,7 @@ import re
 import secrets
 import shutil
 import time
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from .agent_tree import (
     AGENT_TIMEOUT_SEC,
@@ -68,18 +68,14 @@ from .common import (
     validate_single_segment,
     verify_run_sealed_exit,
 )
-from .note_synthesizer import (
+from .note_bundle import (
     SCHEME_A_G5_STRATEGY_PATTERNS,
-    SynthesizerBackend,
     VALID_TECH_MEMORY_MODES,
     _normalize_unverified_hypothesis_id,
-    collect_tech_memory_allowed_identifiers,
-    render_tech_memory_markdown_sections,
-    render_unverified_hypotheses_markdown_section,
+    prepare_redacted_note_inputs,
     scan_scheme_a_outputs_dual,
     scan_staging_artifacts_dual,
     stage_readonly_notes_bundle,
-    synthesize_tech_memory,
 )
 from .post_run_ledger import UNSUPPORTED_MEMORY_TASKS
 from .receipts import (
@@ -95,6 +91,9 @@ from .redactor import (
 )
 from .rulers import backtrack_run_eval_rulers
 from .session_reader import extract_per_generation_facts
+
+if TYPE_CHECKING:
+    from .note_synthesizer import SynthesizerBackend
 
 U_LOCAL_SCHEMA_VERSION = "stage-b-u-local-v1"
 T0_PROMOTION_SCHEMA_VERSION = "stage-b-t0-promotion-v1"
@@ -1615,146 +1614,23 @@ def _classify_host_unverified_eval_row(
     }
 
 
-def run_u_local(
-    run_id: str,
+
+def _collect_host_truth_and_certs(
     *,
-    output_dir: Path,
-    state_root: Path = DEFAULT_STATE_ROOT,
-    expected_lane: str | None = None,
-    proposals: list[StructuredClaimProposal | dict[str, Any]] | None = None,
-    proposals_path: Path | None = None,
-    raw_draft_markdown: str | None = None,
-    research_arm_gate: ResearchArmGate | None = None,
-    research_mounted_paths: Iterable[Path] = (),
-    allow_fixture_preregistration: bool = False,
-    darvin_online_receipt_path: Path | None = None,
-    epsilon_dev: float | None = None,
-    extra_audited_script_shas: frozenset[str] = frozenset(),
-    tech_memory_mode: str = "deterministic",
-    prior_u_local_dir: Path | None = None,
-    prior_u_local_dirs: Iterable[Path] = (),
-    allowed_prior_roots: Iterable[Path] | None = None,
-    synthesizer_backend: SynthesizerBackend | None = None,
-    llm_endpoint: str | None = None,
-    llm_model: str | None = None,
-    llm_command_hook: list[str] | None = None,
-    llm_timeout_sec: float = 180.0,
-    llm_max_response_bytes: int = 512 * 1024,
-    agent_timeout_sec: float = AGENT_TIMEOUT_SEC,
-    deny_list_path: Path | None = None,
-    deny_list: LaneDenyList | None = None,
-    save_assets: bool | None = None,
-    explicit_prior_mode: bool = False,
-    frozen_tree_path: Path | None = None,
-    frozen_memory_manifest_path: Path | None = None,
-    attempt_id: str | None = None,
-) -> dict[str, Any]:
-    """Execute unified structured offline U-Local for Kaggle, Darvin, or Research (atomic 0700/0600 publish)."""
-    validate_single_segment(run_id, "run_id")
-    if attempt_id is not None:
-        validate_single_segment(attempt_id, "attempt_id")
-    if expected_lane is not None:
-        validate_lane(expected_lane)
-    if tech_memory_mode not in VALID_TECH_MEMORY_MODES:
-        raise ValueError(f"Unsupported tech_memory_mode: {tech_memory_mode!r}")
-    agent_mode = tech_memory_mode == "agent"
-    state_root = Path(state_root)
-    state_dir = state_root / run_id
-    output_dir = Path(output_dir)
-    all_prior_dirs: list[Path] = []
-    if prior_u_local_dir is not None:
-        all_prior_dirs.append(Path(prior_u_local_dir))
-    for pd in prior_u_local_dirs:
-        p = Path(pd)
-        if p not in all_prior_dirs:
-            all_prior_dirs.append(p)
-    eff_allowed_prior_roots: tuple[Path, ...] = (
-        tuple(Path(r) for r in allowed_prior_roots)
-        if allowed_prior_roots is not None
-        else (output_dir.parent,)
-    )
-
-    run_doc = read_json_object(state_dir / "RUN.json")
-    judge_doc = read_json_object(state_dir / "JUDGE.json")
-    run_path = Path(run_doc["run_path"])
-    host_dir = state_dir / "host"
-    task = str(judge_doc.get("task") or "unknown")
-    lane = infer_lane(run_id, judge_doc, run_doc)
-    validate_lane(lane)
-
-    if expected_lane is not None and lane != expected_lane:
-        return {
-            "schema": U_LOCAL_SCHEMA_VERSION,
-            "status": "blocked",
-            "run_id": run_id,
-            "lane": lane,
-            "task": task,
-            "blocked_reason": "expected_lane_mismatch",
-            "artifacts_written": [],
-        }
-
-    # Must-Fix #8/#9/#13: Output MUST NOT overlap source run_path, state_dir, opposite lane's lake root, or any prior_u_local_dir!
-    opposite_lake = DEFAULT_RESEARCH_LAKE_ROOT if lane == "live" else DEFAULT_LIVE_LAKE_ROOT
-    forbidden_targets: list[tuple[str, Path]] = [
-        ("source_run_path", run_path),
-        ("state_dir", state_dir),
-        ("opposite_lane_lake", opposite_lake),
-    ]
-    for p_idx, pdir in enumerate(all_prior_dirs):
-        forbidden_targets.append((f"prior_u_local_dir", pdir))
-    for forbidden_label, forbidden_target in forbidden_targets:
-        if paths_overlap(output_dir, forbidden_target):
-            return {
-                "schema": U_LOCAL_SCHEMA_VERSION,
-                "status": "blocked",
-                "run_id": run_id,
-                "lane": lane,
-                "task": task,
-                "blocked_reason": f"output_dir_overlaps_{forbidden_label}",
-                "artifacts_written": [],
-            }
-
-    # Must-Fix #8: Enforce sealed exit gate BEFORE reading trajectory/eval artifacts!
-    sealed_ok, sealed_err = verify_run_sealed_exit(state_dir, run_doc, judge_doc)
-    if not sealed_ok:
-        return {
-            "schema": U_LOCAL_SCHEMA_VERSION,
-            "status": "blocked",
-            "run_id": run_id,
-            "lane": lane,
-            "task": task,
-            "blocked_reason": f"unsealed_run_rejected:{sealed_err}",
-            "artifacts_written": [],
-        }
-
-    # P0-6 / G6 (Must-Fix #2): Research arm gate BEFORE reading receipts/evals or writing anything!
-    arm_gate_result: dict[str, Any] | None = None
-    if lane == "research_dev" or task == "rsi_research":
-        extra_mounts = [*list(research_mounted_paths), *all_prior_dirs]
-        if deny_list_path is not None:
-            extra_mounts.append(Path(deny_list_path))
-        arm_gate_result = validate_research_arm_gate(
-            research_arm_gate,
-            output_dir=output_dir,
-            mounted_paths=extra_mounts,
-            state_dir=state_dir,
-            judge_doc=judge_doc,
-            run_doc=run_doc,
-            proposals_path=proposals_path,
-            allow_fixture_override=allow_fixture_preregistration,
-        )
-        if not arm_gate_result["ok"]:
-            return {
-                "schema": U_LOCAL_SCHEMA_VERSION,
-                "status": "blocked",
-                "run_id": run_id,
-                "lane": lane,
-                "task": task,
-                "blocked_reason": arm_gate_result["blocked_reason"],
-                "research_arm_gate": arm_gate_result,
-                "artifacts_written": [],
-            }
-
+    run_id: str,
+    lane: str,
+    task: str,
+    state_root: Path,
+    state_dir: Path,
+    run_path: Path,
+    host_dir: Path,
+    run_doc: dict[str, Any],
+    judge_doc: dict[str, Any],
+    darvin_online_receipt_path: Path | None,
+    epsilon_dev: float | None,
+    extra_audited_script_shas: frozenset[str],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Steps 1-3: Authoritative receipt & ruler verification, deterministic Host CERTS, and G5 allowlists."""
     # Step 1: Authoritative receipt & dual-key semantic ruler verification
     if task == "kaggle":
         receipt = inspect_kaggle_receipts(run_id, state_root=state_root)
@@ -1772,7 +1648,7 @@ def run_u_local(
     elif task == "rsi_research":
         receipt = inspect_research_receipts(run_id, state_root=state_root)
     else:
-        return {
+        return None, {
             "schema": U_LOCAL_SCHEMA_VERSION,
             "status": "blocked",
             "run_id": run_id,
@@ -2078,53 +1954,91 @@ def run_u_local(
         if receipt.get("submission_sha256"):
             allowed_identifiers.append(str(receipt["submission_sha256"]))
 
-    # Step 4: Structured Pi Proposal Verification (Must-Fix #4/#5/#6)
-    proposal_list = list(proposals or [])
-    global_rejection_reasons, draft_only_rejection = _check_global_proposal_contamination(
-        proposal_list,
-        raw_draft_markdown=raw_draft_markdown,
-        allowed_verified_numbers=allowed_numbers,
-        allowed_identifiers=allowed_identifiers,
-        lane=lane,
-        run_id=run_id,
+    return (
+        {
+            "receipt": receipt,
+            "ruler_report": ruler_report,
+            "current_ruler_id": current_ruler_id,
+            "source_judge_digest": source_judge_digest,
+            "direction": direction,
+            "metric_name": metric_name,
+            "min_effect": min_effect,
+            "external_noise_band": external_noise_band,
+            "external_receipt_fp": external_receipt_fp,
+            "eps": eps,
+            "effective_threshold": effective_threshold,
+            "eval_rows_by_id": eval_rows_by_id,
+            "raw_eval_docs_by_id": raw_eval_docs_by_id,
+            "t0_id": t0_id,
+            "t0_dev_score": t0_dev_score,
+            "t0_artifact_sha": t0_artifact_sha,
+            "t0_entry_sha": t0_entry_sha,
+            "scored_rows_sorted": scored_rows_sorted,
+            "scored_ranking": scored_ranking,
+            "brief_verified_rows": brief_verified_rows,
+            "unverified_or_diag_row_count": unverified_or_diag_row_count,
+            "summary_counts": summary_counts,
+            "cost_summary": cost_summary,
+            "finish_anchor": finish_anchor,
+            "host_certs": host_certs,
+            "falsified_certs": falsified_certs,
+            "host_unverified_hypotheses": host_unverified_hypotheses,
+            "proven_falsifications": proven_falsifications,
+            "allowed_numbers": allowed_numbers,
+            "allowed_identifiers": allowed_identifiers,
+            "kaggle_verified_winner_lb": kaggle_verified_winner_lb,
+        },
+        None,
     )
 
-    pi_accepted_certs: list[dict[str, Any]] = []
-    rejected_claims: list[dict[str, Any]] = []
-    degraded_reasons: list[str] = []
 
-    if global_rejection_reasons:
-        degraded_reasons.append("global_proposal_contamination")
-        for idx in range(len(proposal_list)):
-            rejected_claims.append({"proposal_index": idx, "reason_code": "global_proposal_contamination"})
-    else:
-        for idx, prop in enumerate(proposal_list):
-            cert, rej = _evaluate_structured_proposal(
-                idx,
-                prop,
-                run_id=run_id,
-                lane=lane,
-                task=task,
-                current_ruler_id=current_ruler_id,
-                t0_dev_score=t0_dev_score,
-                eval_rows_by_id=eval_rows_by_id,
-                raw_eval_docs_by_id=raw_eval_docs_by_id,
-                scored_ranking=scored_ranking,
-                proven_falsifications=proven_falsifications,
-                receipt=receipt,
-                cost_summary=cost_summary,
-                summary_counts=summary_counts,
-            )
-            if cert is not None:
-                pi_accepted_certs.append(cert)
-            elif rej is not None:
-                rejected_claims.append(rej)
-        if rejected_claims:
-            degraded_reasons.append(f"partial_pi_claims_rejected:{len(rejected_claims)}")
-        if draft_only_rejection is not None:
-            degraded_reasons.append(draft_only_rejection)
+def _run_legacy_tech_memory_path(
+    *,
+    run_id: str,
+    lane: str,
+    task: str,
+    run_path: Path,
+    truth: dict[str, Any],
+    context: ChainRedactionContext,
+    tech_memory_mode: str,
+    synthesizer_backend: SynthesizerBackend | None,
+    llm_endpoint: str | None,
+    llm_model: str | None,
+    llm_command_hook: list[str] | None,
+    llm_timeout_sec: float,
+    llm_max_response_bytes: int,
+    all_prior_dirs: list[Path],
+    eff_allowed_prior_roots: tuple[Path, ...],
+    deny_list_path: Path | None,
+    deny_list: LaneDenyList | None,
+) -> dict[str, Any]:
+    """Quarantined legacy Scheme A technical memory synthesis (Step 4b) and Step 8 non-agent doc renderer."""
+    from .note_synthesizer import (
+        collect_tech_memory_allowed_identifiers,
+        render_tech_memory_markdown_sections,
+        render_unverified_hypotheses_markdown_section,
+        synthesize_tech_memory,
+    )
 
-    # Step 4b: Scheme A Objective Technical Memory Synthesizer + Multi-Round Dead-End Inheritance
+    receipt = truth["receipt"]
+    current_ruler_id = truth["current_ruler_id"]
+    direction = truth["direction"]
+    min_effect = truth["min_effect"]
+    effective_threshold = truth["effective_threshold"]
+    eval_rows_by_id = truth["eval_rows_by_id"]
+    raw_eval_docs_by_id = truth["raw_eval_docs_by_id"]
+    t0_id = truth["t0_id"]
+    t0_dev_score = truth["t0_dev_score"]
+    scored_rows_sorted = truth["scored_rows_sorted"]
+    scored_ranking = truth["scored_ranking"]
+    brief_verified_rows = truth["brief_verified_rows"]
+    summary_counts = truth["summary_counts"]
+    cost_summary = truth["cost_summary"]
+    falsified_certs = truth["falsified_certs"]
+    host_unverified_hypotheses = truth["host_unverified_hypotheses"]
+    proven_falsifications = truth["proven_falsifications"]
+    allowed_identifiers = truth["allowed_identifiers"]
+
     def _tech_mem_proposal_verifier(
         p_idx: int, raw_claim: dict[str, Any]
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -2245,13 +2159,6 @@ def run_u_local(
                 if top_gain >= -1e-12:
                     protected_winner_ids.add(top_eid)
 
-    context = ChainRedactionContext(
-        lane=lane,
-        lane_salt=f"scheme-a-notes-{lane}-v1",
-        chain_root=f"notes-{run_id}",
-        deny_list_path=deny_list_path,
-        deny_list=deny_list,
-    )
     try:
         tech_mem_bundle = synthesize_tech_memory(
             run_id=run_id,
@@ -2274,7 +2181,7 @@ def run_u_local(
             allowed_prior_roots=eff_allowed_prior_roots,
             deny_list_path=deny_list_path,
             deny_list=deny_list,
-            agent_context=agent_redaction_context(context) if agent_mode else None,
+            agent_context=None,
             host_unverified_hypotheses=host_unverified_hypotheses,
             t0_id=t0_id,
             t0_dev_score=t0_dev_score,
@@ -2294,24 +2201,238 @@ def run_u_local(
             "context": context,
             "accepted_metric_certs": [],
         }
-    tech_memory_doc: dict[str, Any] | None = tech_mem_bundle["tech_memory_doc"]
-    if tech_mem_bundle["fallback_used"] and tech_mem_bundle["fallback_reason_code"]:
-        degraded_reasons.append(str(tech_mem_bundle["fallback_reason_code"]))
-    base_allowed_identifiers = list(allowed_identifiers)
-    if tech_memory_doc is not None:
-        allowed_identifiers.extend(collect_tech_memory_allowed_identifiers(tech_memory_doc))
 
-    degraded_reason = ";".join(degraded_reasons) if degraded_reasons else None
-    base_certs = [*host_certs, *pi_accepted_certs]
-    seen_cert_ids = {str(c.get("cert_id") or "") for c in base_certs}
-    tech_mem_accepted_certs: list[dict[str, Any]] = []
-    if tech_memory_doc is not None:
-        for tm_cert in tech_mem_bundle.get("accepted_metric_certs") or []:
-            cid_s = str(tm_cert.get("cert_id") or "")
-            if cid_s and cid_s not in seen_cert_ids:
-                seen_cert_ids.add(cid_s)
-                tech_mem_accepted_certs.append(tm_cert)
-    all_certs = [*base_certs, *tech_mem_accepted_certs]
+    tech_memory_doc: dict[str, Any] | None = tech_mem_bundle["tech_memory_doc"]
+    extra_idents = collect_tech_memory_allowed_identifiers(tech_memory_doc) if tech_memory_doc is not None else []
+
+    def _build_legacy_renderer(
+        *,
+        host_only_brief_lines: list[str],
+        expected_bindings: dict[str, str],
+        allowed_numbers: list[int | float | str],
+        decision: dict[str, Any],
+        external_receipt_display_for_eval: Callable[[str], str],
+    ) -> Callable[[dict[str, Any] | None, list[str]], tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]]:
+        is_uncalibrated_or_diverged = decision["is_uncalibrated_or_diverged"]
+        local_vs_lb_divergence = decision["local_vs_lb_divergence"]
+        public_lb_comparison_status = decision["public_lb_comparison_status"]
+        verified_seat_ids_brief = decision["verified_seat_ids_brief"]
+
+        host_only_tree_lines: list[str] = [
+            f"# TREE_NEXT（{run_id}）",
+            "",
+            f"- lane: `{lane}`",
+            f"- task: `{task}`",
+            f"- ruler: `{current_ruler_id}`",
+            f"- root_t0: `{t0_id}` (dev_score=`{_format_num(t0_dev_score) if t0_dev_score is not None else 'none'}`)",
+            "",
+        ]
+        if not is_uncalibrated_or_diverged:
+            host_only_tree_lines.append("## 已验证节点")
+            for erow in scored_rows_sorted:
+                eid = str(erow["eval_id"])
+                rank = scored_ranking[eid]
+                dv = _format_num(float(erow["dev_score"]))
+                host_only_tree_lines.append(
+                    f"- rank={rank} `{eid}` dev_score={dv} delivery_ready={str(bool(erow['delivery_passed'])).lower()} "
+                    f"artifact_sha=`{erow.get('artifact_sha') or 'none'}`"
+                )
+            if not scored_rows_sorted:
+                host_only_tree_lines.append("- （无已验证评分候选）")
+            tree_allowed_numbers: list[int | float | str] = [*allowed_numbers, *list(scored_ranking.values())]
+        else:
+            if local_vs_lb_divergence:
+                tree_nodes_heading = "## 未校准候选记录（存在内外榜分歧，撤除本地名次）"
+            elif public_lb_comparison_status == "inconclusive":
+                tree_nodes_heading = "## 未校准候选记录（外榜差异在噪声带内：inconclusive，不排定名次）"
+            else:
+                tree_nodes_heading = "## 未校准候选记录（未通过晋升核验，撤除本地名次）"
+            host_only_tree_lines.append(tree_nodes_heading)
+            for erow in sorted(scored_rows_sorted, key=lambda r: str(r["eval_id"])):
+                eid = str(erow["eval_id"])
+                dv = _format_num(float(erow["dev_score"]))
+                seat_str = "true" if eid in verified_seat_ids_brief else "false"
+                ext_str = external_receipt_display_for_eval(eid)
+                host_only_tree_lines.append(
+                    f"- `{eid}` local_dev_score={dv} seal_seat={seat_str} external_receipt_score={ext_str} "
+                    f"delivery_ready={str(bool(erow['delivery_passed'])).lower()} "
+                    f"artifact_sha=`{erow.get('artifact_sha') or 'none'}`"
+                )
+            if not scored_rows_sorted:
+                host_only_tree_lines.append("- （无本地评分候选）")
+            tree_allowed_numbers = list(allowed_numbers)
+
+        def _render_and_verify_docs(
+            active_tm: dict[str, Any] | None,
+            active_idents: list[str],
+        ) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]:
+            b_lines = list(host_only_brief_lines)
+            t_lines = list(host_only_tree_lines)
+            # G4: Kaggle read-side consumes TREE_NEXT.md mounted at `/inputs/gen2/TREE.md` (render technical memory once in
+            # TREE_NEXT.md and keep DEV_BRIEF_NEXT.md as a thin index pointing to `/inputs/gen2/TREE.md`).
+            # Darvin read-side still consumes DEV_BRIEF_NEXT.md, so retain technical memory in DEV_BRIEF_NEXT.md for Darvin!
+            if active_tm is not None:
+                tm_md = render_tech_memory_markdown_sections(
+                    active_tm,
+                    uncalibrated_or_diverged=is_uncalibrated_or_diverged,
+                )
+                t_lines.extend(tm_md)
+                if task == "darvin":
+                    b_lines.extend(tm_md)
+            else:
+                uh_md = render_unverified_hypotheses_markdown_section(host_unverified_hypotheses)
+                t_lines.extend(uh_md)
+                if task == "darvin":
+                    b_lines.extend(uh_md)
+            if task != "darvin":
+                b_lines.extend(
+                    [
+                        "",
+                        "## 技术记忆索引",
+                        "- 客观技术改动、累计已证伪死路与待测假设统一汇总于容器内只读挂载 `/inputs/gen2/TREE.md`（不在此重复渲染）。",
+                    ]
+                )
+            b_txt = "\n".join(b_lines) + "\n"
+            t_txt = "\n".join(t_lines) + "\n"
+            g5_b = verify_brief_g5(
+                b_txt, allowed_numbers, allowed_identifiers=active_idents, expected_field_bindings=expected_bindings
+            )
+            g5_t = verify_brief_g5(t_txt, tree_allowed_numbers, allowed_identifiers=active_idents)
+            g2_o = scan_scheme_a_outputs_dual(
+                brief_text=b_txt,
+                tree_text=t_txt,
+                tech_memory_doc=active_tm,
+                context=tech_mem_bundle["context"],
+            )
+            return b_txt, t_txt, g5_b, g5_t, g2_o
+
+        return _render_and_verify_docs
+
+    def _finalize_legacy_docs(
+        *,
+        host_only_brief_lines: list[str],
+        expected_bindings: dict[str, str],
+        allowed_numbers: list[int | float | str],
+        allowed_identifiers_cur: list[str],
+        base_allowed_identifiers: list[str],
+        decision: dict[str, Any],
+        external_receipt_display_for_eval: Callable[[str], str],
+        degraded_reasons: list[str],
+    ) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None, Callable[[dict[str, Any] | None, list[str]], tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]]]:
+        active_tm = tech_memory_doc
+        renderer = _build_legacy_renderer(
+            host_only_brief_lines=host_only_brief_lines,
+            expected_bindings=expected_bindings,
+            allowed_numbers=allowed_numbers,
+            decision=decision,
+            external_receipt_display_for_eval=external_receipt_display_for_eval,
+        )
+        b_txt, t_txt, g5_b, g5_t, g2_o = renderer(active_tm, allowed_identifiers_cur)
+        # MF #12: If Scheme A tech memory caused any G5/G2 gate failure, smoothly strip Scheme A & fall back to Host-only!
+        if active_tm is not None and not (g5_b["ok"] and g5_t["ok"] and g2_o["ok"]):
+            active_tm = None
+            tech_mem_bundle["tech_memory_doc"] = None
+            tech_mem_bundle["redacted_inputs"] = None
+            tech_mem_bundle["fallback_used"] = True
+            tech_mem_bundle["fallback_reason_code"] = "scheme_a_output_gate_failed_fallback_host_only"
+            tech_mem_bundle["mode_effective"] = "fallback_host_only"
+            degraded_reasons.append("scheme_a_output_gate_failed_fallback_host_only")
+            b_txt, t_txt, g5_b, g5_t, g2_o = renderer(None, base_allowed_identifiers)
+        return b_txt, t_txt, g5_b, g5_t, g2_o, active_tm, renderer
+
+    return {
+        "tech_mem_bundle": tech_mem_bundle,
+        "tech_memory_doc": tech_memory_doc,
+        "extra_allowed_identifiers": extra_idents,
+        "finalize_legacy_docs": _finalize_legacy_docs,
+    }
+
+
+def _verify_pi_proposals(
+    *,
+    proposals: list[StructuredClaimProposal | dict[str, Any]] | None,
+    raw_draft_markdown: str | None,
+    run_id: str,
+    lane: str,
+    task: str,
+    truth: dict[str, Any],
+) -> tuple[list[Any], list[dict[str, Any]], list[dict[str, Any]], list[str], str | None, list[str]]:
+    """Step 4: Structured Pi Proposal Verification (Must-Fix #4/#5/#6)."""
+    proposal_list = list(proposals or [])
+    global_rejection_reasons, draft_only_rejection = _check_global_proposal_contamination(
+        proposal_list,
+        raw_draft_markdown=raw_draft_markdown,
+        allowed_verified_numbers=truth["allowed_numbers"],
+        allowed_identifiers=truth["allowed_identifiers"],
+        lane=lane,
+        run_id=run_id,
+    )
+    pi_accepted_certs: list[dict[str, Any]] = []
+    rejected_claims: list[dict[str, Any]] = []
+    degraded_reasons: list[str] = []
+    if global_rejection_reasons:
+        degraded_reasons.append("global_proposal_contamination")
+        for idx in range(len(proposal_list)):
+            rejected_claims.append({"proposal_index": idx, "reason_code": "global_proposal_contamination"})
+    else:
+        for idx, prop in enumerate(proposal_list):
+            cert, rej = _evaluate_structured_proposal(
+                idx,
+                prop,
+                run_id=run_id,
+                lane=lane,
+                task=task,
+                current_ruler_id=truth["current_ruler_id"],
+                t0_dev_score=truth["t0_dev_score"],
+                eval_rows_by_id=truth["eval_rows_by_id"],
+                raw_eval_docs_by_id=truth["raw_eval_docs_by_id"],
+                scored_ranking=truth["scored_ranking"],
+                proven_falsifications=truth["proven_falsifications"],
+                receipt=truth["receipt"],
+                cost_summary=truth["cost_summary"],
+                summary_counts=truth["summary_counts"],
+            )
+            if cert is not None:
+                pi_accepted_certs.append(cert)
+            elif rej is not None:
+                rejected_claims.append(rej)
+        if rejected_claims:
+            degraded_reasons.append(f"partial_pi_claims_rejected:{len(rejected_claims)}")
+        if draft_only_rejection is not None:
+            degraded_reasons.append(draft_only_rejection)
+    return proposal_list, pi_accepted_certs, rejected_claims, global_rejection_reasons, draft_only_rejection, degraded_reasons
+
+
+def _decide_t0_promotion_and_actions(
+    *,
+    run_id: str,
+    lane: str,
+    task: str,
+    state_root: Path,
+    run_path: Path,
+    run_doc: dict[str, Any],
+    judge_doc: dict[str, Any],
+    truth: dict[str, Any],
+    tech_mem_bundle: dict[str, Any],
+    tech_memory_doc: dict[str, Any] | None,
+    all_certs: list[dict[str, Any]],
+    base_allowed_identifiers: list[str],
+) -> dict[str, Any]:
+    """Steps 5-6: Authoritative T0 promotion decision, objective pending_actions[], and generation ledger."""
+    receipt = truth["receipt"]
+    current_ruler_id = truth["current_ruler_id"]
+    direction = truth["direction"]
+    external_noise_band = truth["external_noise_band"]
+    effective_threshold = truth["effective_threshold"]
+    eval_rows_by_id = truth["eval_rows_by_id"]
+    t0_id = truth["t0_id"]
+    t0_dev_score = truth["t0_dev_score"]
+    t0_artifact_sha = truth["t0_artifact_sha"]
+    t0_entry_sha = truth["t0_entry_sha"]
+    scored_rows_sorted = truth["scored_rows_sorted"]
+    finish_anchor = truth["finish_anchor"]
+    allowed_numbers = truth["allowed_numbers"]
+    allowed_identifiers = truth["allowed_identifiers"]
 
     # Step 5: Authoritative T0 Promotion Decision (Must-Fix #1, #3, #7)
     examiner_diagnostic: dict[str, Any] | None = None
@@ -2593,10 +2714,68 @@ def run_u_local(
     else:
         verified_seat_ids_brief = set()
 
+    return {
+        "examiner_diagnostic": examiner_diagnostic,
+        "promoted_candidate": promoted_candidate,
+        "promotion_action": promotion_action,
+        "promotion_reason": promotion_reason,
+        "prior_t0_lb_match": prior_t0_lb_match,
+        "public_lb_comparison_status": public_lb_comparison_status,
+        "local_vs_lb_divergence": local_vs_lb_divergence,
+        "pending_actions": pending_actions,
+        "generation_ledger": generation_ledger,
+        "write_generation_ledger": write_generation_ledger,
+        "show_generation_section": show_generation_section,
+        "is_uncalibrated_or_diverged": is_uncalibrated_or_diverged,
+        "verified_seat_ids_brief": verified_seat_ids_brief,
+    }
+
+
+def _render_dev_brief_next(
+    *,
+    run_id: str,
+    lane: str,
+    task: str,
+    truth: dict[str, Any],
+    decision: dict[str, Any],
+) -> tuple[list[str], dict[str, str], Callable[[str], str]]:
+    """Step 7: Render purely objective Host DEV_BRIEF_NEXT.md lines and expected G5 field bindings."""
+    receipt = truth["receipt"]
+    current_ruler_id = truth["current_ruler_id"]
+    source_judge_digest = truth["source_judge_digest"]
+    direction = truth["direction"]
+    metric_name = truth["metric_name"]
+    effective_threshold = truth["effective_threshold"]
+    t0_id = truth["t0_id"]
+    t0_dev_score = truth["t0_dev_score"]
+    t0_artifact_sha = truth["t0_artifact_sha"]
+    t0_entry_sha = truth["t0_entry_sha"]
+    brief_verified_rows = truth["brief_verified_rows"]
+    unverified_or_diag_row_count = truth["unverified_or_diag_row_count"]
+    summary_counts = truth["summary_counts"]
+    falsified_certs = truth["falsified_certs"]
+    kaggle_verified_winner_lb = truth["kaggle_verified_winner_lb"]
+
+    promotion_action = decision["promotion_action"]
+    promotion_reason = decision["promotion_reason"]
+    prior_t0_lb_match = decision["prior_t0_lb_match"]
+    public_lb_comparison_status = decision["public_lb_comparison_status"]
+    local_vs_lb_divergence = decision["local_vs_lb_divergence"]
+    pending_actions = decision["pending_actions"]
+    generation_ledger = decision["generation_ledger"]
+    show_generation_section = decision["show_generation_section"]
+    is_uncalibrated_or_diverged = decision["is_uncalibrated_or_diverged"]
+    verified_seat_ids_brief = decision["verified_seat_ids_brief"]
+
     def _external_receipt_display_for_eval(eid: str) -> str:
         if task == "kaggle":
             lb_val = _lookup_verified_public_lb(receipt, eid)
-            if lb_val is None and eid == t0_id and prior_t0_lb_match is not None and _is_number(prior_t0_lb_match.get("public_lb_score")):
+            if (
+                lb_val is None
+                and eid == t0_id
+                and prior_t0_lb_match is not None
+                and _is_number(prior_t0_lb_match.get("public_lb_score"))
+            ):
                 lb_val = float(prior_t0_lb_match["public_lb_score"])
             if lb_val is not None:
                 return _format_num(lb_val)
@@ -2613,7 +2792,6 @@ def run_u_local(
             return "unverified_pending" if eid in verified_seat_ids_brief else "none"
         return "none"
 
-    # Step 7: Render Purely Objective Host `DEV_BRIEF_NEXT.md` (verified-only rows & verified-only LB!)
     expected_bindings: dict[str, str] = {
         "direction": str(direction),
         "effective_threshold": _format_num(effective_threshold),
@@ -2828,149 +3006,81 @@ def run_u_local(
                 f"- gen `{g_row['generation']}` session=`{g_row['session_id']}` missing=`{str(bool(g_row['missing'])).lower()}` "
                 f"records=`{g_row['actual_records']}` eval_refs=`{eval_cnt}` failures=`{fail_cnt}` outcomes=`{out_cnt}` refs=`{ev_ids}`"
             )
-    host_only_brief_lines = list(brief_lines)
+    return brief_lines, expected_bindings, _external_receipt_display_for_eval
 
-    # Step 8: Build Host-only `TREE_NEXT.md` lines (canonical home for cumulative technical memory)
-    host_only_tree_lines: list[str] = [
-        f"# TREE_NEXT（{run_id}）",
-        "",
-        f"- lane: `{lane}`",
-        f"- task: `{task}`",
-        f"- ruler: `{current_ruler_id}`",
-        f"- root_t0: `{t0_id}` (dev_score=`{_format_num(t0_dev_score) if t0_dev_score is not None else 'none'}`)",
-        "",
-    ]
-    if agent_mode:
-        host_only_tree_lines = []
-        tree_allowed_numbers = []
-    elif not is_uncalibrated_or_diverged:
-        host_only_tree_lines.append("## 已验证节点")
-        for erow in scored_rows_sorted:
-            eid = str(erow["eval_id"])
-            rank = scored_ranking[eid]
-            dv = _format_num(float(erow["dev_score"]))
-            host_only_tree_lines.append(
-                f"- rank={rank} `{eid}` dev_score={dv} delivery_ready={str(bool(erow['delivery_passed'])).lower()} "
-                f"artifact_sha=`{erow.get('artifact_sha') or 'none'}`"
-            )
-        if not scored_rows_sorted:
-            host_only_tree_lines.append("- （无已验证评分候选）")
-        tree_allowed_numbers = [*allowed_numbers, *list(scored_ranking.values())]
-    else:
-        if local_vs_lb_divergence:
-            tree_nodes_heading = "## 未校准候选记录（存在内外榜分歧，撤除本地名次）"
-        elif public_lb_comparison_status == "inconclusive":
-            tree_nodes_heading = "## 未校准候选记录（外榜差异在噪声带内：inconclusive，不排定名次）"
-        else:
-            tree_nodes_heading = "## 未校准候选记录（未通过晋升核验，撤除本地名次）"
-        host_only_tree_lines.append(tree_nodes_heading)
-        for erow in sorted(scored_rows_sorted, key=lambda r: str(r["eval_id"])):
-            eid = str(erow["eval_id"])
-            dv = _format_num(float(erow["dev_score"]))
-            seat_str = "true" if eid in verified_seat_ids_brief else "false"
-            ext_str = _external_receipt_display_for_eval(eid)
-            host_only_tree_lines.append(
-                f"- `{eid}` local_dev_score={dv} seal_seat={seat_str} external_receipt_score={ext_str} "
-                f"delivery_ready={str(bool(erow['delivery_passed'])).lower()} "
-                f"artifact_sha=`{erow.get('artifact_sha') or 'none'}`"
-            )
-        if not scored_rows_sorted:
-            host_only_tree_lines.append("- （无本地评分候选）")
-        tree_allowed_numbers = list(allowed_numbers)
 
-    def _render_and_verify_docs(active_tm: dict[str, Any] | None, active_idents: list[str]) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]:
-        b_lines = list(host_only_brief_lines)
-        t_lines = list(host_only_tree_lines)
-        # G4: Kaggle read-side consumes TREE_NEXT.md mounted at `/inputs/gen2/TREE.md` (render technical memory once in
-        # TREE_NEXT.md and keep DEV_BRIEF_NEXT.md as a thin index pointing to `/inputs/gen2/TREE.md`).
-        # Darvin read-side still consumes DEV_BRIEF_NEXT.md, so retain technical memory in DEV_BRIEF_NEXT.md for Darvin!
-        if active_tm is not None:
-            tm_md = render_tech_memory_markdown_sections(
-                active_tm,
-                uncalibrated_or_diverged=is_uncalibrated_or_diverged,
-            )
-            t_lines.extend(tm_md)
-            if task == "darvin":
-                b_lines.extend(tm_md)
-        elif not agent_mode:
-            uh_md = render_unverified_hypotheses_markdown_section(host_unverified_hypotheses)
-            t_lines.extend(uh_md)
-            if task == "darvin":
-                b_lines.extend(uh_md)
-        if task != "darvin":
-            b_lines.extend(
-                [
-                    "",
-                    "## 技术记忆索引",
-                    "- 客观技术改动、累计已证伪死路与待测假设统一汇总于容器内只读挂载 `/inputs/gen2/TREE.md`（不在此重复渲染）。",
-                ]
-            )
-        b_txt = "\n".join(b_lines) + "\n"
-        t_txt = "\n".join(t_lines) + "\n"
-        g5_b = verify_brief_g5(b_txt, allowed_numbers, allowed_identifiers=active_idents, expected_field_bindings=expected_bindings)
-        g5_t = verify_brief_g5(t_txt, tree_allowed_numbers, allowed_identifiers=active_idents)
-        g2_o = scan_scheme_a_outputs_dual(
-            brief_text=b_txt,
-            tree_text=t_txt,
-            tech_memory_doc=active_tm,
-            context=tech_mem_bundle["context"],
-        )
-        return b_txt, t_txt, g5_b, g5_t, g2_o
+def _stage_and_publish_u_local(
+    *,
+    run_id: str,
+    lane: str,
+    task: str,
+    state_root: Path,
+    run_path: Path,
+    run_doc: dict[str, Any],
+    output_dir: Path,
+    agent_mode: bool,
+    tech_memory_mode: str,
+    agent_timeout_sec: float,
+    all_prior_dirs: list[Path],
+    eff_allowed_prior_roots: tuple[Path, ...],
+    save_assets: bool | None,
+    explicit_prior_mode: bool,
+    frozen_tree_path: Path | None,
+    frozen_memory_manifest_path: Path | None,
+    attempt_id: str | None,
+    arm_gate_result: dict[str, Any] | None,
+    truth: dict[str, Any],
+    decision: dict[str, Any],
+    proposal_list: list[Any],
+    pi_accepted_certs: list[dict[str, Any]],
+    rejected_claims: list[dict[str, Any]],
+    global_rejection_reasons: list[str],
+    draft_only_rejection: str | None,
+    degraded_reasons: list[str],
+    base_certs: list[dict[str, Any]],
+    all_certs: list[dict[str, Any]],
+    base_allowed_identifiers: list[str],
+    tech_mem_bundle: dict[str, Any],
+    tech_memory_doc: dict[str, Any] | None,
+    brief_text: str,
+    tree_text: str,
+    g5_check: dict[str, Any],
+    tree_g5_check: dict[str, Any],
+    g2_output_scan: dict[str, Any],
+    legacy_render_and_verify: Callable[[dict[str, Any] | None, list[str]], tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]] | None,
+) -> dict[str, Any]:
+    """Steps 9-10: Build JSON artifacts, stage atomically, run agent/legacy finalization, G2 scan, and publish."""
+    receipt = truth["receipt"]
+    ruler_report = truth["ruler_report"]
+    current_ruler_id = truth["current_ruler_id"]
+    source_judge_digest = truth["source_judge_digest"]
+    direction = truth["direction"]
+    metric_name = truth["metric_name"]
+    min_effect = truth["min_effect"]
+    external_noise_band = truth["external_noise_band"]
+    external_receipt_fp = truth["external_receipt_fp"]
+    eps = truth["eps"]
+    effective_threshold = truth["effective_threshold"]
+    t0_id = truth["t0_id"]
+    t0_dev_score = truth["t0_dev_score"]
+    t0_artifact_sha = truth["t0_artifact_sha"]
+    t0_entry_sha = truth["t0_entry_sha"]
+    finish_anchor = truth["finish_anchor"]
+    host_certs = truth["host_certs"]
+    falsified_certs = truth["falsified_certs"]
+    host_unverified_hypotheses = truth["host_unverified_hypotheses"]
 
-    brief_text, tree_text, g5_check, tree_g5_check, g2_output_scan = _render_and_verify_docs(
-        tech_memory_doc, allowed_identifiers
-    )
+    examiner_diagnostic = decision["examiner_diagnostic"]
+    promoted_candidate = decision["promoted_candidate"]
+    promotion_action = decision["promotion_action"]
+    promotion_reason = decision["promotion_reason"]
+    prior_t0_lb_match = decision["prior_t0_lb_match"]
+    public_lb_comparison_status = decision["public_lb_comparison_status"]
+    local_vs_lb_divergence = decision["local_vs_lb_divergence"]
+    generation_ledger = decision["generation_ledger"]
+    write_generation_ledger = decision["write_generation_ledger"]
 
-    # MF #12: If Scheme A tech memory caused any G5/G2 gate failure, smoothly strip Scheme A & fall back to Host-only!
-    if tech_memory_doc is not None and not (g5_check["ok"] and tree_g5_check["ok"] and g2_output_scan["ok"]):
-        tech_memory_doc = None
-        tech_mem_bundle["tech_memory_doc"] = None
-        tech_mem_bundle["redacted_inputs"] = None
-        tech_mem_bundle["fallback_used"] = True
-        tech_mem_bundle["fallback_reason_code"] = "scheme_a_output_gate_failed_fallback_host_only"
-        tech_mem_bundle["mode_effective"] = "fallback_host_only"
-        degraded_reasons.append("scheme_a_output_gate_failed_fallback_host_only")
-        degraded_reason = ";".join(degraded_reasons)
-        brief_text, tree_text, g5_check, tree_g5_check, g2_output_scan = _render_and_verify_docs(
-            None, base_allowed_identifiers
-        )
-
-    if not g5_check["ok"]:
-        return {
-            "schema": U_LOCAL_SCHEMA_VERSION,
-            "status": "blocked",
-            "run_id": run_id,
-            "lane": lane,
-            "task": task,
-            "blocked_reason": "g5_brief_gate_failed",
-            "g5_verification": _sanitize_g5_report_for_output(g5_check),
-            "artifacts_written": [],
-        }
-
-    if not tree_g5_check["ok"]:
-        return {
-            "schema": U_LOCAL_SCHEMA_VERSION,
-            "status": "blocked",
-            "run_id": run_id,
-            "lane": lane,
-            "task": task,
-            "blocked_reason": "g5_tree_gate_failed",
-            "g5_verification": _sanitize_g5_report_for_output(g5_check),
-            "tree_g5_verification": _sanitize_g5_report_for_output(tree_g5_check),
-            "artifacts_written": [],
-        }
-
-    if not g2_output_scan["ok"]:
-        return {
-            "schema": U_LOCAL_SCHEMA_VERSION,
-            "status": "blocked",
-            "run_id": run_id,
-            "lane": lane,
-            "task": task,
-            "blocked_reason": "g2_dual_scan_output_gate_failed",
-            "g2_dual_scan_verification": g2_output_scan,
-            "artifacts_written": [],
-        }
+    degraded_reason = ";".join(degraded_reasons) if degraded_reasons else None
 
     # Step 9: Build JSON artifacts
     t0_promotion_doc: dict[str, Any] = {
@@ -3291,29 +3401,42 @@ def run_u_local(
                 agent_context = tech_mem_bundle["context"]
                 winner_id = receipt.get("winner_id")
                 seal_projection = project_seal_receipt(
-                    receipt, t0_promotion_doc,
+                    receipt,
+                    t0_promotion_doc,
                     winner_public_lb=_lookup_verified_public_lb(receipt, winner_id) if isinstance(winner_id, str) else None,
                 )
                 settlement = render_host_settlement(t0_promotion_doc, seal_projection)
                 atomic_write_json(staging_dir / "SEAL_RECEIPT.json", seal_projection, mode=0o600, confined_root=staging_dir)
                 u_report_doc["artifacts_written"].append("SEAL_RECEIPT.json")
                 u_report_doc["readonly_notes_bundle_summary"] = stage_readonly_notes_bundle(
-                    staging_dir / "readonly_notes_bundle", redacted_inputs=agent_input,
-                    context=agent_context, confined_root=staging_dir,
+                    staging_dir / "readonly_notes_bundle",
+                    redacted_inputs=agent_input,
+                    context=agent_context,
+                    confined_root=staging_dir,
                 )
                 u_report_doc["artifacts_written"].append("readonly_notes_bundle")
                 prior_tree, prior_source = load_prior_tree(
-                    run_path=run_path, task=task, state_root=state_root, prior_dirs=all_prior_dirs,
-                    allowed_prior_roots=eff_allowed_prior_roots, context=agent_context,
-                    explicit_prior_mode=explicit_prior_mode, frozen_tree_path=frozen_tree_path,
+                    run_path=run_path,
+                    task=task,
+                    state_root=state_root,
+                    prior_dirs=all_prior_dirs,
+                    allowed_prior_roots=eff_allowed_prior_roots,
+                    context=agent_context,
+                    explicit_prior_mode=explicit_prior_mode,
+                    frozen_tree_path=frozen_tree_path,
                     expected_ruler_id=current_ruler_id,
                 )
                 generated_tree = run_agent_tree(
-                    staging_dir, prior_tree=prior_tree, settlement=settlement,
-                    context=agent_context, timeout_sec=agent_timeout_sec,
+                    staging_dir,
+                    prior_tree=prior_tree,
+                    settlement=settlement,
+                    context=agent_context,
+                    timeout_sec=agent_timeout_sec,
                 )
                 reason, agent_verification = verify_agent_tree(
-                    generated_tree, settlement=settlement, context=agent_context,
+                    generated_tree,
+                    settlement=settlement,
+                    context=agent_context,
                 )
                 if reason is None:
                     atomic_write_text(staging_dir / "TREE_NEXT.md", generated_tree, mode=0o600, confined_root=staging_dir)
@@ -3377,7 +3500,8 @@ def run_u_local(
                 u_report_doc["artifacts_written"] = [
                     a for a in u_report_doc["artifacts_written"] if a not in ("TECH_MEMORY.json", "readonly_notes_bundle")
                 ]
-                b_fb, t_fb, g5_b_fb, g5_t_fb, g2_fb = _render_and_verify_docs(None, base_allowed_identifiers)
+                assert legacy_render_and_verify is not None
+                b_fb, t_fb, g5_b_fb, g5_t_fb, g2_fb = legacy_render_and_verify(None, base_allowed_identifiers)
                 atomic_write_jsonl(staging_dir / "CERTS.jsonl", base_certs, mode=0o600, confined_root=staging_dir)
                 u_report_doc["claims_summary"]["total_certs"] = len(base_certs)
                 atomic_write_text(staging_dir / "DEV_BRIEF_NEXT.md", b_fb, mode=0o600, confined_root=staging_dir)
@@ -3429,7 +3553,8 @@ def run_u_local(
             u_report_doc["artifacts_written"] = [
                 a for a in u_report_doc["artifacts_written"] if a not in ("TECH_MEMORY.json", "readonly_notes_bundle")
             ]
-            b_fb, t_fb, g5_b_fb, g5_t_fb, _ = _render_and_verify_docs(None, base_allowed_identifiers)
+            assert legacy_render_and_verify is not None
+            b_fb, t_fb, g5_b_fb, g5_t_fb, _ = legacy_render_and_verify(None, base_allowed_identifiers)
             atomic_write_jsonl(staging_dir / "CERTS.jsonl", base_certs, mode=0o600, confined_root=staging_dir)
             u_report_doc["claims_summary"]["total_certs"] = len(base_certs)
             atomic_write_text(staging_dir / "DEV_BRIEF_NEXT.md", b_fb, mode=0o600, confined_root=staging_dir)
@@ -3466,3 +3591,285 @@ def run_u_local(
             shutil.rmtree(staging_dir, ignore_errors=True)
 
     return u_report_doc
+
+
+def run_u_local(
+    run_id: str,
+    *,
+    output_dir: Path,
+    state_root: Path = DEFAULT_STATE_ROOT,
+    expected_lane: str | None = None,
+    proposals: list[StructuredClaimProposal | dict[str, Any]] | None = None,
+    proposals_path: Path | None = None,
+    raw_draft_markdown: str | None = None,
+    research_arm_gate: ResearchArmGate | None = None,
+    research_mounted_paths: Iterable[Path] = (),
+    allow_fixture_preregistration: bool = False,
+    darvin_online_receipt_path: Path | None = None,
+    epsilon_dev: float | None = None,
+    extra_audited_script_shas: frozenset[str] = frozenset(),
+    tech_memory_mode: str = "deterministic",
+    prior_u_local_dir: Path | None = None,
+    prior_u_local_dirs: Iterable[Path] = (),
+    allowed_prior_roots: Iterable[Path] | None = None,
+    synthesizer_backend: SynthesizerBackend | None = None,
+    llm_endpoint: str | None = None,
+    llm_model: str | None = None,
+    llm_command_hook: list[str] | None = None,
+    llm_timeout_sec: float = 180.0,
+    llm_max_response_bytes: int = 512 * 1024,
+    agent_timeout_sec: float = AGENT_TIMEOUT_SEC,
+    deny_list_path: Path | None = None,
+    deny_list: LaneDenyList | None = None,
+    save_assets: bool | None = None,
+    explicit_prior_mode: bool = False,
+    frozen_tree_path: Path | None = None,
+    frozen_memory_manifest_path: Path | None = None,
+    attempt_id: str | None = None,
+) -> dict[str, Any]:
+    """Execute unified structured offline U-Local for Kaggle, Darvin, or Research (atomic 0700/0600 publish)."""
+    validate_single_segment(run_id, "run_id")
+    if attempt_id is not None:
+        validate_single_segment(attempt_id, "attempt_id")
+    if expected_lane is not None:
+        validate_lane(expected_lane)
+    if tech_memory_mode not in VALID_TECH_MEMORY_MODES:
+        raise ValueError(f"Unsupported tech_memory_mode: {tech_memory_mode!r}")
+    agent_mode = tech_memory_mode == "agent"
+    state_root = Path(state_root)
+    state_dir = state_root / run_id
+    output_dir = Path(output_dir)
+    all_prior_dirs: list[Path] = []
+    if prior_u_local_dir is not None:
+        all_prior_dirs.append(Path(prior_u_local_dir))
+    for pd in prior_u_local_dirs:
+        p = Path(pd)
+        if p not in all_prior_dirs:
+            all_prior_dirs.append(p)
+    eff_allowed_prior_roots: tuple[Path, ...] = (
+        tuple(Path(r) for r in allowed_prior_roots)
+        if allowed_prior_roots is not None
+        else (output_dir.parent,)
+    )
+
+    run_doc = read_json_object(state_dir / "RUN.json")
+    judge_doc = read_json_object(state_dir / "JUDGE.json")
+    run_path = Path(run_doc["run_path"])
+    host_dir = state_dir / "host"
+    task = str(judge_doc.get("task") or "unknown")
+    lane = infer_lane(run_id, judge_doc, run_doc)
+    validate_lane(lane)
+
+    def _blocked(reason: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "schema": U_LOCAL_SCHEMA_VERSION,
+            "status": "blocked",
+            "run_id": run_id,
+            "lane": lane,
+            "task": task,
+            "blocked_reason": reason,
+            **extra,
+            "artifacts_written": [],
+        }
+
+    if expected_lane is not None and lane != expected_lane:
+        return _blocked("expected_lane_mismatch")
+
+    # Must-Fix #8/#9/#13: Output MUST NOT overlap source run_path, state_dir, opposite lane's lake root, or any prior_u_local_dir!
+    opposite_lake = DEFAULT_RESEARCH_LAKE_ROOT if lane == "live" else DEFAULT_LIVE_LAKE_ROOT
+    forbidden_targets: list[tuple[str, Path]] = [
+        ("source_run_path", run_path),
+        ("state_dir", state_dir),
+        ("opposite_lane_lake", opposite_lake),
+        *[("prior_u_local_dir", pdir) for pdir in all_prior_dirs],
+    ]
+    for forbidden_label, forbidden_target in forbidden_targets:
+        if paths_overlap(output_dir, forbidden_target):
+            return _blocked(f"output_dir_overlaps_{forbidden_label}")
+
+    # Must-Fix #8: Enforce sealed exit gate BEFORE reading trajectory/eval artifacts!
+    sealed_ok, sealed_err = verify_run_sealed_exit(state_dir, run_doc, judge_doc)
+    if not sealed_ok:
+        return _blocked(f"unsealed_run_rejected:{sealed_err}")
+
+    # P0-6 / G6 (Must-Fix #2): Research arm gate BEFORE reading receipts/evals or writing anything!
+    arm_gate_result: dict[str, Any] | None = None
+    if lane == "research_dev" or task == "rsi_research":
+        extra_mounts = [*list(research_mounted_paths), *all_prior_dirs]
+        if deny_list_path is not None:
+            extra_mounts.append(Path(deny_list_path))
+        arm_gate_result = validate_research_arm_gate(
+            research_arm_gate,
+            output_dir=output_dir,
+            mounted_paths=extra_mounts,
+            state_dir=state_dir,
+            judge_doc=judge_doc,
+            run_doc=run_doc,
+            proposals_path=proposals_path,
+            allow_fixture_override=allow_fixture_preregistration,
+        )
+        if not arm_gate_result["ok"]:
+            return _blocked(arm_gate_result["blocked_reason"], research_arm_gate=arm_gate_result)
+
+    # Stage 1 (Steps 1-3): Collect authoritative receipts, rulers, Host CERTS, and G5 allowlists
+    truth, blocked_truth = _collect_host_truth_and_certs(
+        run_id=run_id, lane=lane, task=task, state_root=state_root, state_dir=state_dir,
+        run_path=run_path, host_dir=host_dir, run_doc=run_doc, judge_doc=judge_doc,
+        darvin_online_receipt_path=darvin_online_receipt_path, epsilon_dev=epsilon_dev,
+        extra_audited_script_shas=extra_audited_script_shas,
+    )
+    if blocked_truth is not None or truth is None:
+        return blocked_truth or _blocked("host_truth_collection_failed")
+
+    # Step 4: Structured Pi Proposal Verification
+    (
+        proposal_list,
+        pi_accepted_certs,
+        rejected_claims,
+        global_rejection_reasons,
+        draft_only_rejection,
+        degraded_reasons,
+    ) = _verify_pi_proposals(
+        proposals=proposals, raw_draft_markdown=raw_draft_markdown,
+        run_id=run_id, lane=lane, task=task, truth=truth,
+    )
+
+    # Step 4b: Agent mode uses note_bundle directly (zero note_synthesizer dependency & skips _load_prior_handoff_items);
+    # legacy modes (off / deterministic / llm) remain quarantined inside _run_legacy_tech_memory_path.
+    context = ChainRedactionContext(
+        lane=lane, lane_salt=f"scheme-a-notes-{lane}-v1", chain_root=f"notes-{run_id}",
+        deny_list_path=deny_list_path, deny_list=deny_list,
+    )
+    legacy_path_state: dict[str, Any] | None = None
+    if agent_mode:
+        try:
+            agent_ctx = agent_redaction_context(context)
+            redacted_inputs = prepare_redacted_note_inputs(
+                run_id=run_id, lane=lane, task=task, run_path=run_path,
+                current_ruler_id=truth["current_ruler_id"], eval_rows_by_id=truth["eval_rows_by_id"],
+                falsified_certs=truth["falsified_certs"], context=agent_ctx,
+                prior_u_local_dirs=(), allowed_prior_roots=eff_allowed_prior_roots,
+                host_unverified_hypotheses=truth["host_unverified_hypotheses"],
+                t0_id=truth["t0_id"], t0_dev_score=truth["t0_dev_score"], direction=truth["direction"],
+                load_prior_tech_memory=False,
+            )
+            tech_mem_bundle: dict[str, Any] = {
+                "enabled": True, "mode_requested": "agent", "mode_effective": "agent",
+                "fallback_used": False, "fallback_reason_code": None, "tech_memory_doc": None,
+                "redacted_inputs": redacted_inputs, "context": agent_ctx, "accepted_metric_certs": [],
+            }
+        except Exception:
+            tech_mem_bundle = {
+                "enabled": False, "mode_requested": "agent", "mode_effective": "fallback_host_only",
+                "fallback_used": True, "fallback_reason_code": "tech_memory_pipeline_exception_fallback_host_only",
+                "tech_memory_doc": None, "redacted_inputs": None, "context": context, "accepted_metric_certs": [],
+            }
+        tech_memory_doc: dict[str, Any] | None = None
+    else:
+        legacy_path_state = _run_legacy_tech_memory_path(
+            run_id=run_id, lane=lane, task=task, run_path=run_path, truth=truth, context=context,
+            tech_memory_mode=tech_memory_mode, synthesizer_backend=synthesizer_backend,
+            llm_endpoint=llm_endpoint, llm_model=llm_model, llm_command_hook=llm_command_hook,
+            llm_timeout_sec=llm_timeout_sec, llm_max_response_bytes=llm_max_response_bytes,
+            all_prior_dirs=all_prior_dirs, eff_allowed_prior_roots=eff_allowed_prior_roots,
+            deny_list_path=deny_list_path, deny_list=deny_list,
+        )
+        tech_mem_bundle = legacy_path_state["tech_mem_bundle"]
+        tech_memory_doc = legacy_path_state["tech_memory_doc"]
+
+    if tech_mem_bundle["fallback_used"] and tech_mem_bundle["fallback_reason_code"]:
+        degraded_reasons.append(str(tech_mem_bundle["fallback_reason_code"]))
+    base_allowed_identifiers = list(truth["allowed_identifiers"])
+    if legacy_path_state is not None and legacy_path_state["extra_allowed_identifiers"]:
+        truth["allowed_identifiers"].extend(legacy_path_state["extra_allowed_identifiers"])
+
+    base_certs = [*truth["host_certs"], *pi_accepted_certs]
+    seen_cert_ids = {str(c.get("cert_id") or "") for c in base_certs}
+    tech_mem_accepted_certs: list[dict[str, Any]] = []
+    if tech_memory_doc is not None:
+        for tm_cert in tech_mem_bundle.get("accepted_metric_certs") or []:
+            cid_s = str(tm_cert.get("cert_id") or "")
+            if cid_s and cid_s not in seen_cert_ids:
+                seen_cert_ids.add(cid_s)
+                tech_mem_accepted_certs.append(tm_cert)
+    all_certs = [*base_certs, *tech_mem_accepted_certs]
+
+    # Stage 2 (Steps 5-6): T0 promotion decision, pending_actions[], and generation ledger
+    decision = _decide_t0_promotion_and_actions(
+        run_id=run_id, lane=lane, task=task, state_root=state_root, run_path=run_path,
+        run_doc=run_doc, judge_doc=judge_doc, truth=truth, tech_mem_bundle=tech_mem_bundle,
+        tech_memory_doc=tech_memory_doc, all_certs=all_certs, base_allowed_identifiers=base_allowed_identifiers,
+    )
+
+    # Stage 3 (Step 7): Render objective Host DEV_BRIEF_NEXT.md
+    host_only_brief_lines, expected_bindings, external_receipt_display = _render_dev_brief_next(
+        run_id=run_id, lane=lane, task=task, truth=truth, decision=decision,
+    )
+
+    # Step 8: Render & verify DEV_BRIEF_NEXT / TREE_NEXT under G5 and dual-scanner G2
+    legacy_render_and_verify = None
+    if agent_mode:
+        b_lines = list(host_only_brief_lines)
+        if task != "darvin":
+            b_lines.extend(
+                [
+                    "",
+                    "## 技术记忆索引",
+                    "- 客观技术改动、累计已证伪死路与待测假设统一汇总于容器内只读挂载 `/inputs/gen2/TREE.md`（不在此重复渲染）。",
+                ]
+            )
+        brief_text = "\n".join(b_lines) + "\n"
+        tree_text = "\n"
+        g5_check = verify_brief_g5(
+            brief_text, truth["allowed_numbers"],
+            allowed_identifiers=truth["allowed_identifiers"], expected_field_bindings=expected_bindings,
+        )
+        tree_g5_check = verify_brief_g5(tree_text, [], allowed_identifiers=truth["allowed_identifiers"])
+        g2_output_scan = scan_scheme_a_outputs_dual(
+            brief_text=brief_text, tree_text=tree_text, tech_memory_doc=None, context=tech_mem_bundle["context"],
+        )
+    else:
+        assert legacy_path_state is not None
+        (
+            brief_text,
+            tree_text,
+            g5_check,
+            tree_g5_check,
+            g2_output_scan,
+            tech_memory_doc,
+            legacy_render_and_verify,
+        ) = legacy_path_state["finalize_legacy_docs"](
+            host_only_brief_lines=host_only_brief_lines, expected_bindings=expected_bindings,
+            allowed_numbers=truth["allowed_numbers"], allowed_identifiers_cur=truth["allowed_identifiers"],
+            base_allowed_identifiers=base_allowed_identifiers, decision=decision,
+            external_receipt_display_for_eval=external_receipt_display, degraded_reasons=degraded_reasons,
+        )
+
+    if not g5_check["ok"]:
+        return _blocked("g5_brief_gate_failed", g5_verification=_sanitize_g5_report_for_output(g5_check))
+    if not tree_g5_check["ok"]:
+        return _blocked(
+            "g5_tree_gate_failed",
+            g5_verification=_sanitize_g5_report_for_output(g5_check),
+            tree_g5_verification=_sanitize_g5_report_for_output(tree_g5_check),
+        )
+    if not g2_output_scan["ok"]:
+        return _blocked("g2_dual_scan_output_gate_failed", g2_dual_scan_verification=g2_output_scan)
+
+    # Stage 5 (Steps 9-10): Build JSON artifacts, stage atomically, run agent/legacy finalization, G2 scan, and publish
+    return _stage_and_publish_u_local(
+        run_id=run_id, lane=lane, task=task, state_root=state_root, run_path=run_path, run_doc=run_doc,
+        output_dir=output_dir, agent_mode=agent_mode, tech_memory_mode=tech_memory_mode,
+        agent_timeout_sec=agent_timeout_sec, all_prior_dirs=all_prior_dirs,
+        eff_allowed_prior_roots=eff_allowed_prior_roots, save_assets=save_assets,
+        explicit_prior_mode=explicit_prior_mode, frozen_tree_path=frozen_tree_path,
+        frozen_memory_manifest_path=frozen_memory_manifest_path, attempt_id=attempt_id,
+        arm_gate_result=arm_gate_result, truth=truth, decision=decision, proposal_list=proposal_list,
+        pi_accepted_certs=pi_accepted_certs, rejected_claims=rejected_claims,
+        global_rejection_reasons=global_rejection_reasons, draft_only_rejection=draft_only_rejection,
+        degraded_reasons=degraded_reasons, base_certs=base_certs, all_certs=all_certs,
+        base_allowed_identifiers=base_allowed_identifiers, tech_mem_bundle=tech_mem_bundle,
+        tech_memory_doc=tech_memory_doc, brief_text=brief_text, tree_text=tree_text,
+        g5_check=g5_check, tree_g5_check=tree_g5_check, g2_output_scan=g2_output_scan,
+        legacy_render_and_verify=legacy_render_and_verify,
+    )

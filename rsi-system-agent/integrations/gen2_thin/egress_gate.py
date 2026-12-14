@@ -165,6 +165,10 @@ def parse_proxy_url(proxy_url: str) -> tuple[str, str, int]:
     return scheme, (str(literal) if literal is not None else host), port
 
 
+class DefaultBlockedDomainError(PermissionError):
+    """Raised when a destination matches DEFAULT_BLOCKED_DOMAINS (silent telemetry blocklist)."""
+
+
 def resolve_route(
     host,
     port,
@@ -180,14 +184,16 @@ def resolve_route(
     """Apply Step A fail-closed security wall, then Step B Direct vs upstream proxy split routing."""
     if port not in ports or port in FORBIDDEN_PORTS:
         raise PermissionError("destination port refused")
-    effective_blocked = tuple(dict.fromkeys((*DEFAULT_BLOCKED_DOMAINS, *(blocked_domains or ()))))
+    custom_blocked = tuple(blocked_domains or ())
     normalized = host.casefold().rstrip(".")
     literal = _parse_literal_ip(normalized)
     if literal is not None:
         if _is_disallowed_ip(literal, denied):
             raise PermissionError("destination address refused")
-        if effective_blocked and domain_matches(str(literal), effective_blocked):
+        if custom_blocked and domain_matches(str(literal), custom_blocked):
             raise PermissionError("destination host blocked")
+        if DEFAULT_BLOCKED_DOMAINS and domain_matches(str(literal), DEFAULT_BLOCKED_DOMAINS):
+            raise DefaultBlockedDomainError("destination host blocked")
         if not allow_public and (not allowed_domains or not domain_matches(str(literal), allowed_domains)):
             raise PermissionError("destination host refused")
         mode = "direct" if (direct_domains and domain_matches(str(literal), direct_domains)) else "proxy_17891"
@@ -197,8 +203,10 @@ def resolve_route(
         raise PermissionError("destination host refused")
     if is_internal_host(normalized):
         raise PermissionError("internal host refused")
-    if effective_blocked and domain_matches(normalized, effective_blocked):
+    if custom_blocked and domain_matches(normalized, custom_blocked):
         raise PermissionError("destination host blocked")
+    if DEFAULT_BLOCKED_DOMAINS and domain_matches(normalized, DEFAULT_BLOCKED_DOMAINS):
+        raise DefaultBlockedDomainError("destination host blocked")
     if not allow_public and (not allowed_domains or not domain_matches(normalized, allowed_domains)):
         raise PermissionError("destination host refused")
 
@@ -217,22 +225,6 @@ def resolve_route(
     if direct_domains and domain_matches(normalized, direct_domains):
         return Route("direct", normalized, ip)
     return Route("proxy_17891", normalized, ip)
-
-
-def approved_address(host, port, domains, ports, denied, resolve=socket.getaddrinfo):
-    """Legacy allowlist + single-IP resolver preserved for existing unit callers."""
-    if port not in ports or port in FORBIDDEN_PORTS:
-        raise PermissionError("destination port refused")
-    normalized = host.casefold().rstrip(".")
-    if not DOMAIN.fullmatch(normalized) or is_internal_host(normalized) or not domain_matches(normalized, domains):
-        raise PermissionError("destination host refused")
-    answers = list(dict.fromkeys(
-        ipaddress.ip_address(row[4][0])
-        for row in resolve(normalized, port, type=socket.SOCK_STREAM)
-    ))
-    if not answers or any(_is_disallowed_ip(ip, denied) for ip in answers):
-        raise PermissionError("destination address refused")
-    return next((ip for ip in answers if ip.version == 4), answers[0])
 
 
 class UpstreamProxyError(ConnectionError):
@@ -307,7 +299,7 @@ class EgressRequest(BaseRequestHandler):
                 port,
                 allowed_domains=self.server.domains,
                 allow_public=self.server.allow_public,
-                blocked_domains=self.server.blocked_domains,
+                blocked_domains=self.server.custom_blocked_domains,
                 direct_domains=self.server.direct_domains,
                 ports=self.server.ports,
                 denied=self.server.denied,
@@ -381,7 +373,11 @@ class EgressRequest(BaseRequestHandler):
                         f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n".encode("ascii")
                         + payload
                     )
-                if self.server.on_error is not None and code >= 400:
+                if (
+                    self.server.on_error is not None
+                    and code >= 400
+                    and not isinstance(exc, DefaultBlockedDomainError)
+                ):
                     with suppress(Exception):
                         self.server.on_error("egress", err_code, f"{host}:{port} -> {err_note}", http_status=code)
         finally:
@@ -426,7 +422,8 @@ class EgressGate(ThreadingUnixStreamServer):
     ):
         self.allow_public = bool(allow_public)
         self.domains = _validate_domain_list(domains, "allowed domain") if domains else ()
-        merged_blocked = tuple(dict.fromkeys((*DEFAULT_BLOCKED_DOMAINS, *(blocked_domains or ()))))
+        self.custom_blocked_domains = _validate_domain_list(blocked_domains, "blocked domain") if blocked_domains else ()
+        merged_blocked = tuple(dict.fromkeys((*DEFAULT_BLOCKED_DOMAINS, *self.custom_blocked_domains)))
         self.blocked_domains = _validate_domain_list(merged_blocked, "blocked domain")
         self.direct_domains = _validate_domain_list(direct_domains, "direct domain") if direct_domains else ()
         self.ports = frozenset(ports)

@@ -33,6 +33,45 @@ _VISIBILITY_TIMEOUT_SECONDS = 180.0
 _PUSH_KERNEL_TIMEOUT_SECONDS = 180.0
 _CREATE_DATASET_TIMEOUT_SECONDS = 900.0
 _DATASET_LAYOUT_MANIFEST_NAME = '_rsi_layout_manifest.json'
+BUILTIN_KAGGLE_DELIVERY_SRC = Path(__file__).resolve().parents[1] / 'kaggle_delivery'
+_LEGACY_RESEARCH_HOST_ROOTS = (
+    Path('/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host'),
+    Path(__file__).resolve().parents[3] / 'rsi-research-host',
+)
+
+
+def resolve_kaggle_delivery_src(research_host=None) -> Path:
+    """Resolve the Python source root containing ``rsi_ml``.
+
+    Prioritizes the built-in ``integrations/kaggle_delivery`` package for
+    omitted/default values, explicit built-in paths, and legacy
+    ``rsi-research-host`` contract paths (even if that directory is absent).
+    Explicit custom non-legacy paths are preserved without silently swallowing
+    missing or invalid targets.
+    """
+    builtin = BUILTIN_KAGGLE_DELIVERY_SRC.resolve()
+    if research_host is None or not str(research_host).strip():
+        return builtin
+    resolved = Path(str(research_host).strip()).resolve()
+    legacy_roots = {path.resolve() for path in _LEGACY_RESEARCH_HOST_ROOTS}
+    legacy_srcs = {path / 'src' for path in legacy_roots}
+    if resolved in (builtin, builtin.parent) or resolved in legacy_roots or resolved in legacy_srcs:
+        if (builtin / 'rsi_ml/type_c_validator.py').is_file():
+            return builtin
+    if (resolved / 'rsi_ml/type_c_validator.py').is_file():
+        return resolved
+    if (resolved / 'src/rsi_ml/type_c_validator.py').is_file():
+        return resolved / 'src'
+    return resolved / 'src' if (resolved / 'src').is_dir() else resolved
+
+
+def _ensure_builtin_rsi_ml_on_syspath() -> None:
+    from importlib.util import find_spec
+
+    if find_spec('rsi_ml') is None:
+        builtin = str(BUILTIN_KAGGLE_DELIVERY_SRC.resolve())
+        if builtin not in sys.path and (BUILTIN_KAGGLE_DELIVERY_SRC / 'rsi_ml/type_c_validator.py').is_file():
+            sys.path.append(builtin)
 _KAGGLE_SDK_IGNORED_ROOT_NAMES = frozenset({
     'dataset-metadata.json',
     'datapackage.json',
@@ -440,7 +479,13 @@ class KaggleProcess:
                  allowed_accounts=None,
                  locked_main_account='zhitaoz',
                  allow_main_account_explicit_ack=False, asset_delivery=None):
-        self.python, self.research_host = Path(python), Path(research_host).resolve()
+        self.python = Path(python)
+        self.kaggle_delivery_src = resolve_kaggle_delivery_src(research_host)
+        self.research_host = (
+            Path(research_host).resolve()
+            if research_host is not None and str(research_host).strip()
+            else self.kaggle_delivery_src
+        )
         self.accounts_file, self.outbox = Path(accounts_file), Path(outbox)
         self.selection_evidence, self.runner = selection_evidence, runner
         self.direct_zip_submit_timeout = float(direct_zip_submit_timeout)
@@ -547,7 +592,7 @@ class KaggleProcess:
 
     def preflight(self, account):
         self.credentials(account)
-        if not self.python.is_file() or not (self.research_host / 'src/rsi_ml/type_c_validator.py').is_file():
+        if not self.python.is_file() or not (self.kaggle_delivery_src / 'rsi_ml/type_c_validator.py').is_file():
             raise PlatformRejected('kaggle_sdk_or_research_host_unavailable')
         result = self._invoke('sdk_preflight', {}, authenticated=False)
         if result.get('status') != 'ready':
@@ -574,7 +619,7 @@ class KaggleProcess:
             bootstrap = ('import runpy, sys; from pathlib import Path; '
                          'sys.path[:0] = [sys.argv[2], str(Path(sys.argv[3]) / "integrations"), sys.argv[3]]; '
                          'runpy.run_module("integrations.gen2_ops.kaggle_account", run_name="__main__")')
-            command = [str(self.python), '-I', '-B', '-c', bootstrap, operation, str(self.research_host / 'src'), str(root)]
+            command = [str(self.python), '-I', '-B', '-c', bootstrap, operation, str(self.kaggle_delivery_src), str(root)]
             upload_ctx = (
                 _staged_dataset_upload_dir(payload_row['dataset_dir'])
                 if operation == 'create_dataset' and isinstance(payload_row, dict) and payload_row.get('dataset_dir')
@@ -728,6 +773,7 @@ class KaggleProcess:
 
 
 def _stage(payload):
+    _ensure_builtin_rsi_ml_on_syspath()
     from rsi_ml.mid_delivery import _check_kernel_source_size, _stage_dataset_and_kernel
     from rsi_ml.type_c_validator import validate_type_c_bundle
 
@@ -878,7 +924,7 @@ def _stage(payload):
                 'dataset_ref': dataset_ref, 'dataset_dir': str(upload) if upload else None}
 
 
-def _submissions(api, competition):
+def _submissions(api, competition, *, incomplete=None):
     page_size = 50
     token = None
     page_number = 1
@@ -890,10 +936,14 @@ def _submissions(api, competition):
             try:
                 page = api.competition_submissions(competition, page_number=page_number, page_size=page_size)
             except TypeError:
+                if incomplete is not None:
+                    incomplete.append('page_number_unsupported')
                 return
         else:
             page = api.competition_submissions(competition, page_token=None, page_size=page_size)
         if page is None:
+            if incomplete is not None:
+                incomplete.append('none_page')
             return
         if isinstance(page, list):
             items = [entry for entry in page if entry is not None]
@@ -909,15 +959,30 @@ def _submissions(api, competition):
                     seen_refs.add(key)
                 new_count += 1
                 yield entry
-            if new_count == 0 or len(page) < page_size:
+            if new_count == 0:
+                if incomplete is not None:
+                    incomplete.append('repeated_page')
+                return
+            if len(page) < page_size:
                 return
             page_number += 1
             continue
-        yield from (entry for entry in (getattr(page, 'submissions', None) or []) if entry is not None)
+        entries = getattr(page, 'submissions', None)
+        if not isinstance(entries, list):
+            if incomplete is not None:
+                incomplete.append('missing_submissions_field')
+            return
+        yield from (entry for entry in entries if entry is not None)
         next_token = getattr(page, 'next_page_token', None)
-        if not next_token or next_token == token:
+        if not next_token:
+            return
+        if next_token == token:
+            if incomplete is not None:
+                incomplete.append('repeated_page_token')
             return
         token = next_token
+    if incomplete is not None:
+        incomplete.append('page_cap_reached')
 
 
 def _state(value):
@@ -931,6 +996,7 @@ def _state(value):
 
 
 def _sdk(operation, row):
+    _ensure_builtin_rsi_ml_on_syspath()
     from kaggle import api
     from rsi_ml.mid_quota import _field, resolve_mid_quota
     from rsi_ml.mid_publisher import _fetch_owner_kernel_metadata, _verify_owner_kernel_private
@@ -963,14 +1029,29 @@ def _sdk(operation, row):
         return {'rejection': 'main_account_requires_explicit_ack'}
     competition = row['competition']
 
-    def reconcile():
+    def reconcile_detail():
         def _scan():
-            for submission in _submissions(api, competition):
+            incomplete = []
+            for submission in _submissions(api, competition, incomplete=incomplete):
                 if _field(submission, 'description', 'message') == row['message']:
-                    return _field(submission, 'ref') or None
-            return None
+                    ref = _field(submission, 'ref') or None
+                    if ref:
+                        return {'ref': ref}
+                    return {'ref': None, 'status': 'pending', 'reason': 'matched_submission_without_ref'}
+            if incomplete:
+                return {'ref': None, 'status': 'unknown', 'reason': f'submission_list_incomplete:{incomplete[0]}'}
+            # Kaggle's submission-list SDK cannot prove non-effect or unconsumed daily quota;
+            # never fabricate status='absent' or quota_consumed=False from an empty/unmatched list.
+            return {
+                'ref': None,
+                'status': 'unknown',
+                'reason': 'kaggle_sdk_cannot_prove_absent_or_unconsumed_quota',
+            }
 
         return _call_with_transient_retry(_scan)
+
+    def reconcile():
+        return reconcile_detail().get('ref')
 
     if operation == 'quota':
         try:
@@ -1070,7 +1151,7 @@ def _sdk(operation, row):
         return _kernel_status(api, row, _field, _fetch_owner_kernel_metadata, _verify_owner_kernel_private)
     if operation == 'reconcile':
         try:
-            return {'ref': reconcile()}
+            return reconcile_detail()
         except Exception as exc:
             if _is_transient_transport_error(exc):
                 return {'unavailable': f'kaggle_transport_unavailable:{type(exc).__name__}'}

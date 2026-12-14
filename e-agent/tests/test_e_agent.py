@@ -2104,3 +2104,104 @@ sys.exit(3)
     for blob in (cli_codex_err, codex_rec_text):
         for secret in ("codexpass321", "codexuser:codexpass321", "sk-codex-auto-secret-111"):
             assert secret not in blob
+
+
+@pytest.mark.parametrize(
+    "bad_budget",
+    [float("nan"), float("inf"), float("-inf"), 0, 0.0, -0.0, -1.5, True, False, "10.0"],
+)
+def test_item412_runner_rejects_non_finite_and_non_positive_budget_before_launch(
+    tmp_path: Path,
+    bad_budget: object,
+) -> None:
+    """Item #412: run_e_agent_session and consume_alerts reject NaN/Inf/0/negative/bool budgets upfront."""
+    marker = tmp_path / "should_never_run.marker"
+    canary_cmd = _write_stub_agent(
+        tmp_path / "stub_canary.py",
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
+    )
+
+    for mode in ("init", "bootstrap"):
+        out_dir = tmp_path / f"out_{mode}_never"
+        with pytest.raises(ValueError, match="max_budget_usd"):
+            run_e_agent_session(
+                mode=mode,
+                lane="kaggle",
+                task="budget_guard",
+                out_dir=out_dir,
+                max_budget_usd=bad_budget,  # type: ignore[arg-type]
+                agent_cmd=canary_cmd,
+            )
+        assert not out_dir.exists()
+        assert not marker.exists()
+
+    alerts_dir = tmp_path / "alerts_budget_guard"
+    alerts_dir.mkdir(exist_ok=True)
+    ws_root = tmp_path / "ws_budget_guard"
+    with pytest.raises(ValueError, match="max_budget_usd"):
+        consume_alerts(
+            alerts_dir=alerts_dir,
+            workspace_root=ws_root,
+            max_budget_usd=bad_budget,  # type: ignore[arg-type]
+            agent_cmd=canary_cmd,
+        )
+    assert not ws_root.exists()
+    assert not (alerts_dir / ".e_agent_consume.lock").exists()
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("raw_budget", ["nan", "NaN", "inf", "+inf", "-inf", "0", "-0.0", "-5", "-0.01"])
+@pytest.mark.parametrize("subcommand", ["init", "bootstrap", "consume-alerts"])
+def test_item412_cli_rejects_non_finite_and_non_positive_budget_upfront(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    subcommand: str,
+    raw_budget: str,
+) -> None:
+    """Item #412: CLI init/bootstrap/consume-alerts reject NaN/Inf/0/negative --max-budget-usd before launch."""
+    marker = tmp_path / "cli_should_never_run.marker"
+    canary_cmd = _write_stub_agent(
+        tmp_path / "stub_cli_canary.py",
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
+    )
+    budget_flag = f"--max-budget-usd={raw_budget}"
+
+    if subcommand in ("init", "bootstrap"):
+        out_dir = tmp_path / f"cli_out_{subcommand}"
+        argv = [
+            subcommand,
+            "--lane",
+            "kaggle",
+            "--task",
+            "cli_budget_guard",
+            "--out-dir",
+            str(out_dir),
+            budget_flag,
+            "--agent-cmd",
+            canary_cmd,
+        ]
+        target_absent = out_dir
+    else:
+        alerts_dir = tmp_path / "cli_alerts_budget_guard"
+        alerts_dir.mkdir(exist_ok=True)
+        ws_root = tmp_path / "cli_ws_budget_guard"
+        argv = [
+            "consume-alerts",
+            "--alerts-dir",
+            str(alerts_dir),
+            "--workspace-root",
+            str(ws_root),
+            budget_flag,
+            "--agent-cmd",
+            canary_cmd,
+        ]
+        target_absent = ws_root
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(argv)
+    assert exc_info.value.code == 2
+    stderr_out = capsys.readouterr().err
+    assert "max_budget_usd" in stderr_out
+    assert "finite" in stderr_out
+    assert not target_absent.exists()
+    assert not marker.exists()

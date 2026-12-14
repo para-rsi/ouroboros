@@ -8,7 +8,8 @@
 - [experiment-board](experiment-board/) 提供启动、预检与运行看板，监听 `127.0.0.1:24020`，由 `rsi-experiment-board.service` 提供服务。
 - [trajectory-ops](trajectory-ops/) 负责轨迹沉淀、U-Local 与 `trajectory-housekeeper.timer`。
 - [e-agent](e-agent/) 独立建尺、验证评测与交付契约。
-- [rsi-research-host](rsi-research-host/) 负责 Kaggle 评测与提交桥接。
+- [kaggle_delivery](rsi-system-agent/integrations/kaggle_delivery/) 内置 Kaggle 评测与提交交付核心（`rsi_ml`，替代已退役的 `rsi-research-host`）。
+- [u-rsi-agent](u-rsi-agent/) 负责跨题系统自演进诊断与 `guard.py` 安全门禁。
 
 保持工作区根目录干净，禁止散建脚本、平铺临时目录或复制整仓衍生赛题。仓内历史归 [`_archive_legacy/`](_archive_legacy/)。
 

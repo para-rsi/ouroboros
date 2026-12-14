@@ -41,7 +41,19 @@ from .runner import (
     ConcurrentConsumerError,
     consume_alerts,
     run_e_agent_session,
+    validate_max_budget_usd,
 )
+
+
+def _parse_max_budget_usd(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"max_budget_usd must be a finite number > 0, got {raw!r}") from exc
+    try:
+        return validate_max_budget_usd(val)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _print_json(payload: object) -> None:
@@ -351,7 +363,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--from-ruler-id", default="none", help="Baseline ruler ID (default: none).")
     p_init.add_argument("--run-id", default=None, help="Optional explicit e_run_id bound to this run.")
     p_init.add_argument("--timeout-sec", type=int, default=DEFAULT_TIMEOUT_SEC, help="Hard timeout in seconds.")
-    p_init.add_argument("--max-budget-usd", type=float, default=DEFAULT_MAX_BUDGET_USD, help="Budget cap USD.")
+    p_init.add_argument("--max-budget-usd", type=_parse_max_budget_usd, default=DEFAULT_MAX_BUDGET_USD, help="Budget cap USD.")
     p_init.add_argument(
         "--agent-cmd",
         default=None,
@@ -398,7 +410,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--ruler-id", default=None, help="Optional explicit candidate ruler ID to enforce.")
     p_boot.add_argument("--run-id", default=None, help="Optional explicit e_run_id bound to this run.")
     p_boot.add_argument("--timeout-sec", type=int, default=DEFAULT_TIMEOUT_SEC, help="Hard timeout in seconds.")
-    p_boot.add_argument("--max-budget-usd", type=float, default=DEFAULT_MAX_BUDGET_USD, help="Budget cap USD.")
+    p_boot.add_argument("--max-budget-usd", type=_parse_max_budget_usd, default=DEFAULT_MAX_BUDGET_USD, help="Budget cap USD.")
     p_boot.add_argument(
         "--agent-cmd",
         default=None,
@@ -442,7 +454,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_consume.add_argument("--cooldown-sec", type=int, default=DEFAULT_COOLDOWN_SEC, help="Per-(lane, task) cooldown.")
     p_consume.add_argument("--max-runs", type=int, default=1, help="Maximum alerts to process in one invocation.")
     p_consume.add_argument("--timeout-sec", type=int, default=DEFAULT_TIMEOUT_SEC, help="Hard timeout per run.")
-    p_consume.add_argument("--max-budget-usd", type=float, default=DEFAULT_MAX_BUDGET_USD, help="Budget cap per run.")
+    p_consume.add_argument("--max-budget-usd", type=_parse_max_budget_usd, default=DEFAULT_MAX_BUDGET_USD, help="Budget cap per run.")
     p_consume.add_argument("--read-only-path", action="append", default=[], help="Extra read-only path (repeatable).")
     p_consume.add_argument(
         "--protect-lock",

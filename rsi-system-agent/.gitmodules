@@ -1,0 +1,3 @@
+[submodule "rsi-skills"]
+	path = rsi-skills
+	url = https://github.com/para-rsi/rsi-skills.git

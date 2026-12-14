@@ -1,4 +1,4 @@
-"""Unit tests for Gen2 thin Traffic contract briefing, honest probe telemetry, and headless session lifecycle."""
+"""Unit tests for Gen2 thin contract briefing, honest probe telemetry, and headless session lifecycle."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from integrations.gen2_thin.platform import Submissions
 from integrations.gen2_thin.progress import ProgressTracker, _delivery_label, delivery_passed
 from integrations.gen2_thin.runner import Runner, select
 from integrations.gen2_thin.service import Host, HostSocket
-from integrations.gen2_thin.traffic import format_probe_delivery, task_briefing
 from integrations.gen2_thin.trajectory import assemble_trajectory
 
 
@@ -43,40 +42,33 @@ def _unix_http(sock_path: Path, method: str, target: str, body: dict | None = No
 
 
 # ==============================================================================
-# Fix 1: Traffic Task Contract & rsi CLI Briefing
+# Fix 1: Task Contract & rsi CLI Briefing
 # ==============================================================================
 
-def test_traffic_opening_includes_contract_metric_and_rsi_cli_reference(tmp_path):
-    case = tmp_path / "traffic-case"
-    case.mkdir()
-    (case / "CANDIDATE_CONTRACT.md").write_text(
-        "# IEEE TrafficFlowBench Contract\n`replay.py state --data /data --out /out/state.parquet`\n",
-        encoding="utf-8",
+def test_opening_includes_contract_metric_and_rsi_cli_reference(tmp_path):
+    rules = (
+        "## Task Briefing (Replay Mode)\n"
+        "- **Task Contract (read-only)**: `/inputs/CANDIDATE_CONTRACT.md`\n"
+        "- **Primary Metric (Ruler)**: `primary_score` (**maximize**).\n"
+        "- Writable candidate bundle: `/work/candidate/` (entry point `/work/candidate/predict.py`).\n"
     )
-    rules = task_briefing(case)
     prompt = opening(
         rules=rules,
         deadline=time.time() + 3000,
         has_tree=False,
         has_platform=False,
         artifact="candidate",
-        entry="replay.py",
+        entry="predict.py",
     )
     assert "/inputs/CANDIDATE_CONTRACT.md" in prompt
-    assert "S_state" in prompt
-    assert "2030-11-public-dev" in prompt
-    assert "deferred_to_post_run_seal" in prompt
+    assert "primary_score" in prompt
     assert "/work/candidate/" in prompt
-    assert "/development" in prompt
-    assert "/scratch" in prompt
-    assert "ml-py311-full" in prompt
     assert "rsi status" in prompt
-    assert "rsi eval submit --artifact candidate --entry replay.py" in prompt
+    assert "rsi eval submit --artifact candidate --entry predict.py" in prompt
     assert "rsi eval status <eval_id>" in prompt
     assert "rsi inbox" in prompt
     assert "rsi env freeze" in prompt
     assert "rsi finish" in prompt
-    assert "IEEE TrafficFlowBench Contract" in prompt
     assert "## 会话契约" in prompt
 
 
@@ -84,39 +76,29 @@ def test_traffic_opening_includes_contract_metric_and_rsi_cli_reference(tmp_path
 # Fix 2: Honest Factual Judge Delivery Telemetry (probe=OK, never delivery=FAIL)
 # ==============================================================================
 
-def test_traffic_delivery_probe_honest_pass_and_failure_reason(tmp_path):
-    passing = format_probe_delivery({
+def test_delivery_probe_honest_pass_and_failure_reason(tmp_path):
+    passing = {
         "probe_ok": True,
+        "delivery_probe_ok": True,
         "queue_prefix_invariant": True,
         "blackout_rows_checked": 6087,
-        "blackout_slots_checked": 5,
-        "queue_cells_checked": 1548,
-        "official_rows": 6980503,
-        "delivery_ready": False,
-    })
-    assert passing["probe_ok"] is True
-    assert passing["delivery_probe_ok"] is True
-    assert passing["official_5fold_delivery"] == "deferred_to_post_run_seal"
-    assert "delivery_ready" not in passing
-    assert "failure_reason" not in passing
-    assert "after session seals" in passing["delivery_note"]
+        "delivery_note": "Dev delivery probe PASSED; full delivery runs after session seals.",
+    }
     assert delivery_passed(passing) is True
     assert _delivery_label({"delivery": passing}) == "probe=OK"
 
-    failing = format_probe_delivery(
-        {"probe_ok": False, "queue_prefix_invariant": False, "blackout_rows_checked": 0},
-        failure_reason="Queue prefix invariance violated at /mnt/zt/local/gen2-traffic-frozen/secret/file.py",
-    )
-    assert failing["probe_ok"] is False
-    assert failing["delivery_probe_ok"] is False
-    assert failing["official_5fold_delivery"] == "blocked_by_probe_failure"
-    assert "Queue prefix invariance violated" in failing["failure_reason"]
-    assert "/mnt/zt/local/gen2-traffic-frozen" not in failing["failure_reason"]
-    assert "[host-private]" in failing["failure_reason"]
+    failing = {
+        "probe_ok": False,
+        "delivery_probe_ok": False,
+        "queue_prefix_invariant": False,
+        "blackout_rows_checked": 0,
+        "failure_reason": "Queue prefix invariance violated at [host-private]/secret/file.py",
+        "delivery_note": "Dev delivery probe FAILED: Queue prefix invariance violated",
+    }
     assert delivery_passed(failing) is False
     assert _delivery_label({"delivery": failing}) == "probe=FAIL"
 
-    # ProgressTracker logs probe=OK (never delivery=FAIL) for passing Traffic dev probes
+    # ProgressTracker logs probe=OK (never delivery=FAIL) for passing dev probes
     # and logs probe=FAIL + reason=... for failing probes.
     run_dir = tmp_path / "run"
     private = tmp_path / "private"
@@ -163,14 +145,14 @@ def test_traffic_delivery_probe_honest_pass_and_failure_reason(tmp_path):
         ]),
         public_scores=lambda: {},
     )
-    seal = select(host_view, {"id": "t0", "identity": {"sha256": "t0"}}, "traffic")
+    seal = select(host_view, {"id": "t0", "identity": {"sha256": "t0"}}, "kaggle")
     assert seal["refs"] == ["e-pass1234567890"]
 
     # TRAJECTORY.md renders probe=OK and probe=FAIL cleanly, and eval-ledger.jsonl preserves telemetry
     write_object(private / "RUN.json", {"run_id": "run", "host": "gpu52", "phase": "sealed", "direction": 1})
     write_object(private / "host/eval/e-pass1234567890.json", rows[0])
     write_object(private / "host/eval/e-fail1234567890.json", rows[1])
-    assemble_trajectory(run_dir, private, research_stop="agent_finished", task="traffic")
+    assemble_trajectory(run_dir, private, research_stop="agent_finished", task="kaggle")
     traj_md = (run_dir / "trajectory/TRAJECTORY.md").read_text(encoding="utf-8")
     assert "`probe=OK`" in traj_md
     assert "`probe=FAIL`" in traj_md
@@ -323,7 +305,7 @@ def _make_runner_env(tmp_path: Path, turns: list[dict], *, remaining_sec: float 
                 "state": "scored",
                 "dev_score": 0.9312,
                 "proxy_score": None,
-                "delivery": format_probe_delivery({"probe_ok": True, "queue_prefix_invariant": True, "blackout_rows_checked": 10}),
+                "delivery": {"probe_ok": True, "delivery_probe_ok": True, "delivery_ready": True},
                 "identity": {"sha256": "sha1"},
             }
         ],
@@ -351,7 +333,7 @@ def _make_runner_env(tmp_path: Path, turns: list[dict], *, remaining_sec: float 
     pi = Pi("gpt-6-luna", "openai-responses", 200000, 16000, False)
     args = SimpleNamespace(gpu=False, owner_pid=12345, gpu_index=None, gpu_indices=None, gpus=1,
                            limits=None, crash_limit=2, final_slots=1)
-    runner = Runner(host, docker, "traffic", pi, tmp_path / "socks", lambda: True, args, {})
+    runner = Runner(host, docker, "kaggle", pi, tmp_path / "socks", lambda: True, args, {})
     return runner, host, docker, run_dir, private, session_id, t0
 
 

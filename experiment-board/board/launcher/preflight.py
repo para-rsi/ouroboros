@@ -7,18 +7,46 @@ import json
 import os
 import re
 from board.launcher import astra63
+from board.quota import (
+    DEFAULT_MONTHLY_DAILY_PACING_ENABLED,
+    DEFAULT_MONTHLY_DAILY_PACING_MULTIPLIER,
+    DEFAULT_MONTHLY_SPRINT_DAYS,
+    DEFAULT_PERSONAL_RESERVE_CREDITS,
+    DEFAULT_QUOTA_CACHE_TTL_SEC,
+    MAX_PERSONAL_RESERVE_CREDITS,
+    POOL_LABELS,
+    POOL_PERSONAL,
+    POOL_RSI_API,
+    POOL_SUBSCRIPTION,
+    ROUTE_MODE_LABELS,
+    ROUTE_PERSONAL_ONLY,
+    ROUTE_PERSONAL_THEN_RSI,
+    ROUTE_PERSONAL_THEN_SUBSCRIPTION,
+    ROUTE_RSI_ONLY,
+    ROUTE_SUBSCRIPTION_ONLY,
+    allowed_route_modes,
+    canonical_model_id,
+    reject_agy_identifier,
+    resolve_route_legs,
+)
 import shlex
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from board.launcher.host import LauncherHostMixin, _host_pf_error
+from board.launcher.host import LauncherHostMixin, _host_pf_error, _script_supports_pool_routing
 from board.launcher.hooks import populate_resume_original_tree_path, resolve_kaggle_tree_for_preflight
+from board.launcher.memory import (
+    attach_memory_context_to_profile,
+    extract_frozen_memory_context_locks,
+    prepare_preflight_memory_context,
+)
 from board.launcher.schema import (
     _ACTIVE_PHASES,
     _ALLOWED_PREFLIGHT_KEYS,
     _CARRYOVER_MOUNT_TOKENS,
+    _DARVIN_JUDGE_PRESET_SPECS,
     _DEFAULT_NO_PROXY,
     _DEFAULT_PROXY_URL,
     _DR_PROVIDER_ALIASES,
@@ -27,6 +55,7 @@ from board.launcher.schema import (
     _PARAM_BY_KEY,
     _PARAM_SCHEMA_LIST,
     _PLAN_TTL_SECONDS,
+    _PRIVATE_PROFILE_KEYS,
     _PROFILE_SCHEMA_VERSION,
     _compute_inactive_param_keys,
     _contract_forbids_platform_submission,
@@ -35,6 +64,7 @@ from board.launcher.schema import (
     _redact_secrets,
     _resolve_task_timeouts,
     _stop_semantics_for_line,
+    _strip_private_profile_keys,
     _borrow_default_min_free_gib,
     _build_borrow_gpu_checks,
     _check_darvin_judge_preset,
@@ -55,6 +85,167 @@ from board.launcher.store import (
 
 def _add_check(checks: List[Dict[str, Any]], cid: str, label: str, status: str, detail: str) -> None:
     checks.append({"id": cid, "label": label, "status": status, "detail": detail})
+
+
+def _resolve_pool_routing_plan(
+    *,
+    line: str,
+    resolved: Dict[str, Any],
+    explicit_keys: Sequence[str] = (),
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[str]]:
+    """Validate and resolve unified 3-pool routing for preflight preview, profile JSON, and fail-closed checks."""
+    explicit_set = set(explicit_keys or ())
+    errors: List[str] = []
+
+    for key in ("model", "subagent_model", "judge_preset", "subagent_route_mode", "judge_route_mode", "alt_worker_model"):
+        val = resolved.get(key)
+        if val:
+            try:
+                reject_agy_identifier(str(val), key)
+            except ValueError as exc:
+                errors.append(str(exc))
+
+    raw_reserve = resolved.get("personal_reserve_credits")
+    try:
+        reserve = int(raw_reserve) if raw_reserve is not None else DEFAULT_PERSONAL_RESERVE_CREDITS
+    except (TypeError, ValueError):
+        reserve = DEFAULT_PERSONAL_RESERVE_CREDITS
+        errors.append(f"invalid_personal_reserve_credits: {raw_reserve!r}")
+    if reserve < 0 or reserve > MAX_PERSONAL_RESERVE_CREDITS:
+        errors.append(
+            f"personal_reserve_credits_out_of_range: 需在 0..{MAX_PERSONAL_RESERVE_CREDITS} 之间（当前 {reserve}）"
+        )
+
+    roles_profile: Dict[str, Any] = {}
+    summary_rows: List[Dict[str, Any]] = []
+
+    def _add_role(role: str, label: str, raw_model: str, route_mode: str, *, strict_mode: bool = True) -> None:
+        if not raw_model:
+            return
+        try:
+            canon = canonical_model_id(raw_model)
+        except ValueError as exc:
+            errors.append(str(exc))
+            return
+        eff_mode = route_mode
+        if not strict_mode:
+            allowed = allowed_route_modes(role, canon)
+            if allowed and eff_mode not in allowed:
+                eff_mode = allowed[0]
+        try:
+            legs = resolve_route_legs(role, canon, eff_mode)
+        except ValueError as exc:
+            errors.append(str(exc))
+            return
+        roles_profile[role] = {
+            "model": canon,
+            "route_mode": eff_mode,
+        }
+        summary_rows.append({
+            "role": role,
+            "role_label": label,
+            "model": canon,
+            "route_mode": eff_mode,
+            "route_mode_label": ROUTE_MODE_LABELS.get(eff_mode, eff_mode),
+            "legs": [
+                {
+                    "pool": leg["pool"],
+                    "pool_label": POOL_LABELS.get(leg["pool"], leg["pool"]),
+                    "upstream_model": leg["upstream_model"],
+                }
+                for leg in legs
+            ],
+        })
+
+    auth_mode = str(resolved.get("auth_mode") or "gateway")
+    dir_model = str(resolved.get("model") or "gpt-6.2-astra")
+    has_director_fallback_gw = (
+        auth_mode == "subscription"
+        and str(resolved.get("quota_policy") or "").strip() == "fallback_gateway"
+        and str(resolved.get("gateway_profile") or "").strip() not in ("", "none")
+    )
+    if has_director_fallback_gw:
+        try:
+            canon_dir = canonical_model_id(dir_model)
+        except ValueError as exc:
+            errors.append(str(exc))
+            canon_dir = dir_model
+        summary_rows.append({
+            "role": "director",
+            "role_label": "主控 Director",
+            "model": canon_dir,
+            "route_mode": "subscription_fallback_gateway",
+            "route_mode_label": "Codex 订阅池 → 备用网关 (fallback_gateway)",
+            "legs": [
+                {
+                    "pool": "subscription",
+                    "pool_label": POOL_LABELS.get("subscription", "subscription"),
+                    "upstream_model": canon_dir,
+                },
+                {
+                    "pool": "rsi_api",
+                    "pool_label": f"{POOL_LABELS.get('rsi_api', 'rsi_api')} (fallback)",
+                    "upstream_model": canon_dir,
+                },
+            ],
+        })
+        dir_mode = ROUTE_SUBSCRIPTION_ONLY
+    else:
+        dir_mode = ROUTE_SUBSCRIPTION_ONLY if auth_mode == "subscription" else ROUTE_RSI_ONLY
+        _add_role("director", "主控 Director", dir_model, dir_mode, strict_mode=False)
+
+    if resolved.get("subagent_enabled") and str(resolved.get("subagent_model") or "").strip():
+        sub_model = str(resolved.get("subagent_model")).strip()
+        sub_mode = str(resolved.get("subagent_route_mode") or "").strip()
+        if not sub_mode:
+            sub_up = str(resolved.get("subagent_upstream") or "gateway")
+            if sub_up == "subscription":
+                sub_mode = ROUTE_SUBSCRIPTION_ONLY
+            elif sub_up == "inherit":
+                sub_mode = dir_mode
+            else:
+                sub_mode = ROUTE_PERSONAL_THEN_RSI
+        _add_role(
+            "subagent",
+            "异步副手 Subagent",
+            sub_model,
+            sub_mode,
+            strict_mode=("subagent_route_mode" in explicit_set),
+        )
+
+    if line == "darvin" and ("judge_preset" in resolved or "judge_route_mode" in resolved):
+        jp_id = str(resolved.get("judge_preset") or "phanthy_gpt62_sol").strip()
+        jp_spec = _DARVIN_JUDGE_PRESET_SPECS.get(jp_id)
+        j_model = (jp_spec["model"] if jp_spec else "gpt-6.2-sol")
+        j_mode = str(resolved.get("judge_route_mode") or "").strip()
+        if "judge_route_mode" not in explicit_set:
+            if jp_id == "phanthy_sonnet55":
+                j_mode = ROUTE_PERSONAL_ONLY
+            elif jp_id.startswith("gpu03_"):
+                j_mode = ROUTE_RSI_ONLY
+            elif not j_mode:
+                j_mode = ROUTE_PERSONAL_THEN_RSI
+        _add_role(
+            "visual_judge",
+            "视觉裁判 Visual Judge",
+            j_model,
+            j_mode or ROUTE_PERSONAL_THEN_RSI,
+            strict_mode=("judge_route_mode" in explicit_set),
+        )
+
+    if resolved.get("alt_worker_enabled"):
+        aw_model = str(resolved.get("alt_worker_model") or "claude-opus-5-5").strip()
+        _add_role("alt_worker", "异构智囊 Alt-Worker", aw_model, ROUTE_PERSONAL_ONLY, strict_mode=False)
+
+    pool_routing_block: Dict[str, Any] = {
+        "personal_reserve_credits": reserve,
+        "quota_cache_ttl_sec": DEFAULT_QUOTA_CACHE_TTL_SEC,
+        "monthly_daily_pacing_enabled": DEFAULT_MONTHLY_DAILY_PACING_ENABLED,
+        "monthly_daily_pacing_multiplier": DEFAULT_MONTHLY_DAILY_PACING_MULTIPLIER,
+        "monthly_sprint_days": DEFAULT_MONTHLY_SPRINT_DAYS,
+        "roles": roles_profile,
+    }
+    return pool_routing_block, summary_rows, errors
 
 
 class LauncherPreflightMixin(LauncherHostMixin):
@@ -288,6 +479,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
             for source, key in (("auto_u_local", "post_run_auto_u_local"), ("notify_on_complete", "post_run_notify")):
                 if source in post:
                     locks[key] = bool(post[source])
+        locks.update(extract_frozen_memory_context_locks(lp, orig_profile, resume_target))
         alt_lp = lp.get("alt_worker") if isinstance(lp.get("alt_worker"), dict) else None
         if alt_lp is not None:
             locks["alt_worker_enabled"] = bool(alt_lp.get("enabled", False))
@@ -362,9 +554,11 @@ class LauncherPreflightMixin(LauncherHostMixin):
         supported = set(target["supported_params"])
         visible_set = set(visible_raw) if isinstance(visible_raw, list) else set(supported)
 
-        # Reject unknown keys AND target-unsupported keys strictly!
+        # Reject unknown keys, client-supplied private execution keys, AND target-unsupported keys strictly!
         for bag in (raw_values, raw_overrides):
             for k in bag.keys():
+                if k in _PRIVATE_PROFILE_KEYS or k == "launch_profile":
+                    return None, f"forbidden_private_key:{k}", 400
                 if k not in _PARAM_BY_KEY:
                     return None, f"unknown_param:{k}", 400
                 if k in ("gpu_borrow_mode", "gpu_borrow_allow_idle_serving", "gpu_borrow_max_concurrent_jobs") and not caps.get("supports_dynamic_gpu_borrow", False):
@@ -582,6 +776,10 @@ class LauncherPreflightMixin(LauncherHostMixin):
             if "tree_writeback_enabled" in explicit_keys:
                 return None, "tree_publication_requires_auto_u_local: 发布本轮经验树需要开启完赛复盘", 400
             resolved_map["tree_writeback_enabled"] = False
+        if start_mode != "resume" and resolved_map.get("post_run_save_assets") and not resolved_map.get("post_run_auto_u_local"):
+            if "post_run_save_assets" in explicit_keys:
+                return None, "save_assets_requires_auto_u_local: 保存可复用资产索引需要开启完赛复盘", 400
+            resolved_map["post_run_save_assets"] = False
 
         if line == "kaggle" and start_mode == "resume" and resume_target:
             ruler_error = self._prepare_kaggle_snapshot_resume(str(target["python_path"]), resume_target)
@@ -674,7 +872,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 kt_res["fingerprinted_paths"].append(brief_obj["config_file"])
             eff_kaggle_contract = {"task_name": eff_task_name, "contract_p": ec_p, "plat_p": ep_p, "rules_p": er_p, "contract_doc": ec_doc, "plat_doc": ep_doc, "tree_res": kt_res}
             sp_online_tools = [
-                str(x) for x in (ec_doc.get("online_tools") if ec_doc else (startpoint.get("online_tools") or ()))
+                str(x) for x in ((ec_doc.get("online_tools") if ec_doc else startpoint.get("online_tools")) or ())
                 if isinstance(x, str)
             ]
             if "web_search" not in sp_online_tools:
@@ -761,6 +959,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 short_slug = "quantum"
             elif "enveda" in slug_low:
                 short_slug = "enveda"
+            elif "rogii" in slug_low:
+                short_slug = "rogii2"
             else:
                 short_slug = re.sub(r"[^a-z0-9]+", "-", slug_low).strip("-")[:24] or "kaggle"
         else:
@@ -838,11 +1038,69 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 _add_check(checks, "gateway_profile_capability", "模型网关 Profile 能力校验", "fail", (f"所选网关 Profile '{gw_pid}' 缺少模型网关配置（RSI_MODEL_BASE_URL / API KEY），" "不可用作模型主通道（搜索密钥请单独配置在 L1 快搜 Profile）。"))
         sub_on_check = bool(resolved_map.get("subagent_enabled", False))
         sub_up_check = str(resolved_map.get("subagent_upstream") or ("gateway" if line == "kaggle" else "inherit"))
-        if sub_on_check and (sub_up_check == "gateway" or line == "darvin") and "subagent_gateway_profile" in resolved_map:
+        sub_rm_check = str(resolved_map.get("subagent_route_mode") or "")
+        sub_needs_rsi_gw = (
+            sub_rm_check in ("", ROUTE_PERSONAL_THEN_RSI, ROUTE_RSI_ONLY)
+            and (line == "darvin" or sub_up_check not in ("subscription", "inherit"))
+        )
+        if sub_on_check and sub_needs_rsi_gw and (sub_up_check in ("gateway", "pool_routing") or line == "darvin") and "subagent_gateway_profile" in resolved_map:
             sub_gw_pid = str(resolved_map.get("subagent_gateway_profile") or "").strip()
             sub_gw_meta = env_profiles.get(sub_gw_pid)
             if sub_gw_meta is not None and not sub_gw_meta.get("has_model_gateway"):
                 _add_check(checks, "subagent_gateway_profile_capability", "副手网关 Profile 能力校验", "fail", (f"所选副手网关 Profile '{sub_gw_pid}' 缺少模型网关配置（RSI_MODEL_BASE_URL / API KEY），" "不可用作副手模型通道（fail-closed）。"))
+
+        # Item #385: Unified 3-pool routing validation (AGY block + role×model×route_mode matrix)
+        pool_routing_doc, pool_routing_summary_rows, pool_routing_errors = _resolve_pool_routing_plan(
+            line=line,
+            resolved=resolved_map,
+            explicit_keys=explicit_keys,
+        )
+        if not pool_routing_errors:
+            # Propagate single-source-of-truth resolved route modes so preview, profile JSON, and CLI args never diverge
+            _vj_role = (pool_routing_doc.get("roles") or {}).get("visual_judge")
+            if isinstance(_vj_role, dict) and _vj_role.get("route_mode"):
+                resolved_map["judge_route_mode"] = str(_vj_role["route_mode"])
+            _sub_role = (pool_routing_doc.get("roles") or {}).get("subagent")
+            if isinstance(_sub_role, dict) and _sub_role.get("route_mode"):
+                resolved_map["subagent_route_mode"] = str(_sub_role["route_mode"])
+        if pool_routing_errors:
+            _add_check(
+                checks,
+                "pool_routing_compat",
+                "通道池分流矩阵校验",
+                "fail",
+                "；".join(pool_routing_errors),
+            )
+        else:
+            role_bits = [
+                f"{row['role_label']}: {row['model']} ({row['route_mode']})"
+                for row in pool_routing_summary_rows
+            ]
+            _add_check(
+                checks,
+                "pool_routing_compat",
+                "通道池分流矩阵校验",
+                "pass",
+                f"个人池留底 {pool_routing_doc['personal_reserve_credits']} 分 · " + " | ".join(role_bits),
+            )
+            if sub_on_check and sub_rm_check in (ROUTE_PERSONAL_THEN_SUBSCRIPTION, ROUTE_SUBSCRIPTION_ONLY):
+                sub_tok = _safe_resolve_under(self.secrets_dir / "pi-chatgpt-subscription.json", [self.secrets_dir], expect="file")
+                if sub_tok is None:
+                    _add_check(
+                        checks,
+                        "subagent_subscription_cred",
+                        "副手 Codex 订阅池凭据",
+                        "fail",
+                        "副手选择了订阅池分流，但缺失 ~/.config/rsi-secrets/pi-chatgpt-subscription.json（fail-closed）。",
+                    )
+                else:
+                    _add_check(
+                        checks,
+                        "subagent_subscription_cred",
+                        "副手 Codex 订阅池凭据",
+                        "pass",
+                        "订阅凭据就绪，副手与主控共享唯一 Subscription 单例。",
+                    )
         if "search_profile" in resolved_map:
             sp_pid = str(resolved_map.get("search_profile") or "none").strip()
             if sp_pid and sp_pid != "none":
@@ -883,9 +1141,22 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 px_txt = resolved_map.get("l2_proxy_url") or "直连出口"
                 _add_check(checks, "l2_egress_policy", "L2 容器受控出网代理", "pass", f"代理={px_txt} · 白名单 {len(l2_domains)} 个域名 ({', '.join(l2_domains[:4])})")
 
+        mem_ctx_prep, mem_ctx_err = prepare_preflight_memory_context(
+            target=target, startpoint=startpoint, sp_by_id=sp_by_id, resume_target=resume_target,
+            resolved_map=resolved_map, explicit_keys=explicit_keys, start_mode=start_mode,
+            effective_script_path=effective_script_path, line=line, trajectory_ops_dir=self.trajectory_ops_dir,
+        )
+        if mem_ctx_err or mem_ctx_prep is None:
+            return None, mem_ctx_err or "memory_resolution_failed", 400
+        target, startpoint = mem_ctx_prep["target"], mem_ctx_prep["startpoint"]
+        emit_memory_context_keys = bool(mem_ctx_prep["emit_memory_context_keys"])
+        memory_plan = mem_ctx_prep["memory_plan"]
+        ctx_auto_compact = bool(mem_ctx_prep["ctx_auto_compact"])
+
         # Build unified gen2-profile/v1 JSON document
         emit_dynamic_borrow_keys = bool(caps.get("supports_dynamic_gpu_borrow", False)) and snapshot_supports_dynamic_borrow
         emit_dynamic_borrow_concurrency = emit_dynamic_borrow_keys and snapshot_supports_dynamic_borrow_concurrency
+        emit_pool_routing_keys = _script_supports_pool_routing(effective_script_path)
         launch_profile = self._build_gen2_profile(
             target=target, startpoint=startpoint, resume_target=resume_target, brief_obj=brief_obj,
             resolved=resolved_map, env_profiles=env_profiles, run_id=run_id, run_dir=run_dir,
@@ -893,6 +1164,11 @@ class LauncherPreflightMixin(LauncherHostMixin):
             eff_kaggle_contract=eff_kaggle_contract,
             emit_dynamic_borrow_keys=emit_dynamic_borrow_keys,
             emit_dynamic_borrow_concurrency=emit_dynamic_borrow_concurrency,
+            emit_memory_context_keys=emit_memory_context_keys,
+            emit_pool_routing_keys=emit_pool_routing_keys,
+            pool_routing_doc=pool_routing_doc if not pool_routing_errors else None,
+            memory_plan=memory_plan,
+            meta_dir=meta_dir,
         )
 
         argv_real, argv_masked, build_checks, fingerprints = self._build_command_and_checks(
@@ -901,6 +1177,15 @@ class LauncherPreflightMixin(LauncherHostMixin):
             profile_path=profile_path, machines=machines, cockpit_available=cockpit_available,
             gen2_runs=gen2_runs, eff_kaggle_contract=eff_kaggle_contract,
         )
+        if memory_plan and memory_plan.get("fingerprints"):
+            fingerprints = list(fingerprints) + list(memory_plan["fingerprints"])
+        if memory_plan:
+            for mw in memory_plan["memory_summary"].get("warnings") or ():
+                _add_check(checks, f"memory_warn_{len(checks)}", "记忆继承提示", "warn", str(mw))
+            if not ctx_auto_compact:
+                _add_check(checks, "context_auto_compact_off", "轮内自动压缩已关闭", "warn", "已关闭原生自动压缩，长上下文可能触发窗口溢出风险，建议配合自动或手动清空对话。")
+        elif emit_memory_context_keys and not ctx_auto_compact:
+            _add_check(checks, "context_auto_compact_off", "轮内自动压缩已关闭", "warn", "已关闭原生自动压缩，长上下文可能触发窗口溢出风险。")
         checks.extend(build_checks)
 
         # Authoritative Host `--profile --preflight-only` (legacy compat strictly scoped to Kaggle in-place resume)
@@ -912,6 +1197,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
             host_pf = self._run_host_preflight(
                 target=target, script_path=effective_script_path, launch_profile=launch_profile,
                 default_skills=bool(resolved_map.get("default_skills", True)), extra_argv=extra_profile_argv,
+                merged_bundle=memory_plan.get("merged_bundle") if memory_plan else None,
             )
             preflight_mode = "host_profile"
         elif bool(caps.get("supports_host_profile")) and is_legacy_kaggle_resume:
@@ -1042,7 +1328,28 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "profile_path_preview": str(profile_path), "purity_tag": purity_tag,
             "opening_md_preview": opening_md_preview, "mounted_readonly_files": mounted_readonly_files,
             "resolved_policy": _redact_secrets(resolved_policy) if resolved_policy is not None else None,
-            "launch_profile_preview": _redact_secrets(launch_profile), "warnings": host_warnings, "errors": host_errors,
+            "launch_profile_preview": _strip_private_profile_keys(launch_profile),
+            "pool_routing_summary": {
+                "personal_reserve_credits": pool_routing_doc["personal_reserve_credits"],
+                "quota_cache_ttl_sec": pool_routing_doc["quota_cache_ttl_sec"],
+                "monthly_daily_pacing_enabled": pool_routing_doc["monthly_daily_pacing_enabled"],
+                "monthly_daily_pacing_multiplier": pool_routing_doc["monthly_daily_pacing_multiplier"],
+                "monthly_sprint_days": pool_routing_doc["monthly_sprint_days"],
+                "roles": pool_routing_summary_rows,
+            },
+            "warnings": host_warnings, "errors": host_errors,
+            "memory_summary": (
+                host_pf.get("memory_summary")
+                if isinstance(host_pf.get("memory_summary"), dict)
+                else (memory_plan["memory_summary"] if memory_plan else None)
+            ),
+            "context": (
+                host_pf.get("context")
+                if isinstance(host_pf.get("context"), dict)
+                else launch_profile.get("context")
+            ),
+            "can_context_reset": bool(host_pf.get("can_context_reset", False)),
+            "post_run_executor": "board_exec_stop_post_hook",
             "active_same_competition_runs": active_same_runs,
             "tree_writeback_auto_downgraded": tree_writeback_auto_downgraded,
             "tree_writeback_downgrade_reason": tree_writeback_downgrade_reason,
@@ -1088,6 +1395,14 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 "tree_writeback_auto_downgraded": tree_writeback_auto_downgraded, "post_run": dict(launch_profile["post_run"]),
                 "stop_mode": stop_sem["stop_mode"], "stop_signal": stop_sem["stop_signal"],
                 "input_fingerprints": fingerprints,
+                "prior_u_local_dirs": list(memory_plan["prior_u_local_dirs"]) if memory_plan else [],
+                "merged_bundle": memory_plan.get("merged_bundle") if memory_plan else None,
+                "frozen_memory_manifest_path": (
+                    str((meta_dir / "merged_memory" / "MEMORY_MERGE_MANIFEST.json").resolve())
+                    if (memory_plan and memory_plan.get("merged_bundle") is not None)
+                    else None
+                ),
+                "explicit_memory_mode": bool(memory_plan is not None or emit_memory_context_keys),
             },
         }
         return plan_record, None, 200
@@ -1108,6 +1423,11 @@ class LauncherPreflightMixin(LauncherHostMixin):
         eff_kaggle_contract: Optional[Dict[str, Any]] = None,
         emit_dynamic_borrow_keys: Optional[bool] = None,
         emit_dynamic_borrow_concurrency: Optional[bool] = None,
+        emit_memory_context_keys: bool = False,
+        emit_pool_routing_keys: bool = False,
+        pool_routing_doc: Optional[Dict[str, Any]] = None,
+        memory_plan: Optional[Dict[str, Any]] = None,
+        meta_dir: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """Build a schema-exact gen2-profile/v1 JSON document aligned with Phase 1 Host parsers."""
         line = target["line"]
@@ -1235,8 +1555,13 @@ class LauncherPreflightMixin(LauncherHostMixin):
 
         # Timing & budget block
         sub_enabled_flag = bool(resolved.get("subagent_enabled", False))
+        sub_route_mode_val = str(resolved.get("subagent_route_mode") or "").strip()
         sub_upstream = str(resolved.get("subagent_upstream") or ("gateway" if line == "kaggle" else "inherit"))
-        if line == "darvin" and sub_enabled_flag:
+        if emit_pool_routing_keys and sub_enabled_flag and sub_route_mode_val == ROUTE_SUBSCRIPTION_ONLY:
+            sub_upstream = "subscription"
+        elif emit_pool_routing_keys and sub_enabled_flag and sub_route_mode_val in (ROUTE_PERSONAL_THEN_RSI, ROUTE_PERSONAL_THEN_SUBSCRIPTION, ROUTE_PERSONAL_ONLY):
+            sub_upstream = "pool_routing"
+        elif line == "darvin" and sub_enabled_flag:
             sub_upstream = "gateway"
         timing_budget_block: Dict[str, Any] = {
             "seconds": int(resolved.get("seconds") or 3600),
@@ -1249,7 +1574,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "max_cost_usd": str(resolved["max_cost_usd"]) if resolved.get("max_cost_usd") is not None else None,
             "subagent_max_cost_usd": (
                 float(resolved["subagent_max_cost_usd"])
-                if (sub_enabled_flag and (line == "darvin" or sub_upstream == "gateway") and resolved.get("subagent_max_cost_usd") is not None)
+                if (sub_enabled_flag and (line == "darvin" or sub_upstream in ("gateway", "pool_routing")) and resolved.get("subagent_max_cost_usd") is not None)
                 else None
             ),
             "max_requests": int(resolved["max_requests"]) if resolved.get("max_requests") is not None else None,
@@ -1265,7 +1590,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
             str(env_profiles[sub_gw_prof_id]["path"])
             if (
                 sub_enabled_flag
-                and (sub_upstream == "gateway" or line == "darvin")
+                and (sub_upstream in ("gateway", "pool_routing") or line == "darvin")
                 and sub_gw_prof_id in env_profiles
                 and env_profiles[sub_gw_prof_id].get("has_model_gateway")
             )
@@ -1327,6 +1652,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "fetch": {"enabled": fetch_enabled}, "paper": {"enabled": paper_enabled},
         }
         alt_model = str(resolved.get("alt_worker_model") or "claude-opus-5-5").strip()
+        eff_reserve_credits = int(resolved.get("personal_reserve_credits") if resolved.get("personal_reserve_credits") is not None else DEFAULT_PERSONAL_RESERVE_CREDITS)
         alt_worker_block: Optional[Dict[str, Any]] = {
             "enabled": bool(resolved.get("alt_worker_enabled", True)), "name": "alt-worker",
             "caller_scope": "director_only", "upstream": "gateway", "origin": "http://127.0.0.1:8789",
@@ -1334,7 +1660,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "key_file": "~/.config/phanthy-local-api/api-key", "model": alt_model,
             "accepted_upstream_models": [alt_model],
             "max_calls_per_run": int(resolved.get("alt_worker_max_calls", _PARAM_BY_KEY["alt_worker_max_calls"]["default"])),
-            "max_concurrent_calls": 1, "min_remaining_total_credits": 3000,
+            "max_concurrent_calls": 1, "min_remaining_total_credits": eff_reserve_credits,
             "quota_probe_url": "http://127.0.0.1:8789/v1/quota",
         }
         if line == "kaggle":
@@ -1351,6 +1677,21 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "update_tree_if_uncontested": bool(tree_writeback_enabled and not tree_writeback_auto_downgraded),
             "notify_on_complete": bool(resolved.get("post_run_notify", True)),
         }
+        if emit_memory_context_keys:
+            post_run_block["save_assets"] = bool(
+                resolved.get("post_run_save_assets", True) and post_run_block["auto_u_local"]
+            )
+        if memory_plan is not None:
+            brief_next_str = str(memory_plan["effective_brief_path"]) if memory_plan.get("effective_brief_path") else None
+            if memory_plan.get("ordered_trees"):
+                tree_enabled = True
+                if len(memory_plan["ordered_trees"]) == 1:
+                    tree_path_str = str(memory_plan["ordered_trees"][0]["path"])
+                elif meta_dir is not None:
+                    tree_path_str = str((meta_dir / "merged_memory" / "TREE.md").resolve())
+            else:
+                tree_enabled = False
+                tree_path_str = None
         sp_path_val = str(startpoint["startpoint_path"]) if startpoint.get("startpoint_path") else None
         startpoint_block: Dict[str, Any] = {
             "mode": start_mode, "startpoint_id": str(startpoint["id"]), "startpoint_path": sp_path_val,
@@ -1386,6 +1727,13 @@ class LauncherPreflightMixin(LauncherHostMixin):
         }
         if alt_worker_block is not None:
             profile_doc["alt_worker"] = alt_worker_block
+        if emit_pool_routing_keys:
+            if isinstance(pool_routing_doc, dict) and pool_routing_doc.get("roles"):
+                profile_doc["pool_routing"] = pool_routing_doc
+            elif pool_routing_doc is None:
+                pr_doc, _pr_rows, pr_errs = _resolve_pool_routing_plan(line=line, resolved=resolved)
+                if not pr_errs and pr_doc.get("roles"):
+                    profile_doc["pool_routing"] = pr_doc
         if line == "kaggle":
             profile_doc["batch_llm"] = {
                 "enabled": bool(resolved.get("batch_llm_enabled")),
@@ -1399,6 +1747,11 @@ class LauncherPreflightMixin(LauncherHostMixin):
             }
             if resolved.get("asset_policy"):
                 profile_doc["asset_policy"] = resolved["asset_policy"]
+        if emit_memory_context_keys:
+            attach_memory_context_to_profile(
+                profile_doc, start_mode=start_mode, resume_target=resume_target,
+                resolved=resolved, memory_plan=memory_plan, meta_dir=meta_dir,
+            )
         return profile_doc
 
     @staticmethod
@@ -1720,6 +2073,23 @@ class LauncherPreflightMixin(LauncherHostMixin):
                     _add_check(checks, "competition_deadline", "赛题截榜期限校验", "warn", f"所选时长将超过截榜时间 {contract_deadline_utc}，gen2_run.py 会自动按截榜时间截断窗口。")
                 else:
                     _add_check(checks, "competition_deadline", "赛题截榜期限校验", "pass", f"已锁定契约截榜时间 {contract_deadline_utc}。")
+
+            sentinel_raw = contract_doc.get("data_ready_sentinel")
+            if isinstance(sentinel_raw, str) and sentinel_raw.strip():
+                sp = Path(sentinel_raw.strip())
+                s_err: Optional[str] = None
+                if not sp.is_absolute() or ".." in sp.parts or sp.is_symlink() or not sp.is_file() or sp.stat().st_size <= 0:
+                    s_err = f"data_ready_sentinel_missing: {sentinel_raw.strip()}"
+                elif sp.suffix.lower() == ".json":
+                    sdoc = _read_json_safe(sp)
+                    if not isinstance(sdoc, dict):
+                        s_err = f"data_ready_sentinel_invalid: {sentinel_raw.strip()}"
+                    elif "status" in sdoc and str(sdoc["status"]).strip().lower() not in {"complete", "completed", "ok", "ready"}:
+                        s_err = f"data_ready_sentinel_missing: status={sdoc['status']!r} ({sentinel_raw.strip()})"
+                if s_err:
+                    _add_check(checks, "data_ready_sentinel", "数据就绪哨兵校验", "fail", s_err)
+                else:
+                    _add_check(checks, "data_ready_sentinel", "数据就绪哨兵校验", "pass", f"数据就绪哨兵已就绪：{sentinel_raw.strip()}")
 
             # P1-8: Require existing receipt JSON AND non-empty valid image_id
             img_prof = str(resolved.get("image_profile") or "full")

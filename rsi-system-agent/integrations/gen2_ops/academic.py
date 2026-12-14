@@ -1,22 +1,14 @@
-"""Host-side structured scholarly search and 1-hop citation snowballing (no API keys required).
+"""Host-side structured scholarly query, parsing, dedup, and formatting helpers.
 
 Combines:
-- arXiv Atom API (latest preprints sorted by submission date or relevance, full abstracts)
-- OpenAlex API (250M+ works, citation counts, and 1-hop forward citation traversal via `cites:<id>`)
+- arXiv Atom API query building and XML parsing
+- OpenAlex work parsing and abstract reconstruction
+- Cross-source deduplication and compact markdown formatting
 
-Runs strictly on the host via `integrations.gen2_ops.research_tools`, never inside sandboxes.
+Network transport is owned exclusively by `integrations.gen2_ops.research_tools.PaperSearch`
+through `proxy_guard`.
 """
-from concurrent.futures import ThreadPoolExecutor
-import hashlib
-import json
-import os
-from pathlib import Path
 import re
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
 import xml.etree.ElementTree as ET
 
 ARXIV_API = 'https://export.arxiv.org/api/query'
@@ -25,8 +17,6 @@ _OPENALEX_SELECT = (
     'id,title,publication_year,publication_date,cited_by_count,'
     'ids,authorships,abstract_inverted_index,primary_location,doi'
 )
-_USER_AGENT = 'rsi-lab-research/1.0 (mailto:research@rsi-lab.local)'
-_RETRY_HTTP_CODES = {429, 500, 502, 503, 504}
 _ATOM_NS = {'a': 'http://www.w3.org/2005/Atom', 'arxiv': 'http://arxiv.org/schemas/atom'}
 _STOPWORDS = {
     'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for', 'from', 'how',
@@ -44,34 +34,6 @@ _EXPLICIT_ARXIV_RE = re.compile(
     re.I,
 )
 _BARE_ARXIV_FULL_RE = re.compile(rf'^\s*({_YYMM_ID})(?:v\d+)?\s*$', re.I)
-
-
-def _http_get(url, timeout=20.0, attempts=3):
-    deadline = time.time() + max(1.0, float(timeout))
-    opener = urllib.request.build_opener()
-    last_exc = None
-    for attempt in range(max(1, attempts)):
-        rem = deadline - time.time()
-        if rem <= 0.2:
-            break
-        req = urllib.request.Request(url, headers={'User-Agent': _USER_AGENT})
-        try:
-            with opener.open(req, timeout=max(1.0, min(25.0, rem))) as resp:
-                return resp.read().decode('utf-8', 'replace')
-        except urllib.error.HTTPError as exc:
-            if exc.code not in _RETRY_HTTP_CODES or attempt + 1 >= attempts:
-                raise
-            last_exc = exc
-        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
-            if attempt + 1 >= attempts:
-                raise
-            last_exc = exc
-        sleep_s = min(2.5, 0.4 * (2 ** attempt), max(0.0, deadline - time.time() - 0.5))
-        if sleep_s > 0:
-            time.sleep(sleep_s)
-    if last_exc is not None:
-        raise last_exc
-    raise TimeoutError('HTTP request deadline exhausted')
 
 
 def extract_arxiv_ids(text):
@@ -168,39 +130,6 @@ def _parse_arxiv_xml(xml_text, max_abstract=1500):
     return papers
 
 
-def search_arxiv(query, max_results=8, sort='relevance', year_from=None, timeout=20.0):
-    built = _build_arxiv_query(query)
-    if not built:
-        return []
-    fetch_n = min(30, max(1, int(max_results)) * (2 if year_from else 1))
-    sort_by = 'submittedDate' if sort == 'date' else 'relevance'
-    params = urllib.parse.urlencode({
-        'search_query': built,
-        'sortBy': sort_by,
-        'sortOrder': 'descending',
-        'max_results': fetch_n,
-    })
-    xml_text = _http_get(f'{ARXIV_API}?{params}', timeout=timeout)
-    papers = _parse_arxiv_xml(xml_text)
-    if year_from is not None:
-        yf = int(year_from)
-        papers = [p for p in papers if p.get('year') is None or p['year'] >= yf]
-    return papers[:max(1, int(max_results))]
-
-
-def fetch_arxiv_by_ids(arxiv_ids, timeout=20.0):
-    clean = []
-    for aid in arxiv_ids or []:
-        bare = _bare_arxiv_id(aid)
-        if bare and bare not in clean:
-            clean.append(bare)
-    if not clean:
-        return []
-    params = urllib.parse.urlencode({'id_list': ','.join(clean[:12]), 'max_results': len(clean[:12])})
-    xml_text = _http_get(f'{ARXIV_API}?{params}', timeout=timeout)
-    return _parse_arxiv_xml(xml_text)
-
-
 def _reconstruct_abstract(inv_idx, max_chars=1500):
     if not isinstance(inv_idx, dict) or not inv_idx:
         return ''
@@ -262,98 +191,6 @@ def _parse_openalex_work(work):
         'abstract': _reconstruct_abstract(work.get('abstract_inverted_index')),
         'sources': ['openalex'],
     }
-
-
-def search_openalex(query, max_results=8, sort='relevance', year_from=None, timeout=20.0):
-    q = (query or '').strip()
-    if not q:
-        return []
-    params = {
-        'search': q,
-        'per-page': min(25, max(1, int(max_results))),
-        'select': _OPENALEX_SELECT,
-    }
-    if year_from is not None:
-        params['filter'] = f'from_publication_date:{int(year_from)}-01-01'
-    if sort == 'date':
-        params['sort'] = 'publication_date:desc'
-    elif sort == 'citations':
-        params['sort'] = 'cited_by_count:desc'
-    raw = _http_get(f'{OPENALEX_API}?{urllib.parse.urlencode(params)}', timeout=timeout)
-    data = json.loads(raw)
-    papers = []
-    for w in data.get('results') or []:
-        parsed = _parse_openalex_work(w)
-        if parsed:
-            papers.append(parsed)
-    return papers[:max(1, int(max_results))]
-
-
-def _resolve_openalex_anchor(paper_ref, timeout=15.0):
-    ref = (paper_ref or '').strip()
-    if not ref:
-        return None
-    if re.fullmatch(r'W\d+', ref, re.I):
-        raw = _http_get(f'{OPENALEX_API}/{ref.upper()}?select={_OPENALEX_SELECT}', timeout=timeout)
-        return _parse_openalex_work(json.loads(raw))
-    bare_arxiv = _bare_arxiv_id(ref)
-    if bare_arxiv:
-        params = urllib.parse.urlencode({
-            'filter': f'doi:https://doi.org/10.48550/arxiv.{bare_arxiv}',
-            'per-page': 1,
-            'select': _OPENALEX_SELECT,
-        })
-        data = json.loads(_http_get(f'{OPENALEX_API}?{params}', timeout=timeout))
-        res = data.get('results') or []
-        if res:
-            return _parse_openalex_work(res[0])
-        # Fallback: look up exact title on arXiv, then resolve in OpenAlex.
-        ax_hits = fetch_arxiv_by_ids([bare_arxiv], timeout=min(10.0, timeout))
-        if ax_hits:
-            oa_hits = search_openalex(ax_hits[0]['title'], max_results=1, timeout=timeout)
-            if oa_hits:
-                return oa_hits[0]
-        return None
-    doi_m = re.search(r'(10\.\d{4,9}/[^\s]+)', ref)
-    if doi_m:
-        params = urllib.parse.urlencode({
-            'filter': f'doi:https://doi.org/{doi_m.group(1)}',
-            'per-page': 1,
-            'select': _OPENALEX_SELECT,
-        })
-        data = json.loads(_http_get(f'{OPENALEX_API}?{params}', timeout=timeout))
-        res = data.get('results') or []
-        if res:
-            return _parse_openalex_work(res[0])
-    hits = search_openalex(ref, max_results=1, timeout=timeout)
-    return hits[0] if hits else None
-
-
-def forward_citations(paper_ref, max_results=10, year_from=None, timeout=25.0):
-    """1-hop forward citation snowballing: find recent papers citing `paper_ref`."""
-    t0 = time.time()
-    anchor = _resolve_openalex_anchor(paper_ref, timeout=min(12.0, timeout * 0.5))
-    if not anchor or not anchor.get('openalex_id'):
-        return {'anchor': anchor, 'citations': [], 'warning': f'Anchor work not found in OpenAlex: {paper_ref}'}
-    rem = max(3.0, timeout - (time.time() - t0))
-    flt = f"cites:{anchor['openalex_id']}"
-    if year_from is not None:
-        flt += f',from_publication_date:{int(year_from)}-01-01'
-    params = urllib.parse.urlencode({
-        'filter': flt,
-        'sort': 'publication_date:desc',
-        'per-page': min(25, max(1, int(max_results))),
-        'select': _OPENALEX_SELECT,
-    })
-    data = json.loads(_http_get(f'{OPENALEX_API}?{params}', timeout=rem))
-    citing = []
-    for w in data.get('results') or []:
-        parsed = _parse_openalex_work(w)
-        if parsed:
-            parsed['sources'] = ['openalex_citation']
-            parsed['cited_anchor'] = anchor.get('arxiv_id') or anchor.get('openalex_id') or anchor.get('title')
-            citing.append(parsed)
-    return {'anchor': anchor, 'citations': citing[:max(1, int(max_results))]}
 
 
 def dedupe_papers(items):
@@ -437,125 +274,3 @@ def format_papers_markdown(papers, max_abstract=360):
                 snippet += '...'
             lines.append('   Abstract: ' + snippet)
     return '\n'.join(lines)
-
-
-def _paper_search_cache_key(q, cite_ref, req_sources, sort, year_from, count):
-    norm_q = re.sub(r'\s+', ' ', (q or '').strip().lower())
-    norm_cite = re.sub(r'\s+', ' ', (cite_ref or '').strip().lower())
-    norm_srcs = sorted({str(s).strip().lower() for s in (req_sources or ()) if str(s).strip()})
-    payload = json.dumps({
-        'q': norm_q,
-        'citations_of': norm_cite,
-        'sources': norm_srcs,
-        'sort': sort,
-        'year_from': int(year_from) if year_from is not None else None,
-        'count': int(count),
-    }, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
-
-
-def _read_paper_cache(cache_dir, key):
-    if not cache_dir:
-        return None
-    path = Path(cache_dir) / f'{key}.json'
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return None
-    if isinstance(data, dict) and data.get('status') == 'ok':
-        return {**data, 'cached': True}
-    return None
-
-
-def _write_paper_cache(cache_dir, key, record):
-    if not cache_dir or not isinstance(record, dict) or record.get('status') != 'ok':
-        return
-    try:
-        folder = Path(cache_dir)
-        folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f'{key}.json'
-        tmp = folder / f'.{key}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp'
-        tmp.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
-        os.replace(tmp, target)
-    except OSError:
-        pass
-
-
-def paper_search(query='', sources=None, sort='relevance', year_from=None,
-                 citations_of=None, count=10, timeout=30.0, cache_dir=None):
-    """Unified scholarly search + 1-hop forward citation lookup."""
-    q = (query or '').strip()
-    cite_ref = (citations_of or '').strip()
-    if not q and not cite_ref:
-        raise ValueError('Provide query and/or citations_of for paper_search')
-    count = max(1, min(25, int(count or 10)))
-    req_sources = list(sources or ('arxiv', 'openalex'))
-    sort = sort if sort in ('relevance', 'date', 'citations') else 'relevance'
-    cache_key = _paper_search_cache_key(q, cite_ref, req_sources, sort, year_from, count) if cache_dir else None
-    if cache_key:
-        cached = _read_paper_cache(cache_dir, cache_key)
-        if cached is not None:
-            return cached
-    per_source_timeout = max(4.0, min(25.0, float(timeout) * 0.85))
-
-    tasks = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        if cite_ref:
-            tasks.append(('citations', pool.submit(
-                forward_citations, cite_ref, max_results=count, year_from=year_from, timeout=per_source_timeout
-            )))
-        if q:
-            if 'arxiv' in req_sources:
-                ax_sort = 'date' if sort == 'date' else 'relevance'
-                tasks.append(('arxiv', pool.submit(
-                    search_arxiv, q, max_results=count, sort=ax_sort, year_from=year_from, timeout=per_source_timeout
-                )))
-            if 'openalex' in req_sources:
-                tasks.append(('openalex', pool.submit(
-                    search_openalex, q, max_results=count, sort=sort, year_from=year_from, timeout=per_source_timeout
-                )))
-
-        collected = []
-        warnings = []
-        anchor = None
-        succeeded = 0
-        for label, fut in tasks:
-            try:
-                res = fut.result()
-                succeeded += 1
-                if label == 'citations':
-                    anchor = res.get('anchor')
-                    if res.get('warning'):
-                        warnings.append(res['warning'])
-                    collected.extend(res.get('citations') or [])
-                else:
-                    collected.extend(res or [])
-            except Exception as exc:
-                warnings.append(f'{label}: {type(exc).__name__}')
-
-    if succeeded == 0 and warnings:
-        return {'status': 'error', 'error_type': 'ScholarlySearchFailed', 'warnings': warnings, 'papers': [], 'text': ''}
-
-    papers = dedupe_papers(collected)
-    if sort == 'date':
-        papers.sort(key=lambda p: (p.get('published') or '', p.get('cited_by_count') or 0), reverse=True)
-    elif sort == 'citations':
-        papers.sort(key=lambda p: (p.get('cited_by_count') or 0, p.get('published') or ''), reverse=True)
-    papers = papers[:count]
-
-    header = ''
-    if anchor:
-        header = f"Anchor: {anchor.get('title')} ({anchor.get('published')}, cites={anchor.get('cited_by_count')}, {anchor.get('url')})\n\n"
-    result = {
-        'status': 'ok',
-        'count': len(papers),
-        'anchor': anchor,
-        'papers': papers,
-        'text': header + format_papers_markdown(papers),
-        'warnings': warnings,
-    }
-    if cache_key and not warnings:
-        _write_paper_cache(cache_dir, cache_key, result)
-    return result

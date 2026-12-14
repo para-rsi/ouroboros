@@ -1,8 +1,7 @@
-"""Module 5e: Unified CLI entrypoint for Stage A & Stage B trajectory operations (post-Codex hardened).
+"""Module 5e: Unified CLI entrypoint for trajectory operations (post-Codex hardened).
 
-Hardening implemented (Must-Fix #2, #5, #9 + Quick-Fix #3):
-- Passes `--lane`, `--research-mount`, and G6 Research arm gate args into BOTH `u-local` and `build-stage-b`.
-- Rejects empty inputs (neither `--run-id` nor `--legacy-disk3-root`), non-positive limits, and cross-lane mixes.
+Hardening implemented:
+- Passes `--lane`, `--research-mount`, and G6 Research arm gate args into `u-local`.
 - Adds `--lane live|research_dev|all` to `rescue` for physically separated lane archival & manifests.
 - Zero plaintext leakage on malformed proposal JSON errors.
 """
@@ -30,23 +29,20 @@ from .common import (
     VALID_LANES,
     strict_json_loads,
 )
-from .legacy_pool import DEFAULT_ALLOWED_LEGACY_ROOTS, extract_legacy_disk3_pool
 from .memory_merge import (
     DEFAULT_MAX_TREE_BYTES,
     merge_memory_from_paths,
     verify_merged_memory_bundle,
 )
-from .note_synthesizer import (
+from .note_bundle import (
     VALID_TECH_MEMORY_MODES,
-    resolve_llm_runtime_config,
     resolve_tech_memory_mode,
 )
-from .pipeline import build_stage_b_pipeline, quarantine_eval_pairs
+from .note_synthesizer import resolve_llm_runtime_config
 from .post_run_ledger import VALID_REVOKE_TARGETS, revoke_post_run_publication
 from .receipts import inspect_run_receipts
 from .rulers import backtrack_run_eval_rulers
 from .sidecar import LocalAndSshTransport, run_sidecar_archive
-from .u_global import run_u_global
 from .u_local import ResearchArmGate, run_u_local
 
 
@@ -167,62 +163,6 @@ def _cmd_u_local(args: argparse.Namespace) -> int:
     return 0 if report.get("status") in ("ok", "degraded") else 2
 
 
-def _cmd_build_stage_b(args: argparse.Namespace) -> int:
-    lane = args.lane
-    if not args.run_id and args.legacy_disk3_root is None:
-        print(json.dumps({"error": "empty_build_stage_b_inputs_require_run_id_or_legacy_root"}), file=sys.stderr)
-        return 2
-    if lane == "research_dev" and args.legacy_disk3_root is not None:
-        print(json.dumps({"error": "legacy_disk3_root_forbidden_in_research_dev_lane"}), file=sys.stderr)
-        return 2
-    if args.legacy_disk3_root is not None and (args.legacy_max_files <= 0 or args.legacy_max_lines <= 0):
-        print(json.dumps({"error": "legacy_limits_must_be_positive"}), file=sys.stderr)
-        return 2
-    if args.max_subagent_jobs <= 0:
-        print(json.dumps({"error": "max_subagent_jobs_must_be_positive"}), file=sys.stderr)
-        return 2
-
-    out: dict[str, Any] = {}
-    if args.run_id:
-        arm_gate = _build_research_gate_from_args(args)
-        out["stage_b_pipeline"] = build_stage_b_pipeline(
-            args.run_id,
-            lane=lane,
-            output_root=args.output_root,
-            state_root=args.state_root,
-            l0_subagents_root=args.l0_subagents_root,
-            u_local_root=args.u_local_root,
-            rule0_config_path=args.rule0_config,
-            research_arm_gate=arm_gate,
-            research_mounted_paths=[Path(p) for p in (args.research_mount or [])],
-            allow_fixture_preregistration=bool(args.allow_fixture_preregistration),
-            lane_salt=args.lane_salt,
-            epsilon_dev=args.epsilon_dev,
-            max_subagent_jobs=args.max_subagent_jobs,
-            dry_run=args.dry_run,
-        )
-
-    if args.legacy_disk3_root is not None:
-        allowed_roots = (
-            tuple(Path(p) for p in args.allowed_legacy_root)
-            if args.allowed_legacy_root
-            else DEFAULT_ALLOWED_LEGACY_ROOTS
-        )
-        out["legacy_pool"] = extract_legacy_disk3_pool(
-            args.legacy_disk3_root,
-            output_dir=args.output_root / "legacy_pool",
-            lane=lane,
-            lane_salt=f"{args.lane_salt}-legacy",
-            allowed_legacy_roots=allowed_roots,
-            max_files=args.legacy_max_files,
-            max_lines_per_file=args.legacy_max_lines,
-            dry_run=args.dry_run,
-        )
-
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0
-
-
 def _cmd_housekeep(args: argparse.Namespace) -> int:
     # MF #1: Hard 7.0-day floor & finite check in CLI before touching execution layer
     try:
@@ -255,8 +195,6 @@ def _cmd_housekeep(args: argparse.Namespace) -> int:
         llm_model=eff_llm_model,
         llm_timeout_sec=eff_llm_timeout,
         run_u_local_enabled=not args.skip_u_local,
-        trigger_stage_b=bool(args.trigger_stage_b),
-        rule0_config_path=args.rule0_config,
         dry_run=bool(args.dry_run),
         execute_cleanup=execute_cleanup,
         cleanup_min_age_days=validated_days,
@@ -268,36 +206,6 @@ def _cmd_housekeep(args: argparse.Namespace) -> int:
     )
     print(json.dumps(status, ensure_ascii=False, indent=2))
     return 0 if status.get("status") in ("ok", "skipped_locked") else 1
-
-
-def _cmd_u_global(args: argparse.Namespace) -> int:
-    report = run_u_global(
-        lane=args.lane,
-        stage_b_root=args.stage_b_root,
-        output_dir=args.output_dir,
-        rule0_config_path=args.rule0_config,
-        state_root=args.state_root,
-        legacy_pool_dir=args.legacy_pool_dir,
-        extra_evidence_paths=[Path(p) for p in (args.extra_evidence or [])],
-        lane_salt=args.lane_salt,
-        dry_run=args.dry_run,
-    )
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
-
-
-def _cmd_quarantine_pairs(args: argparse.Namespace) -> int:
-    report = quarantine_eval_pairs(
-        args.eval_pairs,
-        u_local_root=args.u_local_root,
-        state_root=args.state_root,
-        run_ids=args.run_id if args.run_id else None,
-        invalidated_ruler_ids=args.invalidate_ruler_id,
-        output_path=args.output,
-        dry_run=bool(args.dry_run),
-    )
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
 
 
 def _load_sources_spec(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -386,7 +294,7 @@ def _cmd_post_run_revoke(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="trajectory-ops", description="Stage A/B trajectory operations CLI")
+    p = argparse.ArgumentParser(prog="trajectory-ops", description="Trajectory operations CLI")
     sub = p.add_subparsers(dest="command", required=True)
 
     # rescue
@@ -447,44 +355,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_ul.add_argument("--attempt-id", default=None)
     p_ul.set_defaults(func=_cmd_u_local)
 
-    # build-stage-b
-    p_sb = sub.add_parser("build-stage-b", help="Build L1 cache + Stage B L2 views + optional legacy disk3 pool")
-    p_sb.add_argument("--lane", choices=sorted(VALID_LANES), required=True)
-    p_sb.add_argument("--run-id", action="append", default=[])
-    p_sb.add_argument("--output-root", type=Path, required=True)
-    p_sb.add_argument("--state-root", type=Path, default=DEFAULT_STATE_ROOT)
-    p_sb.add_argument("--l0-subagents-root", type=Path, default=None)
-    p_sb.add_argument("--u-local-root", type=Path, default=None)
-    p_sb.add_argument("--rule0-config", type=Path, default=None)
-    p_sb.add_argument("--research-arm", choices=["control", "treatment"], default=None)
-    p_sb.add_argument("--preregistration-path", type=Path, default=None)
-    p_sb.add_argument("--expected-prereg-sha256", default=None)
-    p_sb.add_argument("--u-local-enabled", action="store_true")
-    p_sb.add_argument("--research-mount", action="append", default=[])
-    p_sb.add_argument("--allow-fixture-preregistration", action="store_true")
-    p_sb.add_argument("--lane-salt", default="stage-b-cli-salt-v1")
-    p_sb.add_argument("--epsilon-dev", type=float, default=None)
-    p_sb.add_argument("--max-subagent-jobs", type=int, default=64)
-    p_sb.add_argument("--legacy-disk3-root", type=Path, default=None)
-    p_sb.add_argument("--allowed-legacy-root", action="append", default=[])
-    p_sb.add_argument("--legacy-max-files", type=int, default=10)
-    p_sb.add_argument("--legacy-max-lines", type=int, default=400)
-    p_sb.add_argument("--dry-run", action="store_true")
-    p_sb.set_defaults(func=_cmd_build_stage_b)
-
-    # u-global
-    p_ug = sub.add_parser("u-global", help="Run cross-problem U-Global engine with compact view & Rule 0 gates")
-    p_ug.add_argument("--lane", choices=sorted(VALID_LANES), required=True)
-    p_ug.add_argument("--stage-b-root", type=Path, required=True)
-    p_ug.add_argument("--output-dir", type=Path, required=True)
-    p_ug.add_argument("--rule0-config", type=Path, required=True)
-    p_ug.add_argument("--state-root", type=Path, default=DEFAULT_STATE_ROOT)
-    p_ug.add_argument("--legacy-pool-dir", type=Path, default=None)
-    p_ug.add_argument("--extra-evidence", action="append", default=[])
-    p_ug.add_argument("--lane-salt", default="stage-b-u-global-v1")
-    p_ug.add_argument("--dry-run", action="store_true")
-    p_ug.set_defaults(func=_cmd_u_global)
-
     # housekeep
     p_hk = sub.add_parser(
         "housekeep",
@@ -506,8 +376,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk.add_argument("--llm-model", default=None)
     p_hk.add_argument("--llm-timeout-sec", type=float, default=None)
     p_hk.add_argument("--skip-u-local", action="store_true")
-    p_hk.add_argument("--trigger-stage-b", action="store_true")
-    p_hk.add_argument("--rule0-config", type=Path, default=None)
     p_hk.add_argument("--dry-run", action="store_true")
     clean_grp = p_hk.add_mutually_exclusive_group()
     clean_grp.add_argument("--cleanup-dry-run", action="store_true", default=False)
@@ -519,20 +387,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk.add_argument("--audit-log-path", type=Path, default=None)
     p_hk.add_argument("--u-local-root", type=Path, default=None)
     p_hk.set_defaults(func=_cmd_housekeep)
-
-    # quarantine-pairs
-    p_qp = sub.add_parser(
-        "quarantine-pairs",
-        help="Idempotently & non-destructively quarantine ineligible eval_pairs.jsonl rows",
-    )
-    p_qp.add_argument("--eval-pairs", type=Path, required=True)
-    p_qp.add_argument("--u-local-root", type=Path, default=None)
-    p_qp.add_argument("--state-root", type=Path, default=None)
-    p_qp.add_argument("--run-id", action="append", default=[])
-    p_qp.add_argument("--invalidate-ruler-id", action="append", default=[])
-    p_qp.add_argument("--output", type=Path, default=None)
-    p_qp.add_argument("--dry-run", action="store_true")
-    p_qp.set_defaults(func=_cmd_quarantine_pairs)
 
     # merge-memory
     p_mm = sub.add_parser(

@@ -400,7 +400,6 @@ class BenchLedgerUnitTests(unittest.TestCase):
                 mlebench_data_dir=None,
                 bench_ledger_path=lp,
                 shared_gpu_sched_path=None,
-                legacy_gpu_sched_path=None,
                 enable_live_kaggle=False,
                 enable_auto_summary=False,
                 web_dir=Path(__file__).resolve().parent.parent / "web",

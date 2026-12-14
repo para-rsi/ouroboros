@@ -87,10 +87,9 @@ Director 以反馈 revision 判断决定是否仍然适用。新研究结果、�
 | CC＋DeepSeek | rsi-agent / rsi-agent-claude → bridge.py | 默认主线；对接 kaggle-auto 文件协议 |
 | DSH＋DeepSeek | rsi-agent-dsh → dsh_bridge.py | 可选原生 headless；单独生成描述，保持自己的会话语义 |
 | Pi＋任务模型 | rsi-agent-pi → pi_bridge.py | 可选原生 CLI；同一工具绑定转换为 Pi MCP，保持原会话及总截止 |
-| Codex＋Astra | integrations/codex/native_codex.py | 独立单回合对照助手；需要已准备工作区与登录态，不是可直接替换的 kaggle-auto 引擎描述 |
 | Codex＋任务指定模型 | rsi-agent-director → Host native-turn | 可选S/I/D使用同一Responses网关和MCP；显式绑定native.executor=codex，不改变默认CC入口，需对具体模型/服务另作真实联调 |
 
-选定的执行器属于任务条件。恢复已有任务不切换执行器；可选功能不会自动参与 CC 主线。详见 [CC 接入](../integrations/kaggle-auto/README.md)、[可选 DSH](../integrations/kaggle-auto/dsh.md)、[Codex 对照](../integrations/codex/README.md)。
+选定的执行器属于任务条件。恢复已有任务不切换执行器；可选功能不会自动参与 CC 主线。详见 [CC 接入](../integrations/kaggle-auto/README.md)、[可选 DSH](../integrations/kaggle-auto/dsh.md)。
 
 ## 每一部分代码在哪
 
@@ -111,7 +110,6 @@ Director 以反馈 revision 判断决定是否仍然适用。新研究结果、�
 | host_tools/web.py | 需要浏览器会话的公榜与代码列表 |
 | host_tools/code.py、sources.py | 代码全文/版本/依赖及按需来源快照；读取不冒充复现 |
 | host_tools/search.py、assets.py | Search/Fetch API 与版本化资产下载/缓存 |
-| integrations/codex/ | 可选登录态对照助手及其隔离执行支持 |
 
 ## 部署边界与安装模式
 

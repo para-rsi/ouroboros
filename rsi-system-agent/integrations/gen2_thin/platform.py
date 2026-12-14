@@ -96,7 +96,7 @@ def kaggle_platform(private, config, *, allow_main_account_explicit_ack=None, al
         kwargs["allow_main_account_explicit_ack"] = bool(allow_main_account_explicit_ack)
     else:
         kwargs["allow_main_account_explicit_ack"] = bool(config.get("allow_main_account_explicit_ack", False))
-    return KaggleProcess(config["platform_python"], config["research_host"], config["accounts_file"], **kwargs)
+    return KaggleProcess(config["platform_python"], config.get("research_host"), config["accounts_file"], **kwargs)
 
 
 def _is_pending_outbox_item(item: dict) -> bool:

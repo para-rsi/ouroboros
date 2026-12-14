@@ -176,3 +176,134 @@ def test_research_agent_excludes_unbound_tree_and_live_precedent(tmp_path):
         allowed_prior_roots=(tmp_path,), context=context,
     ) == (None, None)
     assert not (tmp_path / ".prior.publish.lock").exists()
+
+
+def test_agent_mode_runs_without_note_synthesizer_and_skips_prior_handoff_loader(tmp_path, monkeypatch, agent_run):
+    """Plan 4B (PR 4B-1/4B-2): agent mode depends only on note_bundle and never imports note_synthesizer."""
+    import trajectory_ops.note_synthesizer as ns_mod
+
+    state, run_id, _ = agent_run
+    prior = tmp_path / "prior_u_local"
+    prior.mkdir()
+    (prior / "U_REPORT.json").write_text(
+        json.dumps({"lane": "live", "task": "kaggle", "status": "ok", "run_id": "prior-run"}),
+        encoding="utf-8",
+    )
+    (prior / "TREE_NEXT.md").write_text("# Prior Verified Tree\n", encoding="utf-8")
+
+    # 1. Poison _load_prior_handoff_items AND block note_synthesizer module lookup in sys.modules
+    def _must_not_call(*args, **kwargs):
+        raise AssertionError("_load_prior_handoff_items must never be called in agent mode")
+
+    monkeypatch.setattr(ns_mod, "_load_prior_handoff_items", _must_not_call)
+    monkeypatch.setitem(sys.modules, "trajectory_ops.note_synthesizer", None)
+
+    out = tmp_path / "u-local-isolated"
+    report = run_u_local(
+        run_id,
+        output_dir=out,
+        state_root=state,
+        expected_lane="live",
+        tech_memory_mode="agent",
+        prior_u_local_dirs=[prior],
+        allowed_prior_roots=[tmp_path],
+    )
+    assert report["status"] == "ok"
+    assert report["tech_memory_summary"]["mode_effective"] == "agent"
+    assert report["agent_tree_verification"]["ok"] is True
+    assert not hasattr(ns_mod, "_load_prior_dead_ends")
+
+
+def test_prepare_redacted_note_inputs_load_prior_tech_memory_false_skips_loader(tmp_path):
+    """prepare_redacted_note_inputs(..., load_prior_tech_memory=False) must skip legacy prior handoff loading."""
+    from trajectory_ops.note_bundle import prepare_redacted_note_inputs
+
+    run_root = tmp_path / "run_x"
+    (run_root / "trajectory").mkdir(parents=True)
+    (run_root / "trajectory/NOTES.md").write_text("# Notes\n- clean fact\n", encoding="utf-8")
+    prior = tmp_path / "prior_u_local"
+    prior.mkdir()
+    called = False
+
+    def _boom(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("prior_handoff_loader should not be invoked when load_prior_tech_memory=False")
+
+    ctx = ChainRedactionContext(lane="live", lane_salt="test-note-bundle", chain_root="run-x")
+    res = prepare_redacted_note_inputs(
+        run_id="run-x",
+        lane="live",
+        task="kaggle",
+        run_path=run_root,
+        current_ruler_id="ruler-v1-test",
+        eval_rows_by_id={},
+        falsified_certs=[],
+        context=ctx,
+        prior_u_local_dirs=[prior],
+        allowed_prior_roots=(tmp_path,),
+        load_prior_tech_memory=False,
+        prior_handoff_loader=_boom,
+    )
+    assert called is False
+    assert res.notes_present is True
+    assert res.prior_dead_ends == []
+    assert res.prior_unverified_hypotheses == []
+    assert res.prior_sources_loaded == []
+
+
+def test_agent_modules_import_cleanly_without_loading_note_synthesizer():
+    """Importing note_bundle, agent_tree, and u_local must not pull in legacy note_synthesizer."""
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    code = (
+        "import sys\n"
+        "import trajectory_ops.note_bundle\n"
+        "import trajectory_ops.agent_tree\n"
+        "import trajectory_ops.u_local\n"
+        "assert 'trajectory_ops.note_synthesizer' not in sys.modules, "
+        "'legacy note_synthesizer must not be eagerly imported by agent/u_local modules'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_agent_redaction_context_exception_triggers_host_only_fallback_with_g2_scan(tmp_path, monkeypatch, agent_run):
+    """If resolve_deny_list() raises inside agent_redaction_context, fall back cleanly while preserving mandatory G2 scans."""
+    state, run_id, _ = agent_run
+    orig_resolve = ChainRedactionContext.resolve_deny_list
+    notes_calls = 0
+
+    def _flaky_resolve(self):
+        nonlocal notes_calls
+        if self.chain_root == f"notes-{run_id}":
+            notes_calls += 1
+            if notes_calls == 1:
+                raise OSError("transient deny list failure")
+        return orig_resolve(self)
+
+    monkeypatch.setattr(ChainRedactionContext, "resolve_deny_list", _flaky_resolve)
+    out = tmp_path / "u-local-deny-fallback"
+    report = run_u_local(
+        run_id,
+        output_dir=out,
+        state_root=state,
+        expected_lane="live",
+        tech_memory_mode="agent",
+    )
+    assert notes_calls >= 2  # First notes-* call raised in agent_redaction_context; subsequent mandatory G2 scans ran
+    assert report["status"] == "degraded"
+    assert "tech_memory_pipeline_exception_fallback_host_only" in str(report["degraded_reason"])
+    assert report["tech_memory_summary"]["mode_effective"] == "fallback_host_only"
+    assert report["tech_memory_summary"]["fallback_used"] is True
+    assert report["g2_dual_scan_verification"]["ok"] is True
+    assert (out / "DEV_BRIEF_NEXT.md").is_file()
+    assert (out / "T0_PROMOTION.json").is_file()
+    assert "宿主机摘要" in (out / "TREE_NEXT.md").read_text(encoding="utf-8")

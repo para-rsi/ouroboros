@@ -22,18 +22,18 @@ import pytest
 
 from gen2_harness.gpu_switch import Card, TargetBusy
 from integrations.gen2_ops._host import read_object, write_object
-from integrations.gen2_ops.gpu_ledger import GpuContract, GpuLedger
+from integrations.gen2_thin._gpu import GpuContract, GpuLedger
 from integrations.gen2_ops.proxy_guard import SearchTransportError
 from integrations.gen2_thin.board_adapter import (
+    discover_gen2_run_dirs,
     evaluate_final_selection_status,
-    load_gen2_board_overview,
     parse_gen2_run,
 )
 from integrations.gen2_thin.box import Docker, Limits
 from integrations.gen2_thin.cli import call as rpc_call
 from integrations.gen2_thin.deep_research import DeepResearchManager
 from integrations.gen2_thin.egress_gate import EgressGate
-from integrations.gen2_thin.env_freeze import compute_extra_requirements, write_reproduce_shell
+from integrations.gen2_thin.env_freeze import CONTAINER_FREEZE_PY, freeze_in_container, write_reproduce_shell
 from integrations.gen2_thin.eval_queue import EvalQueue, build_eval_telemetry, summarize_residuals
 from integrations.gen2_thin.inbox import append_note, ensure_inbox_dir
 from integrations.gen2_thin.model_budget import RequestBudget
@@ -44,7 +44,6 @@ from integrations.gen2_thin.runner import select
 from integrations.gen2_thin.service import Host, HostSocket
 from integrations.gen2_thin.snapshot import create_host_snapshot, remove_snapshot, snapshot_env
 from integrations.gen2_thin.trajectory import assemble_trajectory
-from scripts.gen2_board_preview import create_preview_server
 from scripts.gen2_run import fixture_budget
 from scripts.gen2_watch_alert import EXIT_ALERT, EXIT_INFO, EXIT_OK, evaluate_alerts
 
@@ -285,8 +284,31 @@ def test_a3_extra_requirements_diff_and_reproduce_shell(tmp_path):
     _fake_dist(venv_site, "pip", "24.3")             # base tooling -> skip
     _fake_dist(venv_site, "my-scratch", "0.1.0", editable=True)  # local editable -> skip
 
-    extra = compute_extra_requirements([venv_site], [base_site])
-    assert extra == ["numpy==2.2.0", "optuna==4.1.0"]
+    # Execute the actual CONTAINER_FREEZE_PY container script logic with isolated fake site-packages & /work target.
+    out_req = tmp_path / "work/.gen2/extra-requirements.txt"
+    patched_script = (
+        CONTAINER_FREEZE_PY
+        .replace(
+            '[pathlib.Path(sysconfig.get_path("purelib")), pathlib.Path(sysconfig.get_path("platlib"))]',
+            f'[pathlib.Path({str(venv_site)!r})]',
+        )
+        .replace(
+            'for root in (pathlib.Path("/python-env"), pathlib.Path("/opt/ml-runtime")):\n    if root.is_dir():\n        base_dirs.extend(root.glob("lib/python*/site-packages"))',
+            f'base_dirs = [pathlib.Path({str(base_site)!r})]',
+        )
+        .replace('pathlib.Path("/work/.gen2/extra-requirements.txt")', f'pathlib.Path({str(out_req)!r})')
+    )
+    proc = subprocess.run([sys.executable, "-c", patched_script], check=True, capture_output=True, text=True)
+    frozen_payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert frozen_payload["ok"] is True
+    assert frozen_payload["packages"] == ["numpy==2.2.0", "optuna==4.1.0"]
+    assert out_req.read_text(encoding="utf-8").splitlines()[1:] == ["numpy==2.2.0", "optuna==4.1.0"]
+
+    # Also verify freeze_in_container parses container stdout cleanly.
+    fake_docker = SimpleNamespace(
+        read=lambda cmd, timeout=15: subprocess.CompletedProcess(cmd, 0, stdout=proc.stdout, stderr="")
+    )
+    assert freeze_in_container(fake_docker, "fake-box")["packages"] == ["numpy==2.2.0", "optuna==4.1.0"]
 
     run_dir = tmp_path / "run_repro"
     (run_dir / "work").mkdir(parents=True)
@@ -405,30 +427,11 @@ def test_a5_board_adapter_preview_server_and_watch_alert_dedup(tmp_path):
     (r1 / "inbox/INBOX.md").write_text("# Inbox\nNote 1\n", encoding="utf-8")
     (r1 / "trajectory/TRAJECTORY.md").write_text("# Trajectory\nDone\n", encoding="utf-8")
 
-    # Board adapter & live preview HTTP server on ephemeral free port
-    overview = load_gen2_board_overview(state_root=None, runs_roots=(runs_root,), now=now)
-    assert overview["run_count"] == 1
-    assert overview["runs"][0]["final_selection_status"] == "critical_6h"
-
-    srv = create_preview_server(host="127.0.0.1", port=0, state_root=None, runs_roots=(runs_root,))
-    port = srv.server_address[1]
-    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    thread.start()
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as resp:
-            assert resp.status == 200 and json.loads(resp.read())["read_only"] is True
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/overview", timeout=5) as resp:
-            ov = json.loads(resp.read())
-            assert ov["run_count"] == 1 and ov["runs"][0]["run_id"] == "demo-gen2-run"
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/run?id=demo-gen2-run", timeout=5) as resp:
-            det = json.loads(resp.read())
-            assert "Note 1" in det["inbox_md"] and "Done" in det["trajectory_md"]
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-            assert resp.status == 200 and b"Gen 2 Thin Runs" in resp.read()
-    finally:
-        srv.shutdown()
-        thread.join(timeout=5)
-        srv.server_close()
+    # Board adapter discovery + run parser (live watch-alert entrypoint)
+    discovered = discover_gen2_run_dirs(state_root=None, runs_roots=(runs_root,))
+    assert len(discovered) == 1
+    parsed = parse_gen2_run(discovered[0][0], private_dir=discovered[0][1], now=now)
+    assert parsed["final_selection_status"] == "critical_6h"
 
     # Zero-token watch alert script: first poll emits NEW_BEST_SCORE + NEEDS_MANUAL_FINAL_SELECTION (exit 20)
     state_file = tmp_path / "watch-state.json"
