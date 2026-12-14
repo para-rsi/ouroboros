@@ -24,10 +24,26 @@ OLD_DIRS = ("launch/run", "controller", "A/controller", "B/controller", "run",
             "run-r02", "executor-run-r02", "launch-ds-backup-20261201-2256/run")
 METRICS = {"dev_stream_macro_f1", "dev_asr_known238_score", "dev_face_v2_known_f1",
            "dev_obstacle_f1_1m", "dev_vop_macro_f1", "case_mean_score"}
-SETS = {"action314-organizer-train-pilot", "action314-ab-tune120", "action314-autonomous-dev",
-        "action314-sota68-dev", "action314-ds-competition-dev", "action314-shared-launch-dev120",
-        "asr277-sota35-dev", "face255-v2-dev", "obstacle270-sota4-dev", "vop294-sota51-dev",
-        "word-329-dev-18", "word-docx-dev-7"}
+_VERSION_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}")
+_PACK_SLUG_RE = re.compile(r"[a-z][a-z0-9_-]{1,31}")
+_SECRET_HINT_RE = re.compile(r"(?i)(?:secret|password|token|api_key|account)")
+_GENERIC_PREFIXES = frozenset({
+    "dev", "eval", "test", "train", "val", "valid", "holdout", "pilot",
+    "bench", "ruler", "dataset", "suite", "split", "sample", "batch",
+    "case", "cases", "stage", "phase", "fold", "subset", "metric", "score",
+    "public", "private", "local", "online", "offline", "custom",
+})
+_FAMILY_ALIASES = {
+    "ppt": "ppt",
+    "word": "word",
+    "action": "action",
+    "stream": "action",
+    "asr": "asr",
+    "face": "face",
+    "obstacle": "obstacle",
+    "vop": "vop",
+    "excel": "excel",
+}
 
 
 def _id(value):
@@ -93,8 +109,101 @@ def _stamp(path):
         return None
 
 
+def _safe_token(v):
+    if isinstance(v, str) and ".." not in v and _VERSION_TOKEN_RE.fullmatch(v):
+        return v
+    return None
+
+
+def _case_count(n):
+    if _num(n) is not None and n > 0 and n == int(n):
+        return int(n)
+    return None
+
+
+def _has_count_suffix(text, count):
+    return bool(re.search(rf"(?:[-_:]|dev|tune|n){count}$", text))
+
+
+def _pack_identity(value, *, family_only=False):
+    if not isinstance(value, str) or not value:
+        return None, None
+    tokens = [t for t in re.split(r"[^a-z0-9]+", value.lower()) if t]
+    if tokens and tokens[0] == "darvin":
+        tokens = tokens[1:]
+    if not tokens:
+        return None, None
+    first = tokens[0]
+    if not family_only:
+        if first == "word" and len(tokens) >= 2 and tokens[1] in ("docx", "delivery", "coldstart"):
+            return "word", "word_delivery"
+        m = re.fullmatch(r"([a-z]{2,16})([0-9]{3,4})", first)
+        if m and m[1] not in _GENERIC_PREFIXES:
+            fam = _FAMILY_ALIASES.get(m[1], m[1])
+            return fam, fam + m[2]
+        if (re.fullmatch(r"[a-z]{2,16}", first) and first not in _GENERIC_PREFIXES
+                and len(tokens) >= 2 and re.fullmatch(r"[0-9]{3,4}", tokens[1])):
+            fam = _FAMILY_ALIASES.get(first, first)
+            return fam, fam + tokens[1]
+    m = re.fullmatch(r"([a-z]{2,16})(?:[0-9]{3,4})?", first)
+    if m and m[1] in _FAMILY_ALIASES:
+        return _FAMILY_ALIASES[m[1]], None
+    return None, None
+
+
+def _resolve_version(target, receipt, n):
+    raw_ruler = receipt.get("ruler_id")
+    raw_sem_ruler = receipt.get("semantic_ruler_id")
+    raw_dataset = receipt.get("dataset")
+    for raw in (raw_ruler, raw_sem_ruler, raw_dataset):
+        if raw is not None and _safe_token(raw) is None:
+            return None, "malformed"
+
+    ruler_id = _safe_token(raw_ruler)
+    sem_ruler_id = _safe_token(raw_sem_ruler)
+    dataset = _safe_token(raw_dataset)
+    protocol = receipt.get("protocol") if isinstance(receipt.get("protocol"), str) else None
+    count = _case_count(n)
+
+    if ruler_id and sem_ruler_id and ruler_id != sem_ruler_id:
+        ruler = f"{ruler_id}:{sem_ruler_id}"
+    else:
+        ruler = ruler_id or sem_ruler_id
+
+    if ruler and dataset:
+        base = ruler if ruler == dataset else f"{ruler}:{dataset}"
+    elif ruler:
+        base = ruler
+    elif dataset:
+        base = dataset
+    elif protocol == "darvin_ppt_v5_gsb" and count is not None:
+        base = f"PPT-v5-{count}"
+    else:
+        return None, None
+
+    version = base if count is None or _has_count_suffix(base, count) else f"{base}:n{count}"
+
+    target_key = str(target or "").removeprefix("darvin:")
+    t_fam, t_spec = _pack_identity(target_key)
+    hints = [
+        _pack_identity(receipt.get("target")),
+        _pack_identity(receipt.get("task")),
+        _pack_identity(receipt.get("pack")),
+        _pack_identity(ruler_id),
+        _pack_identity(sem_ruler_id),
+        _pack_identity(dataset),
+        _pack_identity(protocol, family_only=True),
+        _pack_identity(receipt.get("schema"), family_only=True),
+    ]
+    for r_fam, r_spec in hints:
+        if (t_fam and r_fam and t_fam != r_fam) or (t_spec and r_spec and t_spec != r_spec):
+            return None, "mismatch"
+
+    return version, None
+
+
 def _row(key, rid, status, at, source, kind="run"):
-    return dict(line="darvin", target="darvin:" + key, title=TITLES[key], run_id=rid,
+    return dict(line="darvin", target="darvin:" + key, title=TITLES.get(key, key), run_id=rid,
                 status=status, updated_at=at, source=source, kind=kind)
 
 
@@ -120,7 +229,8 @@ def _gen_row(parts):
     if any(d.get("run_id", p.name) != p.name for d in (summary, live, manifest)):
         return
     name = parts[0].name
-    key = PACKS.get(str(manifest.get("task")))
+    task = manifest.get("task")
+    key = PACKS.get(str(task))
     if not key:
         if name.startswith("darvin-ppt322-"):
             key = "ppt322"
@@ -132,7 +242,16 @@ def _gen_row(parts):
         elif name.startswith("darvin-obstacle270-gen2-smoke-"):
             key = "obstacle270"
         else:
-            return
+            raw_key = None
+            if (isinstance(task, str) and task not in ("darvin", "kaggle", "traffic")
+                    and _PACK_SLUG_RE.fullmatch(task)):
+                raw_key = task
+            elif m := re.match(r"darvin-([a-z][a-z0-9_-]{1,31}?)-(?:gen2|cont|gpu16)-", name):
+                raw_key = m[1]
+            if raw_key and not _SECRET_HINT_RE.search(raw_key):
+                key = raw_key.replace("-", "_")
+            else:
+                return
     phase = live.get("phase", summary.get("phase"))
     ts = _num(live.get("updated_at")) or _num(summary.get("heartbeat"))
     error = live.get("last_error") or summary.get("last_error")
@@ -312,12 +431,21 @@ def _legacy(row, data):
             events.append(_event("dev", "missing", "评测请求", "有请求，缺评测回执", eval_id=eid))
             continue
         res = _obj(rec.get("results"))
-        metric, version = rec.get("metric"), res.get("dataset")
+        metric = rec.get("metric")
         n = _num(res.get("cases_total", res.get("cases")))
-        if res.get("protocol") == "darvin_ppt_v5_gsb" and n in (6, 8):
-            version = "PPT-v5-" + str(n)
-        elif str(version) not in SETS:
-            version = None
+        receipt_meta = dict(res)
+        for k in ("ruler_id", "semantic_ruler_id", "dataset", "protocol", "schema", "task", "pack", "target"):
+            if k not in receipt_meta and k in rec:
+                receipt_meta[k] = rec[k]
+        version, version_issue = _resolve_version(row["target"], receipt_meta, n)
+        if version_issue == "mismatch":
+            msg = "评测版本与题包不一致，未作比较。"
+            if msg not in warnings:
+                warnings.append(msg)
+        elif version_issue == "malformed":
+            msg = "评测版本标识格式不合规，未作比较。"
+            if msg not in warnings:
+                warnings.append(msg)
         valid = rec.get("valid") is True
         score = _num(rec.get("value")) if valid else None
         at = _iso(rec.get("ended_epoch"))
@@ -390,16 +518,11 @@ def _gen(row, parts):
         else:
             score = _num(d.get("case_mean_score"))
             n = _num(d.get("cases_total"))
-            version = d.get("dataset")
-            if d.get("protocol") == "darvin_ppt_v5_gsb" and n in (6, 8):
-                version = "PPT-v5-" + str(n)
-            elif version not in ("word-329-dev-18", "word-docx-dev-7"):
-                version = None
-            if ((version == "word-329-dev-18" and (row["target"] != "darvin:word_329" or n != 18))
-                    or (version == "word-docx-dev-7" and (row["target"] != "darvin:word_delivery" or n != 7))
-                    or (version and version.startswith("PPT") and row["target"] != "darvin:ppt322")):
-                version = None
-                warnings.append("评测版本与题包或样本数不一致，未作比较。")
+            version, version_issue = _resolve_version(row["target"], d, n)
+            if version_issue == "mismatch":
+                warnings.append("评测版本与题包不一致，未作比较。")
+            elif version_issue == "malformed":
+                warnings.append("评测版本标识格式不合规，未作比较。")
             if d.get("is_online_score") is True or d.get("valid") is False:
                 score = None
             ready = d.get("delivery_ready")
