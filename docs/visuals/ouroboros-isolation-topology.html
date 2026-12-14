@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Ouroboros 四层解耦与多业务线隔离拓扑</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: #ffffff;
+    color: #0f172a;
+    font-family: "Noto Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    width: 1280px;
+    padding: 20px;
+  }
+  .frame {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 18px;
+    padding: 24px 28px 26px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #e2e8f0;
+    margin-bottom: 16px;
+    gap: 16px;
+  }
+  .header h1 {
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: #0f172a;
+    line-height: 1.25;
+  }
+  .header p {
+    font-size: 13px;
+    color: #475569;
+    margin-top: 4px;
+  }
+  .tag {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: #f1f5f9;
+    color: #334155;
+    border: 1px solid #cbd5e1;
+    white-space: nowrap;
+  }
+  svg.topo {
+    width: 100%;
+    height: auto;
+    display: block;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+  }
+</style>
+</head>
+<body>
+<div class="frame">
+  <div class="header">
+    <div>
+      <h1>Ouroboros 四层解耦架构与多业务线隔离拓扑</h1>
+      <p>通用执行层与单题逻辑严格解耦 · 三条独立业务线物理隔离 · 凭据、裁判真值与离线基准零穿透</p>
+    </div>
+    <span class="tag">Isolation Topology · 2026-12-14</span>
+  </div>
+
+  <svg class="topo" viewBox="0 0 1184 652" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2563eb" />
+      </marker>
+      <marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#059669" />
+      </marker>
+      <marker id="ap" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#7c3aed" />
+      </marker>
+    </defs>
+
+    <!-- SECTION A: 4-LAYER DECOUPLING -->
+    <rect x="20" y="18" width="1144" height="296" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
+    <text x="38" y="42" font-size="13" font-weight="800" fill="#0f172a">四层解耦边界（通用层严格零单题逻辑、零专有依赖、零裁判真值泄漏）</text>
+
+    <!-- Left 4 stacked layers -->
+    <!-- Layer 4 -->
+    <rect x="38" y="56" width="874" height="54" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.2" />
+    <rect x="48" y="66" width="128" height="34" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1" />
+    <text x="112" y="87" text-anchor="middle" font-size="11.5" font-weight="800" fill="#b45309">L4 · 代理研究输入</text>
+    <text x="192" y="79" font-size="12" font-weight="700" fill="#0f172a">随任务与轮次演进的只读研究素材</text>
+    <text x="192" y="98" font-size="11" fill="#475569">任务简报 · 跨轮记忆树（显式合并 / 多代谱系）· 跨题通用方法技能 · 可选热交接 / 独立快照 · 按需公开资料索引</text>
+
+    <!-- Layer 3 -->
+    <rect x="38" y="118" width="874" height="54" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2" />
+    <rect x="48" y="128" width="128" height="34" rx="6" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1" />
+    <text x="112" y="149" text-anchor="middle" font-size="11.5" font-weight="800" fill="#334155">L3 · 赛题适配层</text>
+    <text x="192" y="141" font-size="12" font-weight="700" fill="#0f172a">按业务线与单题独立维护的评测和平台契约</text>
+    <text x="192" y="160" font-size="11" fill="#475569">锁箱评测脚本与验证锁 · 许可与防泄漏规则 · 外部平台提交与异步回执对账 · 独立 E Agent 建尺与校准</text>
+
+    <!-- Layer 2 -->
+    <rect x="38" y="180" width="874" height="54" rx="9" fill="#ecfdf5" stroke="#059669" stroke-width="1.3" />
+    <rect x="48" y="190" width="128" height="34" rx="6" fill="#d1fae5" stroke="#059669" stroke-width="1" />
+    <text x="112" y="211" text-anchor="middle" font-size="11.5" font-weight="800" fill="#047857">L2 · 宿主机通用运维</text>
+    <text x="192" y="203" font-size="12" font-weight="700" fill="#0f172a">统一控制面与宿主机四项硬边界（严禁写入单题策略）</text>
+    <text x="192" y="222" font-size="11" fill="#065f46">声明式 Profile 与静态预检 · 预算风控与模型中继 · 跨机 GPU 借卡与租约 · 轮内资产核验交付 · 受控外联与调研桥</text>
+
+    <!-- Layer 1 -->
+    <rect x="38" y="242" width="874" height="56" rx="9" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6" />
+    <rect x="48" y="253" width="128" height="34" rx="6" fill="#dbeafe" stroke="#2563eb" stroke-width="1" />
+    <text x="112" y="274" text-anchor="middle" font-size="11.5" font-weight="800" fill="#1d4ed8">L1 · 纯执行薄核</text>
+    <text x="192" y="266" font-size="12" font-weight="700" fill="#1e3a8a">只读冻结发行件 · 三条业务线共享底层能力（零业务依赖）</text>
+    <text x="192" y="285" font-size="11" fill="#1e40af">隔离容器沙盒（NetworkMode=none）· 3 条 Unix Socket 通道 · Pi SDK 长会话与轮内重置 · 全量遥测与保底归档</text>
+
+    <!-- Right boundary callout -->
+    <rect x="930" y="56" width="216" height="242" rx="10" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.3" />
+    <text x="946" y="82" font-size="12.5" font-weight="800" fill="#991b1b">硬解耦与冻结原则</text>
+    <line x1="946" y1="92" x2="1130" y2="92" stroke="#fecaca" stroke-width="1" />
+
+    <text x="946" y="114" font-size="11.2" font-weight="700" fill="#7f1d1d">1. 单向依赖隔离</text>
+    <text x="946" y="131" font-size="10.6" fill="#7f1d1d">L1 / L2 通用层绝不感知单题</text>
+    <text x="946" y="146" font-size="10.6" fill="#7f1d1d">特征、专有依赖或评测真值。</text>
+
+    <text x="946" y="172" font-size="11.2" font-weight="700" fill="#7f1d1d">2. 发行件只读冻结</text>
+    <text x="946" y="189" font-size="10.6" fill="#7f1d1d">已发布的纯执行薄核版本永</text>
+    <text x="946" y="204" font-size="10.6" fill="#7f1d1d">不原地修改，确保跨轮可复现。</text>
+
+    <text x="946" y="230" font-size="11.2" font-weight="700" fill="#7f1d1d">3. 凭据与真值物理隔绝</text>
+    <text x="946" y="247" font-size="10.6" fill="#7f1d1d">API 凭据仅宿主机读取，验证</text>
+    <text x="946" y="262" font-size="10.6" fill="#7f1d1d">真值永不挂载进代理沙盒。</text>
+
+    <rect x="946" y="269" width="184" height="22" rx="6" fill="#fee2e2" />
+    <text x="1038" y="284" text-anchor="middle" font-size="9.8" font-weight="700" fill="#b91c1c">通用层零业务耦合 · 逐层可独立验证</text>
+
+    <!-- Arrows from L1/L2 to 3 isolated business lines -->
+    <path d="M 204 314 L 204 352" stroke="#2563eb" stroke-width="2" marker-end="url(#ab)" />
+    <text x="216" y="338" font-size="10.8" font-weight="600" fill="#1d4ed8">最新执行底座 + 实盘完整闭环</text>
+
+    <path d="M 592 314 L 592 352" stroke="#059669" stroke-width="2" marker-end="url(#ag)" />
+    <text x="604" y="338" font-size="10.8" font-weight="600" fill="#047857">复用只读冻结薄核</text>
+
+    <path d="M 980 314 L 980 352" stroke="#7c3aed" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#ap)" />
+    <text x="992" y="338" font-size="10.8" font-weight="600" fill="#6d28d9">复用只读薄核 · 物理断网</text>
+
+    <!-- SECTION B: 3 ISOLATED BUSINESS LINES -->
+    <!-- Line 1: Ouroboros Competition Platform -->
+    <rect x="20" y="356" width="368" height="202" rx="12" fill="#ffffff" stroke="#2563eb" stroke-width="1.6" />
+    <rect x="20" y="356" width="368" height="38" rx="12" fill="#2563eb" />
+    <rect x="20" y="382" width="368" height="12" fill="#2563eb" />
+    <text x="36" y="380" font-size="13.5" font-weight="800" fill="#ffffff">业务线 A · Ouroboros 竞赛主平台（本仓库）</text>
+
+    <text x="36" y="414" font-size="12" font-weight="700" fill="#0f172a">面向真实外部公开榜单的自主研究与演进平台</text>
+    <text x="36" y="436" font-size="11.2" fill="#475569">• 完整闭环：执行底座 + 实验看板 + 轨迹谱系 + 平台桥 + E Agent</text>
+    <text x="36" y="456" font-size="11.2" fill="#1d4ed8" font-weight="600">• 授权工具：安全外联、4 档网页深思与多轮追问</text>
+    <text x="36" y="476" font-size="11.2" fill="#475569">• 轮内自助取资产、按需公开模型拉取与只读资料索引</text>
+    <text x="36" y="496" font-size="11.2" fill="#475569">• 轮内上下文重置、显式记忆合并、热交接与独立快照</text>
+    <line x1="36" y1="512" x2="372" y2="512" stroke="#e2e8f0" stroke-width="1" />
+    <text x="36" y="531" font-size="11" font-weight="600" fill="#334155">交付目标：真实外部榜单冲分 · 单账号合规审批交付</text>
+    <text x="36" y="547" font-size="10.8" fill="#64748b">终选核验：本地分 × 外榜分 × 预测分歧矩阵双席复核</text>
+
+    <!-- Line 2: Service Delivery Line -->
+    <rect x="408" y="356" width="368" height="202" rx="12" fill="#ffffff" stroke="#059669" stroke-width="1.6" />
+    <rect x="408" y="356" width="368" height="38" rx="12" fill="#059669" />
+    <rect x="408" y="382" width="368" height="12" fill="#059669" />
+    <text x="424" y="380" font-size="13.5" font-weight="800" fill="#ffffff">业务线 B · 服务型交付产线（独立维护）</text>
+
+    <text x="424" y="414" font-size="12" font-weight="700" fill="#0f172a">面向在线服务评测的声明式题包与容器交付线</text>
+    <text x="424" y="436" font-size="11.2" fill="#475569">• 独立仓库与生命周期，按版本锁死并复用只读冻结薄核</text>
+    <text x="424" y="456" font-size="11.2" fill="#047857" font-weight="600">• 统一服务运行入口 + 声明式任务包 + 领域方法技能</text>
+    <text x="424" y="476" font-size="11.2" fill="#475569">• 洁净导出门禁自动拦截内部脚本、调试日志与开发痕迹</text>
+    <text x="424" y="496" font-size="11.2" fill="#475569">• 评测规格、并发与接口限流策略与竞赛主线完全隔离</text>
+    <line x1="424" y1="512" x2="760" y2="512" stroke="#e2e8f0" stroke-width="1" />
+    <text x="424" y="531" font-size="11" font-weight="600" fill="#334155">交付目标：高分可运行成品容器服务 · 严格契约验收</text>
+    <text x="424" y="547" font-size="10.8" fill="#64748b">隔离边界：独立评测裁判与提交闸门，与竞赛数据零混仓</text>
+
+    <!-- Line 3: Offline Pure-Research Arena -->
+    <rect x="796" y="356" width="368" height="202" rx="12" fill="#faf5ff" stroke="#7c3aed" stroke-width="1.6" stroke-dasharray="6 3" />
+    <rect x="796" y="356" width="368" height="38" rx="12" fill="#7c3aed" />
+    <rect x="796" y="382" width="368" height="12" fill="#7c3aed" />
+    <text x="812" y="380" font-size="13.5" font-weight="800" fill="#ffffff">业务线 C · 离线纯研究对照考场（永久断网）</text>
+
+    <text x="812" y="414" font-size="12" font-weight="700" fill="#4c1d95">面向受控离线基准的无偏因果对照实验场</text>
+    <text x="812" y="436" font-size="11.2" fill="#5b21b6">• 永久物理断网（仅保留本地回环），彻底屏蔽外部检索</text>
+    <text x="812" y="456" font-size="11.2" fill="#6d28d9" font-weight="600">• 零实盘知识、零外部资产、零实盘轨迹挂载（硬拒绝）</text>
+    <text x="812" y="476" font-size="11.2" fill="#5b21b6">• 固定预算下的多臂对照实验与外层演进方法验证</text>
+    <text x="812" y="496" font-size="11.2" fill="#5b21b6">• 基准数据与官方裁判完整哈希校验，杜绝评估漂移</text>
+    <line x1="812" y1="512" x2="1148" y2="512" stroke="#e9d5ff" stroke-width="1" />
+    <text x="812" y="531" font-size="11" font-weight="600" fill="#4c1d95">核心目标：衡量未见任务上的纯净因果增益（可复现）</text>
+    <text x="812" y="547" font-size="10.8" fill="#7c3aed">严禁穿透：任何实盘先验与在线工具均不得流入对照考场</text>
+
+    <!-- SECTION C: SHARED SECURITY BASELINE -->
+    <rect x="20" y="576" width="1144" height="58" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
+    <text x="38" y="599" font-size="12" font-weight="800" fill="#0f172a">跨业务线统一安全与治理底线</text>
+    <text x="38" y="620" font-size="11.2" fill="#475569">凭据宿主机受限目录读取（永不挂载进容器） · 盲测真值与执行沙盒物理隔绝 · 正式验证锁仅支持人工审批激活 · 离线对照线与线上实盘数据零互通</text>
+  </svg>
+</div>
+</body>
+</html>
