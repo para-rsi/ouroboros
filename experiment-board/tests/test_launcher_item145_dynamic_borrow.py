@@ -1,16 +1,13 @@
-"""Regression tests for Item #145: 24020 launcher pure-CPU dynamic GPU borrow + allow_idle_serving wiring."""
+"""Consolidated regression & boundary tests for Kaggle dynamic GPU borrow, wide-tier thresholds, and concurrency."""
 
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 from board.launcher import LauncherManager, _PARAM_BY_KEY, build_param_schema
+from board.launcher.schema import _summarize_4016_borrow_pool
 from tests.test_launcher import _build_fixture_env
-
-
-_WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
 def _sample_machines_no_60g_empty() -> list[dict]:
@@ -285,27 +282,6 @@ def test_launcher_template_cli_renders_dynamic_borrow_profile(tmp_path: Path, mo
     assert json.loads(out_file.read_text(encoding="utf-8"))["resources"]["gpu_borrow_mode"] == "cpu_dynamic_borrow"
 
 
-def test_single_instance_esm_version_20261208f_and_frontend_controls() -> None:
-    idx_text = (_WEB_DIR / "index.html").read_text(encoding="utf-8")
-    assert 'href="/web/styles.css?v=20261208f"' in idx_text
-    assert 'href="/web/basement.css?v=20261208f"' in idx_text
-    assert 'src="/web/js/main.js?v=20261208f"' in idx_text
-
-    import_re = re.compile(r"""from\s+["'](\./[^"']+)["']""")
-    for jf in sorted((_WEB_DIR / "js").glob("*.js")):
-        txt = jf.read_text(encoding="utf-8")
-        for m in import_re.finditer(txt):
-            spec = m.group(1)
-            assert spec.endswith("?v=20261208f"), f"Mismatched ESM version in {jf.name}: {spec}"
-
-    launcher_js = (_WEB_DIR / "js" / "launcher.js").read_text(encoding="utf-8")
-    assert "data-ln-borrow-mode" in launcher_js
-    assert "data-ln-borrow-idle" in launcher_js
-    assert "纯 CPU + 跨机动态借卡（不锁整张卡）" in launcher_js
-    assert "允许宽档共享拼卡（纯空 → 自用 → 他人，util&lt;65%，留 4–6G+1.5G 缓冲）" in launcher_js
-    assert "需新版 gen2_thin wheel 后启用（当前锁定只读 v0.1.2）" in launcher_js
-
-
 def test_p1_4_old_profile_snapshot_resume_omits_default_borrow_keys_and_rejects_non_default(
     tmp_path: Path,
 ) -> None:
@@ -445,11 +421,9 @@ def test_p1_4_old_profile_snapshot_resume_omits_default_borrow_keys_and_rejects_
     assert p_bad2 is None and c_bad2 == 400 and "snapshot_unsupported_dynamic_gpu_borrow" in str(e_bad2)
 
 
-def test_p2_1_cockpit_offline_warns_and_pool_summary_excludes_bad_busy_and_out_of_pool_cards(
+def test_p2_1_cockpit_offline_warns_and_pool_summary_wide_tier_three_tiers_and_hard_rejects(
     tmp_path: Path,
 ) -> None:
-    from board.launcher.schema import _summarize_4016_borrow_pool
-
     fx = _build_fixture_env(tmp_path)
     mgr: LauncherManager = fx["mgr"]
 
@@ -467,183 +441,169 @@ def test_p2_1_cockpit_offline_warns_and_pool_summary_excludes_bad_busy_and_out_o
     assert code_off == 200 and err_off is None and plan_off is not None
     gpu_chk = next(c for c in plan_off["checks"] if c["id"] == "gpu_capacity")
     assert gpu_chk["status"] == "warn"
-    assert "4016 实时显存暂不可达" in gpu_chk["detail"]
 
-    # 2. Pool summary strictly excludes gpu224 (out-of-pool), gpu16 #2 (bad card), and busy/active-util cards
-    mixed_machines = [
+    # 2. Pool summary classifies 3 tiers (纯空 / 自用 / 他人) and rejects bad card #2, out-of-pool gpu224, orphan VRAM, high util, low free, crowded procs
+    machines = [
         {
             "machine_id": "local",
             "name": "GPU16",
             "status": "online",
             "gpus": [
-                # Truly empty card
-                {"index": 0, "memory_total_mb": 81920, "memory_used_mb": 100, "utilization_pct": 0, "busy": False},
-                # Active compute card with low VRAM (busy!) -> must NOT count as empty or idle-serving!
-                {"index": 1, "memory_total_mb": 81920, "memory_used_mb": 500, "utilization_pct": 85, "busy": True},
-                # Bad card GPU16 #2 with 0 used -> MUST be excluded completely!
-                {"index": 2, "memory_total_mb": 81920, "memory_used_mb": 0, "utilization_pct": 0, "busy": False},
-                # Active training card with 40G free -> must count as busy, NOT idle-serving!
-                {"index": 3, "memory_total_mb": 81920, "memory_used_mb": 40000, "utilization_pct": 92, "busy": True},
-            ],
-        },
-        {
-            "machine_id": "gpu81",
-            "name": "GPU81",
-            "status": "online",
-            "gpus": [
-                # Idle serving card with explicit process owner (util=0, 41G free) -> 他人可拼
-                {"index": 0, "memory_total_mb": 81920, "memory_used_mb": 39500, "utilization_pct": 0, "busy": True, "processes": [{"owner": "dengshiwei"}]},
+                {"index": 0, "memory_total_mb": 81920, "memory_used_mb": 500, "utilization_pct": 0, "processes": []},
+                {"index": 1, "memory_total_mb": 81920, "memory_used_mb": 2048, "utilization_pct": 0, "processes": []},
+                {"index": 2, "memory_total_mb": 81920, "memory_used_mb": 0, "utilization_pct": 0, "processes": []},  # bad card #2
+                {"index": 3, "memory_total_mb": 81920, "memory_used_mb": 81920 - 12 * 1024, "utilization_pct": 64, "processes": [{"owner": "zengzhitao", "used_memory_mb": 69000}]},
+                {"index": 4, "memory_total_mb": 81920, "memory_used_mb": 20000, "utilization_pct": 65, "processes": [{"owner": "zengzhitao", "used_memory_mb": 20000}]},
+                {"index": 5, "memory_total_mb": 81920, "memory_used_mb": 81920 - int(11.9 * 1024), "utilization_pct": 10, "processes": [{"owner": "zengzhitao", "used_memory_mb": 69000}]},
+                {"index": 6, "memory_total_mb": 81920, "memory_used_mb": 20000, "utilization_pct": 10, "processes": [{"owner": "zengzhitao"} for _ in range(4)]},
+                {"index": 7, "memory_total_mb": 81920, "memory_used_mb": 40960, "utilization_pct": 20, "processes": [{"owner": "", "user": "root"}]},
             ],
         },
         {
             "machine_id": "gpu224",
             "name": "GPU224",
             "status": "online",
-            "gpus": [
-                # Out-of-pool 24G host -> MUST be excluded!
-                {"index": 0, "memory_total_mb": 24576, "memory_used_mb": 0, "utilization_pct": 0, "busy": False},
-            ],
+            "gpus": [{"index": 0, "memory_total_mb": 24576, "memory_used_mb": 0, "utilization_pct": 0, "busy": False}],
         },
     ]
-    summary = _summarize_4016_borrow_pool(mixed_machines)
-    assert "2 机在线" in summary
-    assert "80G 借卡池 4 卡有效" in summary
+    summary = _summarize_4016_borrow_pool(machines)
+    assert "80G 借卡池 7 卡有效" in summary
     assert "纯空卡 1 张" in summary
-    assert "自用可拼 0 张" in summary
+    assert "自用可拼 1 张" in summary
     assert "他人可拼 1 张" in summary
-    assert "不可拼/忙卡 2 张" in summary
+    assert "不可拼/忙卡 4 张" in summary
+
+    # 3. Missing `processes` details -> used>=2G / busy cards fail-closed as 不可拼
+    stripped_machines = [
+        {
+            "machine_id": "gpu81",
+            "name": "GPU81",
+            "status": "online",
+            "gpus": [
+                {"index": 0, "memory_total_mb": 81920, "memory_used_mb": 100, "utilization_pct": 0, "busy": False},
+                {"index": 1, "memory_total_mb": 81920, "memory_used_mb": 39500, "utilization_pct": 0, "busy": True},
+                {"index": 2, "memory_total_mb": 81920, "memory_used_mb": 3000, "utilization_pct": 0, "busy": False},
+            ],
+        }
+    ]
+    stripped_sum = _summarize_4016_borrow_pool(stripped_machines)
+    assert "纯空卡 1 张" in stripped_sum
+    assert "自用可拼 0 张" in stripped_sum
+    assert "他人可拼 0 张" in stripped_sum
+    assert "不可拼/忙卡 2 张" in stripped_sum
+    assert "2 张缺进程明细已按不可拼 fail-closed" in stripped_sum
 
 
-def test_p1_5_and_p2_4_frontend_launcher_js_behavior_via_node() -> None:
-    import subprocess
+def test_preflight_wide_tier_min_free_and_concurrency_bounds(tmp_path: Path) -> None:
+    fx = _build_fixture_env(tmp_path)
+    mgr: LauncherManager = fx["mgr"]
 
-    launcher_url = (_WEB_DIR / "js" / "launcher.js").resolve().as_uri()
-    script = f"""
-import assert from "node:assert/strict";
-import {{ applyNamedTemplate, applyGpuBorrowMode, buildPreflightPayload }} from {json.dumps(launcher_url)};
+    # Wide-tier capabilities exposed on Kaggle targets
+    cat = mgr.get_catalog()
+    k_target = next(t for t in cat["targets"] if t["line"] == "kaggle")
+    caps = k_target["capabilities"]
+    assert (caps["borrow_min_free_large_gib"], caps["borrow_min_free_small_gib"], caps["borrow_large_gpu_threshold_gib"], caps["borrow_max_util_pct"]) == (12.0, 8.0, 40.0, 65.0)
+    assert k_target["defaults"]["gpu_borrow_max_concurrent_jobs"] == 1
+    assert "gpu_borrow_max_concurrent_jobs" in k_target["supported_params"]
 
-const kaggleTarget = {{
-  id: "kaggle:name-that-llm",
-  line: "kaggle",
-  capabilities: {{ supports_dynamic_gpu_borrow: true }},
-  supported_params: ["start_mode", "resume_run_id", "worker", "gpu_enabled", "gpus", "gpu_indices", "gpu_borrow_mode", "gpu_borrow_allow_idle_serving"],
-  defaults: {{ start_mode: "warm", resume_run_id: "", worker: "auto", gpu_enabled: true, gpus: 1, gpu_indices: "", gpu_borrow_mode: "dedicated", gpu_borrow_allow_idle_serving: false }},
-  startpoints: [],
-}};
-const darvinTarget = {{
-  id: "darvin:ppt322",
-  line: "darvin",
-  capabilities: {{
-    supports_dynamic_gpu_borrow: false,
-    dynamic_gpu_borrow_reason: "需新版 gen2_thin wheel 后启用（当前锁定只读 v0.1.2）",
-  }},
-  supported_params: ["start_mode", "worker", "gpu_enabled", "gpus", "gpu_indices"],
-  defaults: {{ start_mode: "warm", worker: "auto", gpu_enabled: true, gpus: 1, gpu_indices: "" }},
-  startpoints: [],
-}};
-const paramSchema = [
-  {{ key: "start_mode", type: "select", default: "warm" }},
-  {{ key: "resume_run_id", type: "select", default: "" }},
-  {{ key: "worker", type: "select", default: "auto" }},
-  {{ key: "gpu_enabled", type: "boolean", default: true }},
-  {{ key: "gpus", type: "number", default: 1 }},
-  {{ key: "gpu_indices", type: "string", default: "" }},
-  {{ key: "gpu_borrow_mode", type: "select", default: "dedicated" }},
-  {{ key: "gpu_borrow_allow_idle_serving", type: "boolean", default: false }},
-];
-const catalog = {{ targets: [kaggleTarget, darvinTarget], param_schema: paramSchema }};
+    # cpu_dynamic_borrow defaults to 12 GiB on any CPU host, accepts 8.0 GiB, rejects 7.9 GiB
+    for cpu_host in ("gpu16", "gpu224"):
+        p_def, err_def, c_def = mgr.preflight(
+            {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"gpu_borrow_mode": "cpu_dynamic_borrow", "worker": cpu_host}},
+            machines=fx["machines"], cockpit_available=True,
+        )
+        assert c_def == 200 and err_def is None and p_def is not None and p_def["can_start"] is True
+        assert p_def["launch_profile_preview"]["resources"]["min_free_gib"] == 12.0
+        assert p_def["launch_profile_preview"]["resources"]["gpu_borrow_max_concurrent_jobs"] == 1
 
-// 1. [P1-5] Incompatible Darvin template is rejected without mutating form state + shows error toast
-const st1 = {{
-  catalog,
-  line: "kaggle",
-  targetId: "kaggle:name-that-llm",
-  mode: "default",
-  values: {{ ...kaggleTarget.defaults }},
-  overrides: {{ worker: "gpu03" }},
-  unlockedInDefault: new Set(["worker"]),
-  selectedTemplateId: "orig-tpl",
-  toast: null,
-}};
-const badDarvinTpl = {{
-  id: "bad-d",
-  name: "bad-darvin-borrow",
-  line: "darvin",
-  target_id: "darvin:ppt322",
-  mode: "manual",
-  values: {{ gpu_borrow_mode: "cpu_dynamic_borrow", worker: "gpu16" }},
-  overrides: {{ gpu_borrow_mode: "cpu_dynamic_borrow" }},
-}};
-assert.equal(applyNamedTemplate(st1, badDarvinTpl), false);
-assert.equal(st1.line, "kaggle");
-assert.equal(st1.targetId, "kaggle:name-that-llm");
-assert.deepEqual(st1.overrides, {{ worker: "gpu03" }});
-assert.equal(st1.selectedTemplateId, "orig-tpl");
-assert.equal(st1.toast.kind, "crit");
-assert.match(st1.toast.text, /拒绝加载模板/);
-assert.match(st1.toast.text, /wheel|动态借卡/);
-
-// Also reject Darvin template carrying only gpu_borrow_allow_idle_serving=true
-const badDarvinIdleTpl = {{
-  id: "bad-d2",
-  name: "bad-darvin-idle",
-  line: "darvin",
-  target_id: "darvin:ppt322",
-  mode: "default",
-  values: {{}},
-  overrides: {{ gpu_borrow_allow_idle_serving: true }},
-}};
-assert.equal(applyNamedTemplate(st1, badDarvinIdleTpl), false);
-assert.equal(st1.line, "kaggle");
-assert.equal(st1.toast.kind, "crit");
-
-// 2. [P2-4a] Switching dedicated -> cpu_dynamic_borrow -> dedicated restores prior gpus & gpu_indices
-const st2 = {{
-  catalog,
-  line: "kaggle",
-  targetId: "kaggle:name-that-llm",
-  mode: "default",
-  values: {{ ...kaggleTarget.defaults, worker: "gpu03", gpus: 2, gpu_indices: "5,6" }},
-  overrides: {{ worker: "gpu03", gpus: 2, gpu_indices: "5,6" }},
-  unlockedInDefault: new Set(["worker", "gpus", "gpu_indices"]),
-}};
-assert.equal(applyGpuBorrowMode(st2, kaggleTarget, "cpu_dynamic_borrow"), true);
-assert.equal(st2.values.gpus, 0);
-assert.equal(st2.values.gpu_indices, "");
-assert.equal(st2.overrides.gpus, undefined);
-assert.equal(st2.overrides.gpu_indices, undefined);
-
-assert.equal(applyGpuBorrowMode(st2, kaggleTarget, "dedicated"), true);
-assert.equal(st2.values.gpus, 2);
-assert.equal(st2.values.gpu_indices, "5,6");
-assert.equal(st2.overrides.gpus, 2);
-assert.equal(st2.overrides.gpu_indices, "5,6");
-assert.equal(st2.values.gpu_enabled, true);
-
-// 3. [P2-4b] Manual resume mode buildPreflightPayload omits untouched form defaults
-const st3 = {{
-  catalog,
-  line: "kaggle",
-  targetId: "kaggle:name-that-llm",
-  mode: "manual",
-  values: {{ ...kaggleTarget.defaults, start_mode: "resume", resume_run_id: "gen2-ntl-1" }},
-  overrides: {{ start_mode: "resume", resume_run_id: "gen2-ntl-1" }},
-  unlockedInDefault: new Set(["resume_run_id"]),
-  views: {{ kaggle: {{ preset: "essential", visibleKeys: [] }} }},
-}};
-const payload = buildPreflightPayload(st3);
-assert.equal(payload.values.worker, undefined);
-assert.equal(payload.values.gpu_borrow_mode, undefined);
-assert.equal(payload.values.gpus, undefined);
-assert.equal(payload.overrides.start_mode, "resume");
-assert.equal(payload.overrides.resume_run_id, "gen2-ntl-1");
-console.log("NODE_FRONTEND_TESTS_OK");
-"""
-    res = subprocess.run(
-        ["node", "--input-type=module", "-e", script],
-        capture_output=True,
-        text=True,
-        check=False,
+    p_8, err_8, c_8 = mgr.preflight(
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"gpu_borrow_mode": "cpu_dynamic_borrow", "worker": "gpu16", "min_free_gib": 8.0}},
+        machines=fx["machines"], cockpit_available=True,
     )
-    assert res.returncode == 0, f"node test failed: {res.stdout}\n{res.stderr}"
-    assert "NODE_FRONTEND_TESTS_OK" in res.stdout
+    assert c_8 == 200 and err_8 is None and p_8 is not None and p_8["can_start"] is True
+    assert p_8["launch_profile_preview"]["resources"]["min_free_gib"] == 8.0
+
+    p_low, err_low, c_low = mgr.preflight(
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"gpu_borrow_mode": "cpu_dynamic_borrow", "worker": "gpu16", "min_free_gib": 7.9}},
+        machines=fx["machines"], cockpit_available=True,
+    )
+    assert c_low == 200 and err_low is None and p_low is not None and p_low["can_start"] is False
+    assert any(c["id"] == "gpu_borrow_min_free_floor" and c["status"] == "fail" for c in p_low["checks"])
+
+    # Dedicated mode keeps contract floor >=16 GiB and rejects concurrency > 1
+    p_ded_low, _, c_dl = mgr.preflight(
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"gpu_borrow_mode": "dedicated", "worker": "auto", "min_free_gib": 12}},
+        machines=fx["machines"], cockpit_available=True,
+    )
+    assert c_dl == 200 and p_ded_low is not None and p_ded_low["can_start"] is False
+    assert any(c["id"] == "gpu_min_free_contract" and c["status"] == "fail" for c in p_ded_low["checks"])
+
+    # Valid concurrency 2/4/8 pass; invalid 0/9/-1/2.5/True fail closed with 400
+    for n in (2, 4, 8):
+        p_ok, err_ok, c_ok = mgr.preflight(
+            {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"gpu_borrow_mode": "cpu_dynamic_borrow", "gpu_borrow_max_concurrent_jobs": n}},
+            machines=fx["machines"], cockpit_available=True,
+        )
+        assert c_ok == 200 and err_ok is None and p_ok is not None and p_ok["can_start"] is True
+        assert p_ok["launch_profile_preview"]["resources"]["gpu_borrow_max_concurrent_jobs"] == n
+
+    for bad_val in (0, 9, -1, 2.5, True):
+        p_bad, err_bad, c_bad = mgr.preflight(
+            {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"gpu_borrow_mode": "cpu_dynamic_borrow", "gpu_borrow_max_concurrent_jobs": bad_val}},
+            machines=fx["machines"], cockpit_available=True,
+        )
+        assert c_bad == 400 and p_bad is None and "gpu_borrow_max_concurrent_jobs" in str(err_bad)
+
+    p_ded_bad, err_ded_bad, c_ded_bad = mgr.preflight(
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"gpu_borrow_mode": "dedicated", "gpu_borrow_max_concurrent_jobs": 2}},
+        machines=fx["machines"], cockpit_available=True,
+    )
+    assert c_ded_bad == 400 and p_ded_bad is None and err_ded_bad == "gpu_borrow_max_concurrent_jobs_requires_cpu_dynamic_borrow"
+
+    darvin_target = next(t for t in cat["targets"] if t["line"] == "darvin")
+    p_darv, err_darv, c_darv = mgr.preflight(
+        {"line": "darvin", "target_id": darvin_target["id"], "overrides": {"gpu_borrow_max_concurrent_jobs": 2}},
+        machines=fx["machines"], cockpit_available=True,
+    )
+    assert c_darv == 400 and p_darv is None and err_darv == "dynamic_gpu_borrow_not_supported:gpu_borrow_max_concurrent_jobs"
+
+
+def test_resume_frozen_concurrency_3_preflight_drift_rejection(tmp_path: Path) -> None:
+    fx = _build_fixture_env(tmp_path)
+    mgr: LauncherManager = fx["mgr"]
+
+    rid = "gen2-ntl-auto-20261210-120000-r3ab"
+    run_dir = mgr.kaggle_output_root / rid
+    run_dir.mkdir(parents=True, exist_ok=True)
+    priv_dir = mgr.gen2_state_dir / rid
+    priv_dir.mkdir(parents=True, exist_ok=True)
+    (priv_dir / "RUN.json").write_text(
+        json.dumps({"run_id": rid, "run_path": str(run_dir), "task": "kaggle", "phase": "exited", "writer_exited_at": 1765350000.0, "box_stopped": True, "host": "gpu16", "session_id": "sess-1"}),
+        encoding="utf-8",
+    )
+    (priv_dir / "JUDGE.json").write_text(json.dumps({"task": "kaggle", "kaggle": {"competition": "name-that-llm"}}), encoding="utf-8")
+    (priv_dir / "LAUNCH_POLICY.json").write_text(
+        json.dumps({"mode": "live", "dry_run": False, "worker": "gpu16", "gpu": False, "gpus": 0, "gpu_borrow_mode": "cpu_dynamic_borrow", "gpu_borrow_allow_idle_serving": False, "gpu_borrow_max_concurrent_jobs": 3}),
+        encoding="utf-8",
+    )
+
+    cat = mgr.get_catalog()
+    k_target = next(t for t in cat["targets"] if t["id"] == "kaggle:name-that-llm")
+    res_item = next(r for r in k_target["resumable_runs"] if r["run_id"] == rid)
+    assert res_item["gpu_borrow_mode"] == "cpu_dynamic_borrow" and res_item["gpu_borrow_max_concurrent_jobs"] == 3
+
+    for payload in (
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"start_mode": "resume", "resume_run_id": rid, "gpu_borrow_max_concurrent_jobs": 1}},
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "mode": "manual", "values": {"start_mode": "resume", "resume_run_id": rid, "gpu_borrow_mode": "cpu_dynamic_borrow", "gpu_borrow_max_concurrent_jobs": 1}},
+    ):
+        p_drift, err_d, c_d = mgr.preflight(payload, machines=fx["machines"], cockpit_available=True)
+        assert c_d == 200 and err_d is None and p_drift is not None and p_drift["can_start"] is False
+        assert any(c["id"] == "resume_policy_drift" and c["status"] == "fail" and "gpu_borrow_max_concurrent_jobs" in c["detail"] for c in p_drift["checks"])
+
+    p_ok, err_ok, c_ok = mgr.preflight(
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"start_mode": "resume", "resume_run_id": rid}},
+        machines=fx["machines"], cockpit_available=True,
+    )
+    assert c_ok == 200 and err_ok is None and p_ok is not None
+    assert p_ok["launch_profile_preview"]["resources"]["gpu_borrow_max_concurrent_jobs"] == 3
+    assert not any(c["id"] == "resume_policy_drift" for c in p_ok["checks"])

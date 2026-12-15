@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from board.gen2 import _pid_is_alive
+from board.io_utils import finite_float as _finite_float
+from board.io_utils import read_json_dict_tolerant as _read_json_safe
 
 try:
     import yaml  # type: ignore
@@ -17,16 +19,6 @@ except ImportError:  # pragma: no cover
     yaml = None  # type: ignore
 
 _TERMINAL_DARVIN = {"SUCCEEDED", "FAILED", "CANCELLED", "CANCELED", "TIMEOUT"}
-
-
-def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        if not path.is_file():
-            return None
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        return raw if isinstance(raw, dict) else None
-    except (OSError, ValueError):
-        return None
 
 
 def _read_yaml_safe(path: Path) -> Optional[Dict[str, Any]]:
@@ -120,6 +112,39 @@ def _read_darvin_sqlite_ro(db_path: Path) -> Optional[Dict[str, Any]]:
             pass
 
 
+def _new_darvin_board_entry(
+    slug: str,
+    *,
+    subnet_id: Any = None,
+    title: Optional[str] = None,
+    protocol: Any = None,
+    direction: str = "max",
+) -> Dict[str, Any]:
+    return {
+        "slug": slug,
+        "subnet_id": subnet_id,
+        "title": str(title or slug),
+        "protocol": protocol,
+        "direction": direction,
+        "online_best": None,
+        "round2_submission": None,
+        "dev_metric": None,
+        "best_score": None,
+        "latest_score": None,
+        "best_candidate_id": None,
+        "candidate_count": 0,
+        "binding_count": 0,
+        "job_count": 0,
+        "succeeded_jobs": 0,
+        "active_jobs": 0,
+        "failed_jobs": 0,
+        "latest_job_status": None,
+        "latest_updated_at": None,
+        "local_results_count": 0,
+        "ledger_runs": [],
+    }
+
+
 def load_darvin_line(
     *,
     repo_dir: Optional[Path],
@@ -145,29 +170,13 @@ def load_darvin_line(
                     subnet_to_slug[sid] = slug
                 scoring = doc.get("scoring") if isinstance(doc.get("scoring"), dict) else {}
                 direction = "min" if str(scoring.get("direction") or "").lower().startswith("min") else "max"
-                boards[slug] = {
-                    "slug": slug,
-                    "subnet_id": sid,
-                    "title": str(doc.get("title") or slug),
-                    "protocol": doc.get("protocol"),
-                    "direction": direction,
-                    "online_best": None,
-                    "round2_submission": None,
-                    "dev_metric": None,
-                    "best_score": None,
-                    "latest_score": None,
-                    "best_candidate_id": None,
-                    "candidate_count": 0,
-                    "binding_count": 0,
-                    "job_count": 0,
-                    "succeeded_jobs": 0,
-                    "active_jobs": 0,
-                    "failed_jobs": 0,
-                    "latest_job_status": None,
-                    "latest_updated_at": None,
-                    "local_results_count": 0,
-                    "ledger_runs": [],
-                }
+                boards[slug] = _new_darvin_board_entry(
+                    slug,
+                    subnet_id=sid,
+                    title=doc.get("title"),
+                    protocol=doc.get("protocol"),
+                    direction=direction,
+                )
 
         # Load competitions/*/MANIFEST.yaml
         cdir = repo_dir / "competitions"
@@ -182,29 +191,12 @@ def load_darvin_line(
                     subnet_to_slug[sid] = slug
                 entry = boards.setdefault(
                     slug,
-                    {
-                        "slug": slug,
-                        "subnet_id": sid,
-                        "title": str(doc.get("title") or slug),
-                        "protocol": doc.get("protocol"),
-                        "direction": "max",
-                        "online_best": None,
-                        "round2_submission": None,
-                        "dev_metric": None,
-                        "best_score": None,
-                        "latest_score": None,
-                        "best_candidate_id": None,
-                        "candidate_count": 0,
-                        "binding_count": 0,
-                        "job_count": 0,
-                        "succeeded_jobs": 0,
-                        "active_jobs": 0,
-                        "failed_jobs": 0,
-                        "latest_job_status": None,
-                        "latest_updated_at": None,
-                        "local_results_count": 0,
-                        "ledger_runs": [],
-                    },
+                    _new_darvin_board_entry(
+                        slug,
+                        subnet_id=sid,
+                        title=doc.get("title"),
+                        protocol=doc.get("protocol"),
+                    ),
                 )
                 if sid is not None and entry.get("subnet_id") is None:
                     entry["subnet_id"] = sid
@@ -256,29 +248,12 @@ def load_darvin_line(
                     continue
                 entry = boards.setdefault(
                     slug,
-                    {
-                        "slug": slug,
-                        "subnet_id": study.get("ui_subnet_id"),
-                        "title": str(study.get("title") or slug),
-                        "protocol": None,
-                        "direction": str(study.get("direction") or "max"),
-                        "online_best": None,
-                        "round2_submission": None,
-                        "dev_metric": None,
-                        "best_score": None,
-                        "latest_score": None,
-                        "best_candidate_id": None,
-                        "candidate_count": 0,
-                        "binding_count": 0,
-                        "job_count": 0,
-                        "succeeded_jobs": 0,
-                        "active_jobs": 0,
-                        "failed_jobs": 0,
-                        "latest_job_status": None,
-                        "latest_updated_at": None,
-                        "local_results_count": 0,
-                        "ledger_runs": [],
-                    },
+                    _new_darvin_board_entry(
+                        slug,
+                        subnet_id=study.get("ui_subnet_id"),
+                        title=study.get("title"),
+                        direction=str(study.get("direction") or "max"),
+                    ),
                 )
                 direction = str(study.get("direction") or entry.get("direction") or "max")
                 entry["direction"] = direction
@@ -424,12 +399,8 @@ def load_rsi_research_line(
                         return default
 
                     def _safe_fw_float(v: Any, default: float = 0.0) -> float:
-                        if isinstance(v, bool):
-                            return default
-                        try:
-                            return float(v)
-                        except (TypeError, ValueError):
-                            return default
+                        parsed = _finite_float(v)
+                        return parsed if parsed is not None else default
 
                     firewall = {
                         "campaign_id": str(fw.get("campaign_id") or "") or None,
@@ -567,14 +538,23 @@ def load_authoritative_gpu_leases(
                         }
                     )
 
-    # Supplement with active Gen 2 runs if lease not yet in sched snapshot
+    # Supplement with active Gen 2 runs AND unverified-stop crashed runs that still hold GPU leases (BASE-P1-1)
     for gr in gen2_runs:
-        if gr.get("effective_status") != "running":
+        eff_st = str(gr.get("effective_status") or "").strip().lower()
+        is_unverified_crash_lease = (
+            eff_st == "crashed"
+            and gr.get("holds_gpu_lease") is True
+            and gr.get("box_stopped") is not True
+        )
+        if eff_st != "running" and not is_unverified_crash_lease:
+            continue
+        if gr.get("holds_gpu_lease") is False:
             continue
         gl = gr.get("gpu_lease")
         if not isinstance(gl, dict) or not gl.get("active", True):
             continue
-        if _pid_is_alive(gl.get("controller_pid")) is False:
+        # Controller PID exit is NOT container removal proof for unverified-stop crashed runs.
+        if not is_unverified_crash_lease and _pid_is_alive(gl.get("controller_pid")) is False:
             continue
         lease_until = gl.get("lease_until") or gl.get("deadline_epoch")
         if isinstance(lease_until, (int, float)) and float(lease_until) < now_ts - 120.0:
@@ -611,7 +591,7 @@ def load_authoritative_gpu_leases(
                     "run_id": run_id,
                     "container_id": gl.get("container_id") or gr.get("container_id"),
                     "container_name": gl.get("container_name") or gr.get("container_name"),
-                    "status": "running",
+                    "status": "crashed_lease_held" if is_unverified_crash_lease else "running",
                     "exclusive": bool(gl.get("exclusive", True)),
                     "mib": gl.get("mib"),
                     "allocated_epoch": gl.get("allocated_epoch") or gl.get("lease_started_at"),

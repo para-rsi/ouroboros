@@ -335,12 +335,20 @@ def test_s3_strict_identity_ruler_selected_startpoint_and_hook_prior_isolation(t
     (fake_tops / "trajectory_ops").mkdir(parents=True)
     (fake_tops / "trajectory_ops" / "__init__.py").write_text("", encoding="utf-8")
     (fake_tops / "trajectory_ops" / "cli.py").write_text(
-        "import argparse, json\nfrom pathlib import Path\n"
+        "import argparse, json, sys\nfrom pathlib import Path\n"
+        "if sys.argv[1:] == ['capabilities']:\n"
+        "    print(json.dumps({'schema': 'trajectory-ops-capabilities-v1', 'cli_version': '0.3.0', 'u_local_contract_version': 'v2', 'capabilities': ['u_local_shared_candidate_v2'], 'u_local_flags': []}))\n"
+        "    raise SystemExit(0)\n"
         "p = argparse.ArgumentParser(); s = p.add_subparsers(); u = s.add_parser('u-local')\n"
-        "u.add_argument('--run-id'); u.add_argument('--output-dir'); u.add_argument('--prior-u-local-dir')\n"
-        "a, _ = p.parse_known_args(); out = Path(a.output_dir); out.mkdir(parents=True, exist_ok=True)\n"
-        "(out / 'DEV_BRIEF_NEXT.md').write_text('# Brief\\n'); (out / 'TREE_NEXT.md').write_text('# Tree\\n')\n"
-        "(out / 'U_REPORT.json').write_text(json.dumps({'run_id': a.run_id, 'lane': 'live', 'status': 'ok', 'prior_u_local_dir': a.prior_u_local_dir}))\n",
+        "u.add_argument('--run-id'); u.add_argument('--publish-run-dir'); u.add_argument('--launch-context'); u.add_argument('--prior-u-local-dir')\n"
+        "a, _ = p.parse_known_args(); pub = Path(a.publish_run_dir) / 'u-local'; gen = pub / 'generations' / 'att-1-1111111111111111'; gen.mkdir(parents=True, exist_ok=True)\n"
+        "lc = json.loads(Path(a.launch_context).read_text(encoding='utf-8'))\n"
+        "auth = bool(lc.get('update_tree_if_uncontested') and lc.get('tree_writeback_reserved'))\n"
+        "(gen / 'DEV_BRIEF_NEXT.md').write_text('# Brief\\n'); (gen / 'TREE_NEXT.md').write_text('# Tree\\n')\n"
+        "(gen / 'U_REPORT.json').write_text(json.dumps({'run_id': a.run_id, 'lane': 'live', 'status': 'ok', 'prior_u_local_dir': a.prior_u_local_dir}))\n"
+        "(gen / 'PUBLISH_META.json').write_text(json.dumps({'run_id': a.run_id, 'line': 'kaggle', 'competition': lc.get('target_slug'), 'publish_authorized': auth}))\n"
+        "(pub / 'CURRENT.json').write_text(json.dumps({'schema': 'u-local-current-v1', 'generation_id': 'att-1-1111111111111111', 'generation_rel': 'generations/att-1-1111111111111111'}))\n"
+        "print(json.dumps({'status': 'ok', 'generation_id': 'att-1-1111111111111111', 'publish_result': {'ok': True, 'status': 'ok', 'u_local_dir': str(pub), 'tree_next_path': str(gen / 'TREE_NEXT.md')}}))\n",
         encoding="utf-8",
     )
     # Clean out other runs under kaggle_output_root except the foreign `other-ntl-benchmark` run
@@ -359,12 +367,23 @@ def test_s3_strict_identity_ruler_selected_startpoint_and_hook_prior_isolation(t
     (priv2 / "RUN.json").write_text(json.dumps({"phase": "sealed", "writer_exited_at": 1796800000.0}), encoding="utf-8")
     (priv2 / "JUDGE.json").write_text(json.dumps({"task": "kaggle", "kaggle": expected_a}), encoding="utf-8")
 
-    hook_src = mgr._build_post_run_hook_script(
+    mgr.trajectory_ops_dir = fake_tops
+    from board.tree_handoff import build_u_local_launch_context
+    cfg2 = mgr._build_post_run_cfg(
         run_id=run2_id, run_dir=run2_dir, meta_dir=meta2, attempt_id="att-1", unit_name="u.service",
         line="kaggle", target_id="kaggle:name-that-llm", target_name="NTL",
         post_run={"auto_u_local": True, "update_tree_if_uncontested": False, "notify_on_complete": True},
         tree_path=None, tree_writeback_reserved=False, python_path=sys.executable, target_slug="name-that-llm",
-    ).replace(str(mgr.trajectory_ops_dir), str(fake_tops))
+    )
+    lc2 = build_u_local_launch_context(cfg2, launch_status="launched")
+    (meta2 / "u_local_launch.json").write_text(json.dumps(lc2), encoding="utf-8")
+    hook_src = mgr._build_post_run_hook_script(
+        launch_cfg_digest=lc2["launch_cfg_digest"],
+        run_id=run2_id, run_dir=run2_dir, meta_dir=meta2, attempt_id="att-1", unit_name="u.service",
+        line="kaggle", target_id="kaggle:name-that-llm", target_name="NTL",
+        post_run={"auto_u_local": True, "update_tree_if_uncontested": False, "notify_on_complete": True},
+        tree_path=None, tree_writeback_reserved=False, python_path=sys.executable, target_slug="name-that-llm",
+    )
     hf = meta2 / "hook.py"
     hf.write_text(hook_src, encoding="utf-8")
     res = subprocess.run([sys.executable, "-B", str(hf)], env={**os.environ, "SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"}, capture_output=True, text=True)
@@ -374,7 +393,8 @@ def test_s3_strict_identity_ruler_selected_startpoint_and_hook_prior_isolation(t
     assert ev["u_local"]["prior_u_local_dir"] is None
     # S2: Because update_tree_if_uncontested=False & tree_writeback_reserved=False, PUBLISH_META records publish_authorized=False
     #     and Board MUST NOT select run2's TREE_NEXT.md!
-    pm2 = json.loads((run2_dir / "u-local" / "PUBLISH_META.json").read_text(encoding="utf-8"))
+    cur2 = json.loads((run2_dir / "u-local" / "CURRENT.json").read_text(encoding="utf-8"))
+    pm2 = json.loads((run2_dir / "u-local" / cur2["generation_rel"] / "PUBLISH_META.json").read_text(encoding="utf-8"))
     assert pm2["publish_authorized"] is False
     assert not (meta2 / "tree_next_handoff.json").exists()
     assert discover_latest_published_tree_next(

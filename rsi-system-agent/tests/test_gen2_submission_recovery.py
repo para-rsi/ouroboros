@@ -12,18 +12,30 @@ import pytest
 from integrations.gen2_ops import kaggle_runtime
 from integrations.gen2_ops._host import write_object
 from integrations.gen2_ops.kaggle_account import _sdk
-from integrations.gen2_ops.kaggle_bridge import KaggleBridge, PlatformUnavailable
+from integrations.gen2_ops.kaggle_bridge import KaggleBridge, PlatformRejected, PlatformUnavailable
+from integrations.gen2_ops.run_policy import _build_platform_policy
 from integrations.gen2_thin.board import publish_board
-from integrations.gen2_thin.platform import Submissions
+from integrations.gen2_thin.platform import Submissions, closeout_platform
+from integrations.gen2_thin.service import Host
 from scripts import gen2_run
 from test_gen2_thin_ops import fixture_task, setup_delivery, stamp
 
 
 class _StubPlatform:
-    def __init__(self, *, remaining_today: int = 3, lose_submit: bool = False, submit_persists: bool = True):
+    def __init__(
+        self,
+        *,
+        remaining_today: int = 3,
+        lose_submit: bool = False,
+        submit_persists: bool = True,
+        decrement_quota: bool = False,
+        score_status: str = 'scored',
+    ):
         self.remaining_today = remaining_today
         self.lose_submit = lose_submit
         self.submit_persists = submit_persists
+        self.decrement_quota = decrement_quota
+        self.score_status = score_status
         self.calls = Counter()
         self.submitted_messages: dict[str, str] = {}
         self.reconcile_override = None
@@ -47,6 +59,10 @@ class _StubPlatform:
             }
         if op == 'submit':
             msg = payload['message']
+            if self.decrement_quota:
+                if self.remaining_today <= 0:
+                    raise RuntimeError('daily_quota_exhausted')
+                self.remaining_today -= 1
             if self.submit_persists:
                 self.submitted_messages[msg] = f'ref-{len(self.submitted_messages) + 1}'
             if self.lose_submit:
@@ -58,6 +74,8 @@ class _StubPlatform:
             ref = self.submitted_messages.get(payload['message'])
             return {'ref': ref} if ref else {'ref': None, 'status': 'unknown'}
         if op == 'score':
+            if self.score_status != 'scored':
+                return {'ref': payload['ref'], 'status': self.score_status}
             return {'ref': payload['ref'], 'status': 'scored', 'public_score': self.score_value}
         if op == 'selection':
             return {'confirmed_refs': list(self.submitted_messages.values()), 'confirmed_at': 1.0, 'evidence': 'stub'}
@@ -97,7 +115,7 @@ def test_release_pending_upload_requires_authoritative_absent_and_unconsumed_quo
     binding = fixture_task(tmp_path)
     run, identity = setup_delivery(tmp_path, binding)
     platform = _StubPlatform(remaining_today=3, lose_submit=True, submit_persists=False)
-    bridge = KaggleBridge(run, binding, platform, clock=lambda: now)
+    bridge = KaggleBridge(run, binding, platform, clock=lambda: now, submission_end=now + 3600)
     item = bridge.enqueue('candidate', 'mid', identity)
     bridge.tick()  # queued -> submit
     bridge.tick()  # submit raises PlatformUnavailable, claim & submit_attempted persisted
@@ -166,6 +184,29 @@ def test_release_pending_upload_requires_authoritative_absent_and_unconsumed_quo
     bridge.tick()
     assert platform.calls['submit'] == 1
 
+    # A new outbox after UTC rollover still sees the unresolved delivery.
+    other = KaggleBridge.for_manual(
+        tmp_path / 'manual', platform, competition='contest', account='approved-test',
+        account_state=bridge.account_state, clock=lambda: now + 86400,
+    )
+    other.enqueue_manual(item_id='hv-duplicate', candidate_id='other', account='approved-test', message='hv-duplicate',
+                         artifact_path=before_outbox['artifact_path'])
+    other.tick()
+    other.tick()
+    assert other.submission_status()['items'][0]['blocked_reason'] == 'same_artifact_pending_reconciliation'
+    assert platform.calls['submit'] == 1
+
+    # Yesterday's ambiguous write may consume today's last slot even for a different file.
+    another = tmp_path / 'another.csv'
+    another.write_text('id,prediction\n3,0.2\n4,0.3\n')
+    other.enqueue_manual(item_id='hv-other', candidate_id='different', account='approved-test',
+                         message='hv-other', artifact_path=another)
+    platform.remaining_today = 1
+    other.tick(item_id='hv-other')
+    other.tick(item_id='hv-other')
+    assert other.submission_status('different')['items'][0]['blocked_reason'] == 'submission_quota_or_final_reserve'
+    assert platform.calls['submit'] == 1
+
     # Positive case: authoritative same-operation absent proof with quota_consumed is False and explicit proof_source.
     platform.reconcile_override = lambda row: {
         'ref': None,
@@ -193,6 +234,8 @@ def test_release_pending_upload_requires_authoritative_absent_and_unconsumed_quo
     # Subsequent tick must never resend a released item.
     bridge.tick()
     assert platform.calls['submit'] == 1
+    other.tick(item_id='hv-duplicate')
+    assert platform.calls['submit'] == 2
 
 
 def test_release_pending_upload_promotes_to_score_wait_when_platform_confirms_ref(tmp_path):
@@ -273,10 +316,27 @@ def test_kaggle_account_sdk_reconcile_never_fabricates_absent(monkeypatch):
 
     # 1. Confirmed hit with ref -> preserves exact {'ref': ...} contract.
     class _HitApi(_BaseApi):
-        def competition_submissions(self, comp, page_token=None, page_size=50, page_number=1):
-            return [SimpleNamespace(description='msg-hit', ref='sub-42')] if page_number == 1 else []
+        submitted = None
 
-    assert _run_sdk(_HitApi(), 'msg-hit') == {'ref': 'sub-42'}
+        def competitions_list(self, search):
+            return [SimpleNamespace(ref=search, maxDailySubmissions=1)]
+
+        def competition_submissions(self, comp, page_token=None, page_size=50, page_number=1):
+            return [SimpleNamespace(description='msg-hit', ref='sub-42', date=self.submitted)] if page_number == 1 else []
+
+    api = _HitApi()
+    assert _run_sdk(api, 'msg-hit') == {'ref': 'sub-42'}
+
+    # Receipt identity survives missing dates. Only today's own claims require evidence.
+    request = dict(row_base, reserve_final=1, claim_messages=['msg-hit'])
+    unknown = _sdk('quota', request, api=api)
+    assert unknown['status'] == 'quota_unavailable' and 'remaining_today' not in unknown
+    unrelated = _sdk('quota', dict(request, claim_messages=['other']), api=api)
+    assert unrelated['remaining_today'] == 1 and unrelated['counted_messages'] == []
+    api.submitted = datetime.now(timezone.utc)
+    exhausted = _sdk('quota', request, api=api)
+    assert exhausted['status'] == 'ready' and exhausted['remaining_today'] == 0
+    assert exhausted['counted_messages'] == ['msg-hit']
 
     # 2. Unmatched message on non-empty list -> unknown (NEVER absent).
     unmatched = _run_sdk(_HitApi(), 'msg-missing')
@@ -352,7 +412,7 @@ def _setup_sealed_reconcile_run(tmp_path: Path, binding, platform, *, now: float
     run_path = tmp_path / 'public-run'
     private.mkdir(parents=True)
     run_path.mkdir(parents=True)
-    (state_root / '_kaggle-accounts').mkdir(parents=True)
+    (state_root / '_kaggle-accounts').mkdir(mode=0o700, parents=True)
 
     run_dir_delivery, identity = setup_delivery(tmp_path, binding)
     # Mirror promoted artifact under private/host/promoted/candidate so KaggleBridge uses private as host root.
@@ -558,3 +618,280 @@ def test_cli_reconcile_platform_release_promotes_and_refreshes_board_when_confir
     pub_board = json.loads((run_path / 'BOARD_SUMMARY.json').read_text(encoding='utf-8'))
     row = pub_board['submissions']['jobs'][0]
     assert row['stage'] == 'score_wait' and row['ref'] == 'ref-1'
+
+
+def _make_closeout_fixture(tmp_path: Path, *, account: str = 'zhitaoz'):
+    now = 1_796_480_000.0
+    binding = fixture_task(tmp_path, direction='maximize', account=account)
+    priv, ident_win = setup_delivery(tmp_path, binding)
+    run_dir = tmp_path / 'public-run'
+    run_dir.mkdir(parents=True, exist_ok=True)
+    t0_dir = priv / 'host' / 'promoted' / 't0'
+    t0_dir.mkdir(parents=True, exist_ok=True)
+    t0_csv = t0_dir / 'submission.csv'
+    t0_csv.write_text('id,prediction\n3,0.1\n4,0.2\n', encoding='utf-8')
+    from gen2_harness.contracts import artifact_hash, digest
+    ident_t0 = {'kind': 'directory', 'sha256': artifact_hash(t0_dir), 'entry': 'submission.csv', 'entry_sha256': digest(t0_csv)}
+    t0 = {'id': 't0', 'identity': ident_t0, 'dev_score': 0.50, 'delivery': {'baseline': 'frozen_t0'}}
+    rows = [{
+        'id': 'candidate', 'state': 'scored', 'dev_score': 0.85,
+        'identity': ident_win, 'test_pred': None,
+        'delivery': {'delivery_ready': True, 'delivery_valid': True},
+    }]
+    evals = SimpleNamespace(rows=lambda: rows, status=lambda cid: next(r for r in rows if r['id'] == cid))
+    return now, binding, priv, run_dir, t0, evals, ident_win
+
+
+def test_main_ack_refuses_default_cross_role_cross_account_and_mismatch(tmp_path):
+    """Default, cross-role, cross-account, and subs/bridge mismatch must fail closed across all layers."""
+    now, binding, priv, run_dir, t0, evals, ident_win = _make_closeout_fixture(tmp_path, account='zhitaoz')
+    platform = _StubPlatform(remaining_today=4, decrement_quota=True)
+
+    # 1. Cross-role: allow_test_account_final=True must NOT grant zhitaoz(main); allow_main_ack=True must NOT grant test-only.
+    pol_main_no_ack = _build_platform_policy(
+        has_platform=True, task=binding.task, account_order=['zhitaoz'],
+        allow_test_account_final=True, allow_main_account_explicit_ack=False,
+    )
+    pol_test_only_stale_ack = _build_platform_policy(
+        has_platform=True, task=binding.task, account_order=['approved-test'],
+        allow_test_account_final=False, allow_main_account_explicit_ack=True,
+    )
+    assert pol_main_no_ack['final_allowed'] is False
+    assert pol_test_only_stale_ack['final_allowed'] is False
+
+    # 2. Mismatch: Submissions(ack=True) + KaggleBridge(ack=False) -> fail closed on single-account tick, status, Host, closeout.
+    bridge_no_ack = KaggleBridge(
+        priv, binding, platform, clock=lambda: now,
+        allow_test_account_final=True, allow_main_account_explicit_ack=False,
+        research_end=now + 300, submission_end=now + 600,
+    )
+    subs_mismatch = Submissions(
+        priv, evals, now + 300, now + 600, bridge=bridge_no_ack,
+        clock=lambda: now, account_order=['zhitaoz'], allow_main_account_explicit_ack=True,
+    )
+    assert subs_mismatch.status()['final_allowed'] is False
+    host = Host(run_dir, priv, evals, subs_mismatch, assets=None, deadline=now + 300, submission_end=now + 600, direction=1)
+    assert host._enrich_submission_status({'jobs': []})['final_allowed'] is False
+
+    subs_mismatch.request('candidate', 'mid')
+    subs_mismatch.tick()
+    assert subs_mismatch.status()['jobs'][0]['phase'] == 'failed'
+    assert subs_mismatch.status()['jobs'][0]['failure'] == 'main_account_requires_explicit_ack'
+
+    closeout_host = SimpleNamespace(
+        run=run_dir, private=priv, direction=1, task_type='csv', phase='sealed',
+        evals=evals, public_scores=bridge_no_ack.public_results, heartbeat=lambda: None,
+    )
+    _, closeout = closeout_platform(
+        closeout_host, bridge_no_ack, subs_mismatch, t0, 'kaggle',
+        final_slots=2, submission_end=now + 600, allow_test_account_final=True,
+        mid_readback_budget_sec=0.0, poll_interval=0.0, clock=lambda: now,
+        on_poll=subs_mismatch.tick, sleep=lambda _s: None,
+    )
+    assert closeout['final_action'] == 'skipped_approval_required'
+    assert closeout['allow_main_account_explicit_ack'] is False
+    assert platform.calls['submit'] == 0
+
+    # 3. Cross-role on KaggleBridge: allow_main_account_explicit_ack=True must NOT approve test FINAL.
+    bridge_main_ack = KaggleBridge(
+        priv, binding, platform, clock=lambda: now,
+        allow_test_account_final=False, allow_main_account_explicit_ack=True,
+        research_end=now + 300, submission_end=now + 600,
+    )
+    enq_test_fin = bridge_main_ack.enqueue('candidate', 'final', ident_win, account='approved-test')
+    assert enq_test_fin['status'] == 'queued'
+    bridge_main_ack.tick()
+    bridge_main_ack.tick()
+    item = next(i for i in bridge_main_ack.submission_status()['items'] if i['id'] == enq_test_fin['id'])
+    assert item['blocked_reason'] == 'round_approval_required'
+    assert platform.calls['submit'] == 0
+
+
+def test_unattempted_mid_yields_to_final_while_unknown_reconcile_never_treated_as_unattempted(tmp_path):
+    """Unattempted MID retires for FINAL under reserve_final=1, but attempted/unknown MID MUST NOT retire or re-upload."""
+    # Case A: Unattempted MID blocked by reserve_final -> retires and FINAL succeeds with explicit main ack.
+    now, binding, priv, run_dir, t0, evals, _ = _make_closeout_fixture(tmp_path / 'unattempted', account='zhitaoz')
+    clock_now = [now]
+    platform = _StubPlatform(remaining_today=1, decrement_quota=True)
+    bridge = KaggleBridge(
+        priv, binding, platform, clock=lambda: clock_now[0],
+        allow_test_account_final=False, allow_main_account_explicit_ack=True,
+        research_end=now + 300, submission_end=now + 600,
+    )
+    subs = Submissions(
+        priv, evals, now + 300, now + 600, bridge=bridge, clock=lambda: clock_now[0],
+        account_order=['zhitaoz'], allow_main_account_explicit_ack=True,
+    )
+    subs.request('candidate', 'mid')
+    for _ in range(3):
+        subs.tick()
+    mid_row = bridge.submission_status()['items'][0]
+    assert mid_row['blocked_reason'] == 'submission_quota_or_final_reserve'
+    assert KaggleBridge.is_unattempted_mid(mid_row) is True
+    assert platform.calls['submit'] == 0
+
+    host = SimpleNamespace(
+        run=run_dir, private=priv, direction=1, task_type='csv', phase='sealed',
+        evals=evals, public_scores=bridge.public_results, heartbeat=lambda: None,
+    )
+    _, closeout = closeout_platform(
+        host, bridge, subs, t0, 'kaggle', final_slots=2, submission_end=now + 600,
+        allow_test_account_final=False, mid_readback_budget_sec=0.0, poll_interval=10.0,
+        clock=lambda: clock_now[0], on_poll=subs.tick,
+        sleep=lambda s: clock_now.__setitem__(0, clock_now[0] + max(float(s), 60.0)),
+    )
+    assert closeout['final_action'] == 'enqueued_final'
+    assert closeout['allow_main_account_explicit_ack'] is True
+    assert platform.calls['submit'] == 1 and platform.remaining_today == 0
+    by_action = {i['action']: i for i in bridge.submission_status()['items']}
+    assert by_action['mid']['phase'] == 'failed' and by_action['mid']['failure'] == 'superseded_by_final'
+    assert by_action['final']['phase'] == 'scored'
+
+    # Case B: Attempted MID whose reconcile returns 7a unknown MUST NEVER be treated as unattempted or double-uploaded.
+    now_u, binding_u, priv_u, run_u, t0_u, evals_u, ident_u = _make_closeout_fixture(tmp_path / 'unknown', account='zhitaoz')
+    clock_u = [now_u]
+    plat_u = _StubPlatform(remaining_today=3, lose_submit=True, submit_persists=False, decrement_quota=True)
+    plat_u.reconcile_override = lambda _row: {
+        'ref': None, 'status': 'unknown', 'reason': 'kaggle_sdk_cannot_prove_absent_or_unconsumed_quota',
+    }
+    bridge_u = KaggleBridge(
+        priv_u, binding_u, plat_u, clock=lambda: clock_u[0],
+        allow_test_account_final=False, allow_main_account_explicit_ack=True,
+        research_end=now_u + 300, submission_end=now_u + 600,
+    )
+    subs_u = Submissions(
+        priv_u, evals_u, now_u + 300, now_u + 600, bridge=bridge_u, clock=lambda: clock_u[0],
+        account_order=['zhitaoz'], allow_main_account_explicit_ack=True,
+    )
+    subs_u.request('candidate', 'mid')
+    for _ in range(3):
+        subs_u.tick()
+    unk_row = bridge_u.submission_status()['items'][0]
+    assert unk_row['phase'] == 'submit' and unk_row.get('submit_attempted') and not unk_row.get('ref')
+    assert KaggleBridge.is_unattempted_mid(unk_row) is False
+    assert bridge_u.retire_unattempted_mid(unk_row['id']) is False
+    assert plat_u.calls['submit'] == 1
+
+    host_u = SimpleNamespace(
+        run=run_u, private=priv_u, direction=1, task_type='csv', phase='sealed',
+        evals=evals_u, public_scores=bridge_u.public_results, heartbeat=lambda: None,
+    )
+    _, closeout_u = closeout_platform(
+        host_u, bridge_u, subs_u, t0_u, 'kaggle', final_slots=2, submission_end=now_u + 600,
+        allow_test_account_final=False, mid_readback_budget_sec=0.0, poll_interval=10.0,
+        clock=lambda: clock_u[0], on_poll=subs_u.tick,
+        sleep=lambda s: clock_u.__setitem__(0, clock_u[0] + max(float(s), 600.0)),
+    )
+    assert closeout_u['final_action'] == 'reused_existing_submission'
+    assert plat_u.calls['submit'] == 1
+    assert bridge_u.submission_status()['items'][0]['phase'] == 'submit'
+    # Direct enqueue('final') within the submission window also reuses the unknown MID instead of double-uploading.
+    clock_u[0] = now_u + 10.0
+    direct = bridge_u.enqueue('candidate', 'final', ident_u, account='zhitaoz')
+    assert direct['status'] == 'reused_existing' and direct['id'] == unk_row['id']
+
+
+def test_failed_mid_with_ref_blocks_duplicate_final_in_closeout_and_direct_submit(tmp_path):
+    """A failed attempt that already got a platform ref must block duplicate FINAL in both closeout and direct tick."""
+    now, binding, priv, run_dir, t0, evals, ident_win = _make_closeout_fixture(tmp_path, account='zhitaoz')
+    clock_now = [now]
+    platform = _StubPlatform(remaining_today=4, decrement_quota=True, score_status='failed')
+    bridge = KaggleBridge(
+        priv, binding, platform, clock=lambda: clock_now[0],
+        allow_test_account_final=False, allow_main_account_explicit_ack=True,
+        research_end=now + 300, submission_end=now + 600,
+    )
+    subs = Submissions(
+        priv, evals, now + 300, now + 600, bridge=bridge, clock=lambda: clock_now[0],
+        account_order=['zhitaoz'], allow_main_account_explicit_ack=True,
+    )
+    subs.request('candidate', 'mid')
+    for _ in range(4):
+        subs.tick()
+    mid_row = bridge.submission_status()['items'][0]
+    assert mid_row['phase'] == 'failed' and mid_row['ref'] == 'ref-1' and mid_row['failure'] == 'scoring_failed'
+
+    host = SimpleNamespace(
+        run=run_dir, private=priv, direction=1, task_type='csv', phase='sealed',
+        evals=evals, public_scores=bridge.public_results, heartbeat=lambda: None,
+    )
+    _, closeout = closeout_platform(
+        host, bridge, subs, t0, 'kaggle', final_slots=2, submission_end=now + 600,
+        allow_test_account_final=False, mid_readback_budget_sec=0.0, poll_interval=10.0,
+        clock=lambda: clock_now[0], on_poll=subs.tick,
+        sleep=lambda s: clock_now.__setitem__(0, clock_now[0] + max(float(s), 60.0)),
+    )
+    assert closeout['final_action'] == 'skipped_existing_failed_submission'
+    assert closeout['final_submit_enqueued'] is False
+    assert closeout['final_enqueue_result']['ref'] == 'ref-1'
+    assert closeout['final_enqueue_result']['reused_existing'] is False
+    assert platform.calls['submit'] == 1
+
+    direct = bridge.enqueue('candidate', 'final', ident_win, account='zhitaoz')
+    assert direct['status'] == 'queued'
+    bridge.tick()
+    bridge.tick()
+    fin = next(i for i in bridge.submission_status()['items'] if i['id'] == direct['id'])
+    assert fin['phase'] == 'failed' and fin['failure'] == 'duplicate_of_failed_submission_with_ref'
+    assert fin['reused_from_id'] == mid_row['id']
+    assert platform.calls['submit'] == 1
+
+
+def test_reconcile_platform_propagates_explicit_main_ack_and_rejects_default_or_cross_role(tmp_path, monkeypatch):
+    """reconcile_platform passes allow_main_account_explicit_ack + account_order to bridge/Submissions and keeps reconciled_at."""
+    now = 1_796_480_000.0
+    monkeypatch.setattr('integrations.gen2_ops.control_plane.current_host', lambda: 'gpu16')
+    monkeypatch.setattr(kaggle_runtime, 'private_directory', lambda p: Path(p))
+
+    # 1. Explicit main ack sealed run: bridge & Submissions receive ack=True, final_allowed=True, reconciled_at kept, 7a unknown kept.
+    binding_main = fixture_task(tmp_path / 'rec_main', account='zhitaoz')
+    plat_main = _StubPlatform(remaining_today=3, lose_submit=True, submit_persists=False)
+    state_root, run_id, private, _run_path, _item, outbox_file = _setup_sealed_reconcile_run(
+        tmp_path / 'rec_main', binding_main, plat_main, now=now,
+    )
+    write_object(private / 'LAUNCH_POLICY.json', {
+        'platform': True,
+        'submission': {'accounts': ['zhitaoz'], 'allow_main_account_explicit_ack': True},
+    })
+    seen_ack = []
+
+    def _fake_kaggle_platform(_priv, _cfg, *, allow_main_account_explicit_ack=None, **_kw):
+        seen_ack.append(bool(allow_main_account_explicit_ack))
+        if not allow_main_account_explicit_ack:
+            plat_main.resolved_owner = lambda _a: (_ for _ in ()).throw(PlatformRejected('main_account_requires_explicit_ack'))
+        else:
+            plat_main.resolved_owner = lambda a: a
+        return plat_main
+
+    monkeypatch.setattr(kaggle_runtime, 'kaggle_platform', _fake_kaggle_platform)
+    _, rec_args = gen2_run.parse_and_validate_args(['--state-root', str(state_root), '--reconcile-platform', run_id])
+    summary = kaggle_runtime.reconcile_platform(run_id, rec_args)
+    assert seen_ack[-1] is True
+    assert summary['submissions']['final_allowed'] is True
+    assert summary['submissions']['account_order'] == ['zhitaoz']
+    assert 'reconciled_at' in summary
+    assert json.loads(outbox_file.read_text(encoding='utf-8'))['phase'] == 'submit'
+
+    # 2. Unacked main sealed run: default fail-closed rejects reconcile.
+    write_object(private / 'LAUNCH_POLICY.json', {
+        'platform': True,
+        'submission': {'accounts': ['zhitaoz'], 'allow_main_account_explicit_ack': False},
+    })
+    with pytest.raises(PlatformRejected, match='main_account_requires_explicit_ack'):
+        kaggle_runtime.reconcile_platform(run_id, rec_args)
+
+    # 3. Test-only sealed run with stale allow_main_account_explicit_ack=True & allow_test_account_final=False -> final_allowed=False.
+    binding_test = fixture_task(tmp_path / 'rec_test', account='approved-test')
+    plat_test = _StubPlatform(remaining_today=3, lose_submit=True, submit_persists=False)
+    sr_t, rid_t, priv_t, _rp_t, _it_t, _of_t = _setup_sealed_reconcile_run(
+        tmp_path / 'rec_test', binding_test, plat_test, now=now,
+    )
+    write_object(priv_t / 'LAUNCH_POLICY.json', {
+        'platform': True,
+        'submission': {'accounts': ['approved-test'], 'allow_main_account_explicit_ack': True},
+    })
+    monkeypatch.setattr(kaggle_runtime, 'kaggle_platform', lambda *_a, **_kw: plat_test)
+    _, rec_test_args = gen2_run.parse_and_validate_args(['--state-root', str(sr_t), '--reconcile-platform', rid_t])
+    test_summary = kaggle_runtime.reconcile_platform(rid_t, rec_test_args)
+    assert test_summary['submissions']['account_order'] == ['approved-test']
+    assert test_summary['submissions']['final_allowed'] is False

@@ -17,11 +17,11 @@ from ._host import identifier, mask_sensitive_paths, read_object, redact_text, w
 
 from .board import publish_board
 from .assets import ASSET_REQUEST_SECONDS, AssetDeferred
-from .board_adapter import evaluate_final_selection_status
+from .board_adapter import classify_lifecycle, evaluate_final_selection_status
 from .boundary import notes_health
 from .batch_llm import BatchLLMError
 from .deep_research import DeepResearchError, DeepResearchManager, DisabledDRAdapter
-from .eval_queue import parse_public_delivery_diagnostic
+from .eval_queue import parse_public_delivery_diagnostic, sanitize_public_telemetry
 from .gpu_runner import GpuJobRunner
 from .inbox import InboxStore, append_note
 from .progress import delivery_passed, delivery_with_platform_result, sanitize_line
@@ -117,6 +117,39 @@ def _structured_error(error_code: str, message: str, *, http_status: int = 400, 
     return doc
 
 
+def _has_authorized_final_account(
+    account_order,
+    policy_accounts,
+    *,
+    selected_account: str | None = None,
+    allow_test_account_final: bool = False,
+    allow_main_account_explicit_ack: bool = False,
+    locked_main_account: str = "zhitaoz",
+) -> bool:
+    """Return True iff at least one effective account in account_order is authorized for FINAL."""
+    ordered = [str(a).strip().lower() for a in (account_order or ()) if str(a).strip()]
+    if not ordered and selected_account:
+        sel = str(selected_account).strip().lower()
+        if sel:
+            ordered = [sel]
+    if not ordered:
+        return False
+    locked_main = str(locked_main_account or "zhitaoz").strip().lower()
+    roles = {
+        str(k).strip().lower(): str(v).strip().lower()
+        for k, v in (policy_accounts or {}).items()
+        if str(k).strip()
+    }
+    for acct in ordered:
+        raw_role = roles.get(acct) if roles else ("main" if acct == locked_main else "test")
+        if raw_role is None:
+            continue
+        role = "main" if acct == locked_main else raw_role
+        if (role == "test" and allow_test_account_final) or (role == "main" and allow_main_account_explicit_ack):
+            return True
+    return False
+
+
 class Host:
     def __init__(self, run, private, evals, submit, assets, deadline, direction, *, live=False,
                  search=None, fetch=None, paper=None, budget=None, submission_end=None, clock=time.time,
@@ -145,6 +178,7 @@ class Host:
         )
         self.started_at = float(clock()) if started_at is None else float(started_at)
         self.phase = "starting"
+        self.box_stopped = True
         self.activity = self.subscription = None
         self.cost_relay = None
         self.lease = self.container = self.last_error = None
@@ -194,6 +228,8 @@ class Host:
                     self.platform_waits_used = saved["platform_waits_used"]
                 if isinstance(saved.get("platform_wait"), dict):
                     self.active_platform_wait = dict(saved["platform_wait"])
+                if isinstance(saved.get("box_stopped"), bool):
+                    self.box_stopped = saved["box_stopped"]
 
     @property
     def finish_requested(self) -> bool:
@@ -373,19 +409,33 @@ class Host:
                 getattr(self.submit, "bridge", None) is not None
                 or getattr(self.submit, "fixture", False)
             )
+        if "account_order" in pol:
+            account_order = [str(a) for a in (pol.get("account_order") or ()) if str(a).strip()]
+        elif "account_order" in base:
+            account_order = [str(a) for a in (base.get("account_order") or ()) if str(a).strip()]
+        else:
+            account_order = [str(a) for a in (getattr(self.submit, "account_order", None) or ()) if str(a).strip()]
         if "final_allowed" in pol:
             final_allowed = bool(pol["final_allowed"])
         elif "final_allowed" in base:
             final_allowed = bool(base["final_allowed"])
         else:
             bridge = getattr(self.submit, "bridge", None)
-            final_allowed = bool(bridge is not None and getattr(bridge, "allow_test_account_final", False))
-        if "account_order" in pol:
-            account_order = [str(a) for a in (pol.get("account_order") or ()) if str(a).strip()]
-        elif "account_order" in base:
-            account_order = [str(a) for a in (base.get("account_order") or ()) if str(a).strip()]
-        else:
-            account_order = []
+            bridge_policy = getattr(bridge, "policy", None) if bridge is not None else None
+            final_allowed = bool(
+                bridge is not None
+                and _has_authorized_final_account(
+                    account_order,
+                    getattr(bridge_policy, "accounts", None),
+                    selected_account=getattr(bridge_policy, "selected_account", None),
+                    allow_test_account_final=bool(getattr(bridge, "allow_test_account_final", False)),
+                    allow_main_account_explicit_ack=bool(
+                        getattr(self.submit, "allow_main_account_explicit_ack", False)
+                        and getattr(bridge, "allow_main_account_explicit_ack", False)
+                    ),
+                    locked_main_account=str(getattr(self.submit, "locked_main_account", "zhitaoz") or "zhitaoz"),
+                )
+            )
         if pol.get("reserve_final") is not None:
             reserve_final = int(pol["reserve_final"])
         elif base.get("reserve_final") is not None:
@@ -659,7 +709,14 @@ class Host:
             public["delivery_error"] = safe_diag
             if isinstance(public.get("error"), str) and public["error"].startswith("delivery_failed"):
                 public["error"] = f"delivery_failed: {safe_diag}"
-        worst = self._top_worst_slices(row, limit=3)
+        if "telemetry" in public:
+            tcfg = getattr(getattr(self, "evals", None), "telemetry_config", None) or {}
+            safe_telem = sanitize_public_telemetry(public.get("telemetry"), telemetry_config=tcfg)
+            if safe_telem is not None:
+                public["telemetry"] = safe_telem
+            else:
+                public.pop("telemetry", None)
+        worst = self._top_worst_slices(public, limit=3)
         if worst:
             public["worst_slices"] = worst
         scores = self.public_scores().get(row["id"], dict(public_lb_pending=[], public_lb_verified=None))
@@ -693,8 +750,18 @@ class Host:
             now=now,
         )
         intake = self._eval_intake_status(now)
+        lc = classify_lifecycle(
+            self.phase,
+            last_error=self.last_error,
+            box_stopped=bool(self.box_stopped),
+            gpu_lease=self.lease,
+        )
         out = {
             "run_id": self.run.name, "phase": self.phase, "heartbeat": now,
+            "lifecycle_state": lc["lifecycle_state"],
+            "effective_status": lc["effective_status"],
+            "box_stopped": bool(self.box_stopped),
+            "holds_gpu_lease": lc["holds_gpu_lease"],
             "direction": self.direction,
             "research_end": self.deadline, "submission_end": self.submission_end,
             "remaining_sec": max(0, round(self.deadline - now)),

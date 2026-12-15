@@ -1,6 +1,8 @@
 import { experimentLink } from "./experiments.js?v=20261213-336-337";
 import {
+  defaultQuotaReserve,
   escapeHtml,
+  extractGen2Scores,
   fmtCompactScore,
   fmtCost,
   fmtCount,
@@ -9,6 +11,8 @@ import {
   fmtRelativeAgo,
   fmtScore,
   fmtTokens,
+  getGen2LifecycleInfo,
+  inferGen2Line,
   renderMarkdownSafe,
   shortComp,
 } from "./format.js?v=20261213-336-337";
@@ -219,7 +223,7 @@ function guardLightCls(state) {
   return "is-na";
 }
 
-function eval4Lights(item) {
+export function eval4Lights(item) {
   const hetero =
     item.heterogeneous_pair_ok === true
       ? { cls: "ok", txt: "异质双选 ✓" }
@@ -227,17 +231,34 @@ function eval4Lights(item) {
         ? { cls: isNum(item.hours_to_deadline) && item.hours_to_deadline <= 24 ? "crit" : "warn", txt: "同指纹风险 !" }
         : { cls: "na", txt: "异质双选 待核" };
 
-  const ms = item.manual_selection_status || "not_applicable";
+  const ms = String(
+    item.manual_selection_status ||
+      item.final_selection_status ||
+      (item.final_selection && item.final_selection.status) ||
+      "not_applicable"
+  ).trim();
+  const fsWarnings = Array.isArray(item.final_selection_warnings)
+    ? item.final_selection_warnings
+    : Array.isArray(item.warnings)
+      ? item.warnings
+      : item.final_selection && Array.isArray(item.final_selection.warnings)
+        ? item.final_selection.warnings
+        : [];
+  const manualTip = fsWarnings.length ? fsWarnings.join("；") : "";
   const manual =
     ms === "confirmed"
-      ? { cls: "ok", txt: "手动勾选 ✓" }
+      ? { cls: "ok", txt: "手动勾选 ✓", tip: manualTip }
       : ms === "critical_6h"
-        ? { cls: "crit", txt: "6h 急需勾选!" }
+        ? { cls: "crit", txt: "6h 急需勾选!", tip: manualTip }
         : ms === "urgent_24h"
-          ? { cls: "crit", txt: "24h 待勾选!" }
+          ? { cls: "crit", txt: "24h 待勾选!", tip: manualTip }
           : ms === "pending_manual_confirmation"
-            ? { cls: isNum(item.hours_to_deadline) && item.hours_to_deadline <= 168 ? "warn" : "na", txt: "待手动勾选" }
-            : { cls: "na", txt: "终选 无需" };
+            ? { cls: isNum(item.hours_to_deadline) && item.hours_to_deadline <= 168 ? "warn" : "na", txt: "待手动勾选", tip: manualTip }
+            : ms === "unknown"
+              ? { cls: "warn", txt: "终选 未知/待核", tip: manualTip || "缺少截榜时间或终选证据，请人工核对" }
+              : ms === "not_applicable"
+                ? { cls: "na", txt: "终选 无需", tip: manualTip }
+                : { cls: "warn", txt: `终选 ${ms}`, tip: manualTip };
 
   const probe =
     item.deploy_probe_ok === true
@@ -313,7 +334,7 @@ export function renderDeliveryGuardStrip(deliveryGuard, mode = "full") {
           <td class="mono"><strong>${escapeHtml(name)}</strong>${it.scope === "gen2_run" ? ` <span class="dg-scope">Ouroboros</span>` : ""}</td>
           <td class="mono">${escapeHtml(fmtHoursLeft(it.hours_to_deadline))}</td>
           <td><span class="dg-pill ${guardLightCls(l.hetero.cls)} mono">${escapeHtml(l.hetero.txt)}</span></td>
-          <td><span class="dg-pill ${guardLightCls(l.manual.cls)} mono">${escapeHtml(l.manual.txt)}</span></td>
+          <td><span class="dg-pill ${guardLightCls(l.manual.cls)} mono"${l.manual.tip ? ` title="${escapeHtml(l.manual.tip)}"` : ""}>${escapeHtml(l.manual.txt)}</span></td>
           <td><span class="dg-pill ${guardLightCls(l.probe.cls)} mono">${escapeHtml(l.probe.txt)}</span></td>
           <td><span class="dg-pill ${guardLightCls(l.breaker.cls)} mono">${escapeHtml(l.breaker.txt)}</span></td>
           <td class="num">${subUrl}</td>
@@ -364,8 +385,8 @@ export function renderGen2RunsSection(
   const allRuns = Array.isArray(gen2Runs) ? gen2Runs : [];
   if (!allRuns.length) return "";
 
-  const liveRuns = allRuns.filter((r) => r.effective_status === "running");
-  const finishedRuns = allRuns.filter((r) => r.effective_status !== "running");
+  const liveRuns = allRuns.filter((r) => getGen2LifecycleInfo(r).isActive);
+  const finishedRuns = allRuns.filter((r) => !getGen2LifecycleInfo(r).isActive);
   const aiMap = (uiState && uiState.runAiSummaryCache) || {};
   const ovAi = (uiState && uiState.overviewRunningAiSummary) || null;
   const ovAiLoading = Boolean(ovAi && ovAi.loading);
@@ -375,17 +396,31 @@ export function renderGen2RunsSection(
   const ovAiCardHtml = renderOverviewRunningAiSummaryCard(ovAi, nowEpoch);
 
   const renderCard = (r) => {
-    const isLive = r.effective_status === "running";
+    const lc = getGen2LifecycleInfo(r);
+    const isLive = lc.isActive;
     const cost = r.cost_summary || {};
     const quota = r.subscription_quota || {};
-    const champ = r.dev_champion || {};
+    const champ = r.dev_champion && typeof r.dev_champion === "object" ? r.dev_champion : null;
     const notes = r.notes || {};
     const breaker = r.submit_circuit_breaker || {};
-    const toolErrs = r.tool_errors || {};
+    const toolErrs = r.tool_errors && typeof r.tool_errors === "object" ? r.tool_errors : {};
     const toolErrCount = Object.values(toolErrs).reduce((a, b) => a + (Number(b) || 0), 0);
     const costErrors = Number(cost.errors || 0);
+    const fsStatus = String(r.final_selection_status || (r.final_selection && r.final_selection.status) || "").trim();
+    const fsWarnings =
+      r.final_selection && Array.isArray(r.final_selection.warnings) ? r.final_selection.warnings : [];
+    const fsHasUrgent = fsStatus === "critical_6h" || fsStatus === "urgent_24h" || fsStatus === "unknown";
     const hasRisk = Boolean(
-      breaker.open || r.last_error || toolErrCount > 0 || costErrors > 0 || quota.low || quota.pause_until
+      breaker.open ||
+        r.last_error ||
+        toolErrCount > 0 ||
+        costErrors > 0 ||
+        quota.low ||
+        quota.pause_until ||
+        lc.heartbeatStale ||
+        (lc.isCrashed && lc.holdsGpuLease) ||
+        fsHasUrgent ||
+        fsWarnings.length > 0
     );
 
     const channelMode =
@@ -407,23 +442,45 @@ export function renderGen2RunsSection(
       : "";
     const remTxt =
       isLive && isNum(r.remaining_sec) ? `剩 ${fmtDuration(r.remaining_sec)}` : fmtRelativeAgo(r.updated_at, nowEpoch);
-    const eq = r.eval_queue || {};
+    const eq = r.eval_queue && typeof r.eval_queue === "object" ? r.eval_queue : {};
     const eqParts = [];
     if (eq.scored) eqParts.push(`${eq.scored}完`);
     if (eq.running) eqParts.push(`${eq.running}跑`);
     if (eq.queued) eqParts.push(`${eq.queued}队`);
 
     const probeBadge =
-      champ.delivery_probe_ok === true
+      champ && champ.delivery_probe_ok === true
         ? `<span class="g2-badge is-ok mono">部署门禁 ✓</span>`
-        : champ.delivery_probe_ok === false
+        : champ && champ.delivery_probe_ok === false
           ? `<span class="g2-badge is-warn mono" title="${escapeHtml(champ.failure_reason || "")}">部署门禁 ✗</span>`
           : "";
 
+    const lifecycleBadges = [
+      lc.isWaiting ? `<span class="g2-badge is-warn mono">${escapeHtml(lc.waitingLabel)}</span>` : "",
+      lc.isFollowup && lc.isBoxStopped && !lc.holdsGpuLease
+        ? `<span class="g2-badge mono" title="platform_followup 已停箱但仍处于平台跟进活跃态，不占卡">已停箱·不占卡</span>`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("");
+
+    const fsTip = fsWarnings.join("；");
     const riskBadges = [
       breaker.open
         ? `<span class="g2-badge is-crit mono">熔断 OPEN · ${escapeHtml(breaker.reason || "409/撤销")}</span>`
         : "",
+      fsStatus === "critical_6h"
+        ? `<span class="g2-badge is-crit mono"${fsTip ? ` title="${escapeHtml(fsTip)}"` : ""}>6h 急需终选!</span>`
+        : fsStatus === "urgent_24h"
+          ? `<span class="g2-badge is-crit mono"${fsTip ? ` title="${escapeHtml(fsTip)}"` : ""}>24h 待终选!</span>`
+          : fsStatus === "unknown"
+            ? `<span class="g2-badge is-warn mono" title="${escapeHtml(fsTip || "缺截榜时间，终选状态未知")}">终选待核(未知)</span>`
+            : "",
+      fsWarnings.length && !fsHasUrgent
+        ? `<span class="g2-badge is-warn mono" title="${escapeHtml(fsTip)}">终选提示</span>`
+        : "",
+      lc.isActive && lc.heartbeatStale ? `<span class="g2-badge is-warn mono">心跳延迟</span>` : "",
+      lc.isCrashed && lc.holdsGpuLease ? `<span class="g2-badge is-crit mono">仍占卡(待确认)</span>` : "",
       quota.pause_until ? `<span class="g2-badge is-warn mono">配额暂停</span>` : "",
       quota.low ? `<span class="g2-badge is-warn mono">配额偏低</span>` : "",
       costErrors > 0 ? `<span class="g2-badge is-crit mono">API报错 ×${costErrors}</span>` : "",
@@ -443,23 +500,7 @@ export function renderGen2RunsSection(
     const runAiBtn = `<button class="bs-btn ${runAiOpen ? "is-primary" : ""}" type="button" data-gen2-ai-toggle="${escapeHtml(r.run_id)}">${runAiEntry && runAiEntry.loading ? "AI 总结中…" : runAiOpen ? "收起 AI 总结" : "AI 总结进度"}</button>`;
     const runAiPanelHtml = runAiOpen ? renderRunAiSummaryCard(r.run_id, runAiEntry, nowEpoch, { compact: true }) : "";
 
-    const rawLine = String(r.line || "").toLowerCase();
-    const lowId = String(r.run_id || "").toLowerCase();
-    const lowTask = String(r.task || r.competition || "").toLowerCase();
-    const runLine =
-      rawLine === "kaggle" || rawLine === "darvin" || rawLine === "research"
-        ? rawLine
-        : lowId.includes("darvin") || lowId.includes("ppt322") || lowId.includes("word") || lowTask.includes("darvin")
-          ? "darvin"
-          : lowId.includes("traffic") ||
-              lowId.includes("mlebench") ||
-              lowId.includes("rsi-research") ||
-              lowId.includes("research") ||
-              lowTask.includes("traffic") ||
-              lowTask.includes("mlebench") ||
-              lowTask.includes("research")
-            ? "research"
-            : "kaggle";
+    const runLine = inferGen2Line(r);
     const isRealLine = runLine === "kaggle" || runLine === "darvin";
     const quickLauncherBtns = isRealLine
       ? [
@@ -472,7 +513,7 @@ export function renderGen2RunsSection(
           isLive
             ? `<button class="bs-btn is-danger" type="button" data-launcher-action="stop" data-launcher-run="${escapeHtml(r.run_id)}" data-launcher-line="${escapeHtml(runLine)}" data-launcher-comp="${escapeHtml(r.competition || "")}">安全停止</button>`
             : "",
-          `<button class="bs-btn" type="button" data-launcher-action="${r.phase !== "sealed" && !isLive ? "resume" : "fresh"}" data-launcher-run="${escapeHtml(r.run_id)}" data-launcher-line="${escapeHtml(runLine)}" data-launcher-comp="${escapeHtml(r.competition || "")}">续跑/新开</button>`,
+          `<button class="bs-btn" type="button" data-launcher-action="${!lc.isCompleted && !isLive ? "resume" : "fresh"}" data-launcher-run="${escapeHtml(r.run_id)}" data-launcher-line="${escapeHtml(runLine)}" data-launcher-comp="${escapeHtml(r.competition || "")}">续跑/新开</button>`,
         ]
           .filter(Boolean)
           .join("")
@@ -482,12 +523,13 @@ export function renderGen2RunsSection(
       <article class="g2-card ${isLive ? "is-live" : ""} ${hasRisk ? "is-risk" : ""}">
         <div class="g2-card-top">
           <div class="g2-id">
-            <span class="g2-phase mono ${isLive ? "is-live" : r.effective_status === "crashed" ? "is-crit" : ""}">${isLive ? '<i class="live-mini-dot"></i>' : ""}${escapeHtml(r.phase)}</span>
+            <span class="g2-phase mono ${lc.phaseTone}">${isLive ? '<i class="live-mini-dot"></i>' : ""}${escapeHtml(r.phase)}</span>
+            ${lifecycleBadges}
             <strong class="g2-run-id mono">${escapeHtml(r.run_id)}</strong>
             ${experimentLink(r, runLine)}
             <span class="g2-comp mono">${escapeHtml(shortComp(r.competition))}</span>
             <span class="g2-mode mono">${escapeHtml(r.mode)}</span>
-            ${gpuTag ? `<span class="g2-gpu mono">${escapeHtml(gpuTag)}</span>` : ""}
+            ${gpuTag && !(lc.isFollowup && lc.isBoxStopped && !lc.holdsGpuLease) ? `<span class="g2-gpu mono">${escapeHtml(gpuTag)}</span>` : ""}
             ${r.container_name ? `<span class="g2-dim mono">${escapeHtml(r.container_name)}</span>` : ""}
           </div>
           <div class="g2-top-right mono">
@@ -498,8 +540,11 @@ export function renderGen2RunsSection(
         <div class="g2-card-mid">
           <div class="g2-score-box">
             <span class="g2-lbl mono">DEV 最优</span>
-            <strong class="g2-score mono">${isNum(champ.dev_score) ? escapeHtml(fmtScore(champ.dev_score)) : "—"}</strong>
-            ${r.public_lb_verified && isNum(r.public_lb_verified.score) ? `<span class="g2-lb mono">LB ${escapeHtml(fmtScore(r.public_lb_verified.score))}</span>` : ""}
+            ${(() => {
+              const sc = extractGen2Scores(r);
+              return `<strong class="g2-score mono">${sc.devScore !== null ? escapeHtml(fmtScore(sc.devScore)) : "—"}</strong>
+            ${sc.lbScore !== null ? `<span class="g2-lb mono">LB ${escapeHtml(fmtScore(sc.lbScore))}</span>` : ""}`;
+            })()}
             ${probeBadge}
             ${eqParts.length ? `<span class="g2-dim mono">eval ${escapeHtml(eqParts.join("/"))}</span>` : ""}
           </div>
@@ -518,7 +563,7 @@ export function renderGen2RunsSection(
             if (!pr && !prs) return "";
             const chips = [];
             if (pr) {
-              const res = pr.personal_reserve_credits ?? 8000;
+              const res = isNum(pr.personal_reserve_credits) ? pr.personal_reserve_credits : defaultQuotaReserve(pr.window_kind);
               const roles = pr.roles || {};
               const subM = roles.subagent && roles.subagent.route_mode ? `副手:${roles.subagent.route_mode}` : "";
               const vjM = roles.visual_judge && roles.visual_judge.route_mode ? `裁判:${roles.visual_judge.route_mode}` : "";
@@ -578,7 +623,7 @@ export function renderGen2RunsSection(
 
   if (!collapseFinished) {
     const list = allRuns.slice(0, maxItems);
-    const activeCnt = list.filter((r) => r.effective_status === "running").length;
+    const activeCnt = list.filter((r) => getGen2LifecycleInfo(r).isActive).length;
     return `
       <section class="sec-block g2-sec">
         <div class="sec-head">
@@ -595,7 +640,7 @@ export function renderGen2RunsSection(
 
   const liveList = liveRuns.slice(0, maxItems);
   const finishedList = finishedRuns.slice(0, maxItems);
-  const doneCnt = finishedRuns.filter((r) => r.effective_status === "completed").length;
+  const doneCnt = finishedRuns.filter((r) => getGen2LifecycleInfo(r).isCompleted).length;
   const errCnt = finishedRuns.length - doneCnt;
   const liveHtml = liveList.length ? `<div class="g2-list">${liveList.map(renderCard).join("")}</div>` : "";
   const finishedDrawer = finishedList.length

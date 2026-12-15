@@ -18,9 +18,7 @@ from trajectory_ops.u_local import (
 )
 
 
-def _write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+from tests._helpers import u_local_payload_dir as _u_payload, write_json as _write_json
 
 
 def _build_synthetic_kaggle_run(tmp_path: Path, *, with_finish_anchor: bool = False) -> tuple[Path, str, str, str]:
@@ -319,12 +317,14 @@ def test_u_local_p03_structured_recompute_keep_good_drop_bad_and_finish_anchor(t
         "U_REPORT.json",
         "DIAGNOSTIC_FINISH_ANCHOR.json",
     }
-    assert expected_files.issubset({p.name for p in out_dir.iterdir()})
+    out_p = _u_payload(out_dir)
+    assert expected_files.issubset({p.name for p in out_p.iterdir()})
     assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(out_p.stat().st_mode) == 0o700
     for fn in expected_files:
-        assert stat.S_IMODE((out_dir / fn).stat().st_mode) == 0o600
+        assert stat.S_IMODE((out_p / fn).stat().st_mode) == 0o600
 
-    fa = json.loads((out_dir / "DIAGNOSTIC_FINISH_ANCHOR.json").read_text())
+    fa = json.loads((_u_payload(out_dir) / "DIAGNOSTIC_FINISH_ANCHOR.json").read_text())
     assert fa["rm_eligible"] is False
     assert fa["diagnostic_only"] is True
     assert rep["g5_verification"]["ok"] is True
@@ -366,8 +366,8 @@ def test_u_local_g5_strategy_injection_negative_invariance_and_global_contaminat
     assert rep_inj["claims_summary"]["pi_rejected_count"] == 1
 
     # BYTE-FOR-BYTE IDENTICAL DEV_BRIEF_NEXT.md!
-    brief_clean_bytes = (out_clean / "DEV_BRIEF_NEXT.md").read_bytes()
-    brief_inj_bytes = (out_injected / "DEV_BRIEF_NEXT.md").read_bytes()
+    brief_clean_bytes = (_u_payload(out_clean) / "DEV_BRIEF_NEXT.md").read_bytes()
+    brief_inj_bytes = (_u_payload(out_injected) / "DEV_BRIEF_NEXT.md").read_bytes()
     assert brief_clean_bytes == brief_inj_bytes
 
     # Global contamination (secret leak in raw draft) drops ALL Pi claims, keeps Host certs;
@@ -393,12 +393,19 @@ def test_u_local_g5_strategy_injection_negative_invariance_and_global_contaminat
     assert len(rep_contam["claims_summary"]["global_rejection_reasons"]) >= 1
     assert rep_contam["claims_summary"]["draft_only_rejection"] is not None
 
-    # Direct unit checks on verify_brief_g5 (incl. leading-dot .35 and percent separation!)
+    # Direct unit checks on verify_brief_g5 (leading-dot, percent, unit-suffixed, scientific notation, strategy phrases)
     bad_g5 = verify_brief_g5("建议优先主攻特征，Priority 1 next focus score .35 and +3%.", [0.85, 3])
     assert bad_g5["ok"] is False
     assert bad_g5["strategy_hit_count"] >= 4
     assert ".35" in bad_g5["unverified_numbers"]
     assert "+3%" in bad_g5["unverified_numbers"]
+
+    g5_units = verify_brief_g5("Delay 31s using 128MB and 2.5x speedup (+50%) with 1e3 ms, 1.5e-4, 2E6 tokens.", [31, 128, 2.5, 50, 1000, 2000000])
+    assert g5_units["ok"] is False
+    assert set(g5_units["unverified_numbers"]) >= {"31s", "128MB", "2.5x", "+50%", "1e3 ms", "1.5e-4", "2E6 tokens"}
+    for phrase in ("We should use spectral scaling.", "I recommend using higher regularization."):
+        g5_str = verify_brief_g5(phrase, [])
+        assert g5_str["ok"] is False and g5_str["strategy_hit_count"] >= 1
 
 
 def test_u_local_g6_research_arm_gate_and_grade_only_isolation(tmp_path: Path) -> None:
@@ -496,7 +503,7 @@ def test_u_local_g6_research_arm_gate_and_grade_only_isolation(tmp_path: Path) -
     r6 = run_u_local(run_id, output_dir=out_ok, state_root=state_root)
     assert r6["status"] == "ok"
     assert r6["t0_promotion_action"] == "promote"
-    t0_doc = json.loads((out_ok / "T0_PROMOTION.json").read_text())
+    t0_doc = json.loads((_u_payload(out_ok) / "T0_PROMOTION.json").read_text())
     assert t0_doc["allow_live_export"] is False
 
     # 7) Research grade_only (graded artifact != seal) -> NEVER promotes T0, NEVER emits official_grade Pi cert!

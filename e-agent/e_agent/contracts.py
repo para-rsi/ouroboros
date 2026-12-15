@@ -182,6 +182,35 @@ def _require_finite_number(doc: dict[str, Any], key: str) -> float:
     return fval
 
 
+def _require_expected_field(
+    doc: dict[str, Any],
+    key: str,
+    expected: str | None,
+    doc_label: str,
+    *,
+    safe_id: bool = False,
+    mismatch_suffix: str = "",
+) -> str:
+    val = validate_safe_id(doc.get(key), key) if safe_id else _require_str(doc, key)
+    if expected is not None and val != expected:
+        raise ContractError(f"{doc_label} {key} mismatch{mismatch_suffix}: expected={expected!r}, got={val!r}")
+    return val
+
+
+def _assert_human_signoff_flags(
+    doc: dict[str, Any],
+    doc_label: str,
+    *,
+    require_protected_locks: bool = False,
+) -> None:
+    if doc.get("requires_human_signoff") is not True:
+        raise ContractError(f"{doc_label} MUST set requires_human_signoff=true")
+    if doc.get("auto_activate") is not False:
+        raise ContractError(f"{doc_label} MUST set auto_activate=false")
+    if require_protected_locks and doc.get("protected_locks_untouched") is not True:
+        raise ContractError(f"{doc_label} MUST set protected_locks_untouched=true")
+
+
 def validate_iso8601(value: Any, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ContractError(f"Field {field_name!r} must be an ISO-8601 timestamp string")
@@ -284,32 +313,20 @@ def _validate_predicted_ranks(preds: list[dict[str, Any]], *, direction: str) ->
     eps = 1e-12
     for i in range(len(preds)):
         for j in range(i + 1, len(preds)):
-            ri = preds[i]["predicted_rank"]
-            rj = preds[j]["predicted_rank"]
+            ri, rj = preds[i]["predicted_rank"], preds[j]["predicted_rank"]
             si = float(preds[i]["ruler_score"]) * sign_mult
             sj = float(preds[j]["ruler_score"]) * sign_mult
-            if ri < rj and si < sj - eps:
-                raise ContractError(
-                    f"predicted_rank contradicts ruler_score under direction={direction!r}: "
-                    f"{preds[i]['eval_id']}(rank={ri}, score={preds[i]['ruler_score']}) vs "
-                    f"{preds[j]['eval_id']}(rank={rj}, score={preds[j]['ruler_score']})"
-                )
-            if rj < ri and sj < si - eps:
-                raise ContractError(
-                    f"predicted_rank contradicts ruler_score under direction={direction!r}: "
-                    f"{preds[j]['eval_id']}(rank={rj}, score={preds[j]['ruler_score']}) vs "
-                    f"{preds[i]['eval_id']}(rank={ri}, score={preds[i]['ruler_score']})"
-                )
-            if si > sj + eps and ri > rj:
-                raise ContractError(
-                    f"ruler_score contradicts predicted_rank under direction={direction!r}: "
-                    f"{preds[i]['eval_id']} vs {preds[j]['eval_id']}"
-                )
-            if sj > si + eps and rj > ri:
-                raise ContractError(
-                    f"ruler_score contradicts predicted_rank under direction={direction!r}: "
-                    f"{preds[j]['eval_id']} vs {preds[i]['eval_id']}"
-                )
+            # Both score-vs-rank directions are symmetric: lower rank number must not have strictly worse score.
+            for lo, hi, r_lo, r_hi, s_lo, s_hi in (
+                (preds[i], preds[j], ri, rj, si, sj),
+                (preds[j], preds[i], rj, ri, sj, si),
+            ):
+                if r_lo < r_hi and s_lo < s_hi - eps:
+                    raise ContractError(
+                        f"predicted_rank contradicts ruler_score under direction={direction!r}: "
+                        f"{lo['eval_id']}(rank={r_lo}, score={lo['ruler_score']}) vs "
+                        f"{hi['eval_id']}(rank={r_hi}, score={hi['ruler_score']})"
+                    )
 
 
 def compute_prediction_sha256(doc: dict[str, Any]) -> str:
@@ -476,12 +493,7 @@ def validate_vnext_proposal(
                 f"expected={expected_run_id!r}, got={bound_run_id!r}"
             )
 
-    if doc.get("requires_human_signoff") is not True:
-        raise ContractError("VNEXT_PROPOSAL.json MUST set requires_human_signoff=true")
-    if doc.get("auto_activate") is not False:
-        raise ContractError("VNEXT_PROPOSAL.json MUST set auto_activate=false")
-    if doc.get("protected_locks_untouched") is not True:
-        raise ContractError("VNEXT_PROPOSAL.json MUST set protected_locks_untouched=true")
+    _assert_human_signoff_flags(doc, "VNEXT_PROPOSAL.json", require_protected_locks=True)
 
     if verify_files:
         base_resolved = base_dir.resolve() if base_dir is not None else None
@@ -951,17 +963,8 @@ def validate_smoke_verification(
     if doc.get("schema_version") != SMOKE_VERIFICATION_SCHEMA:
         raise ContractError(f"Unsupported smoke verification schema_version: {doc.get('schema_version')!r}")
 
-    run_id = _require_str(doc, "e_run_id")
-    if expected_run_id is not None and run_id != expected_run_id:
-        raise ContractError(
-            f"SMOKE_VERIFICATION.json e_run_id mismatch: expected={expected_run_id!r}, got={run_id!r}"
-        )
-
-    ruler_id = _require_str(doc, "ruler_id")
-    if expected_ruler_id is not None and ruler_id != expected_ruler_id:
-        raise ContractError(
-            f"SMOKE_VERIFICATION.json ruler_id mismatch: expected={expected_ruler_id!r}, got={ruler_id!r}"
-        )
+    _require_expected_field(doc, "e_run_id", expected_run_id, "SMOKE_VERIFICATION.json")
+    _require_expected_field(doc, "ruler_id", expected_ruler_id, "SMOKE_VERIFICATION.json")
 
     if doc.get("passed") is not True:
         raise ContractError("SMOKE_VERIFICATION.json MUST set passed=true")
@@ -1052,34 +1055,16 @@ def validate_validation_lock_draft(
     if doc.get("schema_version") != VALIDATION_LOCK_DRAFT_SCHEMA:
         raise ContractError(f"Unsupported validation lock draft schema_version: {doc.get('schema_version')!r}")
 
-    run_id = _require_str(doc, "e_run_id")
-    if expected_run_id is not None and run_id != expected_run_id:
-        raise ContractError(
-            f"VALIDATION_LOCK_DRAFT.json e_run_id mismatch: expected={expected_run_id!r}, got={run_id!r}"
-        )
-
-    lane = _require_str(doc, "lane")
-    if expected_lane is not None and lane != expected_lane:
-        raise ContractError(f"VALIDATION_LOCK_DRAFT.json lane mismatch: expected={expected_lane!r}, got={lane!r}")
-
-    task = validate_safe_id(doc.get("task"), "task")
-    if expected_task is not None and task != expected_task:
-        raise ContractError(f"VALIDATION_LOCK_DRAFT.json task mismatch: expected={expected_task!r}, got={task!r}")
-
-    ruler_id = _require_str(doc, "ruler_id")
-    if expected_ruler_id is not None and ruler_id != expected_ruler_id:
-        raise ContractError(
-            f"VALIDATION_LOCK_DRAFT.json ruler_id mismatch: expected={expected_ruler_id!r}, got={ruler_id!r}"
-        )
+    _require_expected_field(doc, "e_run_id", expected_run_id, "VALIDATION_LOCK_DRAFT.json")
+    _require_expected_field(doc, "lane", expected_lane, "VALIDATION_LOCK_DRAFT.json")
+    _require_expected_field(doc, "task", expected_task, "VALIDATION_LOCK_DRAFT.json", safe_id=True)
+    _require_expected_field(doc, "ruler_id", expected_ruler_id, "VALIDATION_LOCK_DRAFT.json")
 
     if doc.get("status") != VALIDATION_LOCK_DRAFT_STATUS:
         raise ContractError(
             f"VALIDATION_LOCK_DRAFT.json status MUST be {VALIDATION_LOCK_DRAFT_STATUS!r}, got {doc.get('status')!r}"
         )
-    if doc.get("requires_human_signoff") is not True:
-        raise ContractError("VALIDATION_LOCK_DRAFT.json MUST set requires_human_signoff=true")
-    if doc.get("auto_activate") is not False:
-        raise ContractError("VALIDATION_LOCK_DRAFT.json MUST set auto_activate=false")
+    _assert_human_signoff_flags(doc, "VALIDATION_LOCK_DRAFT.json")
 
     declared_map = _normalize_lock_draft_files(doc.get("files"))
 
@@ -1126,38 +1111,23 @@ def validate_bootstrap_proposal(
     if doc.get("schema_version") != BOOTSTRAP_PROPOSAL_SCHEMA:
         raise ContractError(f"Unsupported bootstrap proposal schema_version: {doc.get('schema_version')!r}")
 
-    run_id = _require_str(doc, "e_run_id")
-    if expected_run_id is not None and run_id != expected_run_id:
-        raise ContractError(
-            f"BOOTSTRAP_PROPOSAL.json e_run_id mismatch (stale or unbound proposal): "
-            f"expected={expected_run_id!r}, got={run_id!r}"
-        )
-
-    lane = _require_str(doc, "lane")
-    if expected_lane is not None and lane != expected_lane:
-        raise ContractError(f"BOOTSTRAP_PROPOSAL.json lane mismatch: expected={expected_lane!r}, got={lane!r}")
-
-    task = validate_safe_id(doc.get("task"), "task")
-    if expected_task is not None and task != expected_task:
-        raise ContractError(f"BOOTSTRAP_PROPOSAL.json task mismatch: expected={expected_task!r}, got={task!r}")
-
-    ruler_id = _require_str(doc, "ruler_id")
-    if expected_ruler_id is not None and ruler_id != expected_ruler_id:
-        raise ContractError(
-            f"BOOTSTRAP_PROPOSAL.json ruler_id mismatch: expected={expected_ruler_id!r}, got={ruler_id!r}"
-        )
+    run_id = _require_expected_field(
+        doc,
+        "e_run_id",
+        expected_run_id,
+        "BOOTSTRAP_PROPOSAL.json",
+        mismatch_suffix=" (stale or unbound proposal)",
+    )
+    lane = _require_expected_field(doc, "lane", expected_lane, "BOOTSTRAP_PROPOSAL.json")
+    task = _require_expected_field(doc, "task", expected_task, "BOOTSTRAP_PROPOSAL.json", safe_id=True)
+    ruler_id = _require_expected_field(doc, "ruler_id", expected_ruler_id, "BOOTSTRAP_PROPOSAL.json")
 
     _require_str(doc, "candidate_dir")
     _require_str(doc, "report_path")
     _require_str(doc, "smoke_verification_path")
     _require_str(doc, "validation_lock_draft_path")
 
-    if doc.get("requires_human_signoff") is not True:
-        raise ContractError("BOOTSTRAP_PROPOSAL.json MUST set requires_human_signoff=true")
-    if doc.get("auto_activate") is not False:
-        raise ContractError("BOOTSTRAP_PROPOSAL.json MUST set auto_activate=false")
-    if doc.get("protected_locks_untouched") is not True:
-        raise ContractError("BOOTSTRAP_PROPOSAL.json MUST set protected_locks_untouched=true")
+    _assert_human_signoff_flags(doc, "BOOTSTRAP_PROPOSAL.json", require_protected_locks=True)
 
     if doc.get("summary") is not None:
         _require_str(doc, "summary")

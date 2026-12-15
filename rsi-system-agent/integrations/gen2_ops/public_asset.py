@@ -75,14 +75,25 @@ def automatic_rules(policy, controls=None):
             raise ValueError("automatic asset quotas must be positive byte counts")
         return result
 
+    req_cutoff_default = raw.get("require_published_before", False)
+    if type(req_cutoff_default) is not bool:
+        raise ValueError("asset_policy.automatic.require_published_before must be a boolean")
     defaults = limits(raw, ASSET_LIMITS)
     resolved = {}
     for kind, cls in classes.items():
         if not isinstance(cls, dict):
             raise ValueError("automatic asset class rules must be objects")
         cls_limits = limits(cls, defaults)
+        req_cutoff = cls.get("require_published_before", req_cutoff_default)
+        if type(req_cutoff) is not bool:
+            raise ValueError("automatic asset class require_published_before must be a boolean")
         before = utc_epoch(cls["published_before"]) if "published_before" in cls else None
-        resolved[kind] = {**cls_limits, "published_before": before, "blind": cls.get("blind")}
+        resolved[kind] = {
+            **cls_limits,
+            "published_before": before,
+            "require_published_before": req_cutoff,
+            "blind": cls.get("blind"),
+        }
     for key in ("denied", "denied_licenses"):
         values = policy.get(key, [])
         if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
@@ -319,9 +330,12 @@ class PublicAssetVerifier:
         plan["license"] = _check_license(plan.get("license"), self.denied)
         if approved.get("license") and _license_id(approved["license"]) != _license_id(plan["license"]):
             raise AssetDeferred("asset_license_conflict: frozen policy and upstream evidence disagree")
-        before = self.rules["classes"][kind]["published_before"]
-        if before is None and self.competition == "name-that-llm":
-            raise AssetDeferred("asset_cutoff_missing: NTL requires a class release cutoff")
+        cls_rule = self.rules["classes"][kind]
+        before = cls_rule["published_before"]
+        # External NTL task packs under ~/.local/state/gen2-tasks/ do not yet declare
+        # require_published_before=true; keep the legacy fallback until those packs migrate.
+        if before is None and (cls_rule.get("require_published_before") or self.competition == "name-that-llm"):
+            raise AssetDeferred("asset_cutoff_missing: task policy requires a class release cutoff")
         if before is not None:
             try:
                 published = utc_epoch(plan.get("published_at"))

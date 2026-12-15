@@ -10,6 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from board.contract import load_board_contract
+from board.io_utils import is_within_root as _is_within_root
+from board.io_utils import read_json_dict_tolerant as _read_json_safe
+
 _SKIP_DIRS = {
     ".git",
     "__pycache__",
@@ -41,18 +45,50 @@ _SKIP_DIRS = {
 }
 
 _MARKER_FILES = ("BOARD_SUMMARY.json", "LIVE_STATUS.json", "RUN_MANIFEST.json")
-_ACTIVE_PHASES = {"init", "starting", "research", "waiting_for_help", "waiting_for_quota", "platform_followup"}
+_CONTRACT_LC = load_board_contract()["lifecycle"]
+GEN2_ACTIVE_PHASES = frozenset(_CONTRACT_LC["active_phases"]) | {"submission"}
+GEN2_TERMINAL_PHASES = frozenset(_CONTRACT_LC["terminal_phases"])
+_ACTIVE_PHASES = set(GEN2_ACTIVE_PHASES)
+_HEARTBEAT_STALE_SEC = float(_CONTRACT_LC["heartbeat_stale_warn_sec"])
 MAX_NOTES_BYTES = 262144  # 256 KB hard cap
 
 
-def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        if not path.is_file():
-            return None
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        return raw if isinstance(raw, dict) else None
-    except (OSError, ValueError):
-        return None
+def classify_gen2_line(
+    run_id: str,
+    *,
+    task: Optional[str] = None,
+    competition: Optional[str] = None,
+    run_dir: Optional[Path] = None,
+    explicit_line: Optional[str] = None,
+) -> str:
+    """Single authoritative Gen 2 business-line classifier: kaggle | darvin | research."""
+    exp = str(explicit_line or "").strip().lower()
+    if exp in ("kaggle", "darvin", "research"):
+        return exp
+    tk = str(task or "").strip().lower()
+    if tk == "darvin":
+        return "darvin"
+    if tk == "traffic":
+        return "research"
+    if tk == "kaggle":
+        return "kaggle"
+    low_id = str(run_id or "").lower()
+    low_task = str(task or competition or "").lower()
+    low_dir = str(run_dir or "").lower()
+    if "darvin" in low_id or "darvin" in low_task or "ppt322" in low_id or "word" in low_id:
+        return "darvin"
+    if (
+        "traffic" in low_id
+        or "traffic" in low_task
+        or "mlebench" in low_id
+        or "mle" in low_task
+        or "rsi-research" in low_id
+        or "rsi-research" in low_task
+        or "research" in low_id
+        or "/rsi-research/" in low_dir
+    ):
+        return "research"
+    return "kaggle"
 
 
 def _parse_iso_utc(value: Any) -> Optional[float]:
@@ -72,15 +108,199 @@ def _parse_iso_utc(value: Any) -> Optional[float]:
         return None
 
 
+_STOP_TO_EXP_STATUS = {
+    "subscription_pause": "paused",
+    "owner_stop_requested": "cancelled",
+    **{k: "failed" for k in (
+        "native_crashed", "auth_hard_error", "route_mismatch",
+        "control_tunnel_lost", "gpu16_reboot_orphan_cleaned", "box_start_or_watch_RuntimeError",
+    )},
+}
+_PHASE_TO_EXP_STATUS = {
+    "fault": "failed", "crashed": "failed", "exited": "failed", "expired": "failed", "error": "failed", "failed": "failed",
+    "stopped": "cancelled", "cancelled": "cancelled", "withdrawn": "cancelled", "cancelled_unlaunched": "cancelled",
+    "paused": "paused",
+    "sealed": "completed", "completed": "completed", "scored": "completed", "passed": "completed",
+}
+
+
 def _effective_status(phase: str, last_error: Any) -> str:
     p = (phase or "unknown").strip().lower()
-    if p in _ACTIVE_PHASES:
+    if p in GEN2_ACTIVE_PHASES:
         return "running"
     if p == "sealed":
         return "completed" if not last_error else "completed_with_error"
-    if p == "fault":
+    if p in ("fault", "crashed"):
         return "crashed"
     return p or "unknown"
+
+
+def _lifecycle_state_for_status(
+    phase: str,
+    eff_status: str,
+    *,
+    host_lifecycle: Optional[str] = None,
+) -> str:
+    p = (phase or "unknown").strip().lower()
+    if eff_status == "crashed":
+        return "fault" if p == "fault" else "crashed"
+    if eff_status in ("completed", "completed_with_error") or p == "sealed":
+        return "sealed"
+    if eff_status == "running" or p in GEN2_ACTIVE_PHASES:
+        return "active"
+    if isinstance(host_lifecycle, str) and host_lifecycle.strip():
+        return host_lifecycle.strip().lower()
+    return "unknown"
+
+
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def resolve_gen2_lifecycle(
+    board: Optional[Dict[str, Any]],
+    run_state: Optional[Dict[str, Any]],
+    live: Optional[Dict[str, Any]] = None,
+    *,
+    private_dir: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+    updated_at: Any = None,
+    held_locks: Optional[Set[Tuple[int, int, int]]] = None,
+) -> Dict[str, Any]:
+    """Single authoritative Gen 2 lifecycle, lease, crash, and experiment-status resolver."""
+    now_val = time.time() if now_ts is None else float(now_ts)
+    board_doc = board if isinstance(board, dict) else {}
+    live_doc = live if isinstance(live, dict) else {}
+    state_doc = run_state if isinstance(run_state, dict) else {}
+
+    live_phase = str(live_doc.get("phase") or "").strip()
+    board_phase = str(board_doc.get("phase") or "").strip()
+    run_phase = str(state_doc.get("phase") or "").strip()
+    live_ts, board_ts = live_doc.get("updated_at"), board_doc.get("heartbeat")
+    board_newer_than_live = _is_num(board_ts) and (not _is_num(live_ts) or float(board_ts) > float(live_ts))
+    run_is_terminal = run_phase.lower() in GEN2_TERMINAL_PHASES
+    board_is_terminal = board_phase.lower() in GEN2_TERMINAL_PHASES
+
+    # BASE-P1-4: Authoritative RUN.json / newer BOARD_SUMMARY terminal state overrides stale LIVE active phase.
+    if run_phase.lower() == "sealed" and (
+        board_phase.lower() == "sealed" or not live_phase or live_phase.lower() in GEN2_ACTIVE_PHASES
+    ):
+        phase = run_phase
+    elif board_is_terminal and (run_is_terminal or board_newer_than_live):
+        phase = board_phase
+    elif (run_is_terminal and state_doc.get("writer_exited_at") is not None) or run_phase.lower() == "fault":
+        phase = run_phase
+    else:
+        phase = live_phase or board_phase or run_phase or "unknown"
+
+    last_error = live_doc.get("last_error") if "last_error" in live_doc else board_doc.get("last_error")
+    raw_box_stopped: Optional[bool] = None
+    if state_doc.get("box_stopped") is True:
+        raw_box_stopped = True
+    elif board_newer_than_live and isinstance(board_doc.get("box_stopped"), bool):
+        raw_box_stopped = board_doc["box_stopped"]
+    else:
+        raw_box_stopped = next((s["box_stopped"] for s in (live_doc, board_doc, state_doc) if isinstance(s.get("box_stopped"), bool)), None)
+    container_confirmed_removed = bool(
+        raw_box_stopped is True or any(s.get("container_removed") is True for s in (state_doc, live_doc, board_doc))
+    )
+    host_lifecycle_state = live_doc.get("lifecycle_state") or board_doc.get("lifecycle_state")
+    host_holds_gpu_lease = next((s["holds_gpu_lease"] for s in (live_doc, board_doc) if isinstance(s.get("holds_gpu_lease"), bool)), None)
+
+    is_active_phase = phase.strip().lower() in GEN2_ACTIVE_PHASES
+    st_lease = state_doc.get("lease") if isinstance(state_doc.get("lease"), dict) else {}
+    gpu_lease = live_doc.get("gpu_lease") or board_doc.get("gpu_lease") or (state_doc.get("lease") if is_active_phase else None)
+    gl = gpu_lease if isinstance(gpu_lease, dict) else {}
+    container_id = live_doc.get("container_id") or board_doc.get("container_id") or gl.get("container_id") or (state_doc.get("container_id") if is_active_phase else None)
+    container_name = gl.get("container_name") or (state_doc.get("container_name") if is_active_phase else None)
+
+    if updated_at is None:
+        updated_at = live_doc.get("updated_at") or board_doc.get("heartbeat")
+    remaining_sec = live_doc.get("remaining_sec")
+    if remaining_sec is None:
+        remaining_sec = board_doc.get("remaining_sec")
+
+    controller_pid = gl.get("controller_pid") or state_doc.get("controller_pid") or st_lease.get("controller_pid") or live_doc.get("controller_pid") or board_doc.get("controller_pid")
+    lease_until = gl.get("lease_until") or gl.get("deadline_epoch") or st_lease.get("lease_until") or st_lease.get("deadline_epoch")
+    run_deadline = live_doc.get("submission_end") or board_doc.get("submission_end") or live_doc.get("research_end") or board_doc.get("research_end")
+    if not _is_num(run_deadline):
+        run_deadline = (float(updated_at) + max(0.0, float(remaining_sec))) if (_is_num(updated_at) and _is_num(remaining_sec)) else None
+
+    writer_exited_at = state_doc.get("writer_exited_at")
+    research_stop = state_doc.get("research_stop")
+    eff_status = _effective_status(phase, last_error)
+    heartbeat_age = (now_val - float(updated_at)) if _is_num(updated_at) else None
+    heartbeat_stale = False
+    if eff_status == "running":
+        pid_alive = _pid_is_alive(controller_pid)
+        writer_alive = _writer_lock_is_held(private_dir, held_locks=held_locks)
+        heartbeat_stale = heartbeat_age is not None and heartbeat_age > _HEARTBEAT_STALE_SEC
+        crash_phase: Optional[str] = None
+        crash_reason: Optional[str] = None
+        if writer_exited_at is not None and writer_alive is not True:
+            crash_phase, crash_reason = "exited", "writer exited without sealing"
+        elif pid_alive is False and writer_alive is not True:
+            crash_phase, crash_reason = "exited", f"controller_pid {controller_pid} exited without sealing"
+        elif writer_alive is False:
+            crash_phase, crash_reason = "exited", "writer.lock not held (controller exited without sealing)"
+        elif writer_alive is not True and _is_num(lease_until) and now_val > float(lease_until) + 120.0 and heartbeat_age is not None and heartbeat_age > 600.0:
+            crash_phase, crash_reason = "expired", "gpu_lease expired without sealing"
+        elif writer_alive is not True and pid_alive is not True and _is_num(run_deadline) and now_val > float(run_deadline) + 120.0 and heartbeat_age is not None and heartbeat_age > 600.0:
+            crash_phase, crash_reason = "expired", "run deadline expired without sealing"
+
+        if crash_phase is not None:
+            eff_status, phase, remaining_sec = "crashed", crash_phase, None
+            if crash_phase == "expired" or container_confirmed_removed:
+                gpu_lease = container_id = container_name = None
+            last_error = last_error or crash_reason
+
+    has_active_lease_doc = isinstance(gpu_lease, dict) and bool(gpu_lease.get("active", True))
+    if (phase.strip().lower() == "platform_followup" and raw_box_stopped is True) or container_confirmed_removed or eff_status in ("completed", "completed_with_error") or phase == "expired":
+        holds_gpu_lease = False
+    elif eff_status == "crashed":
+        holds_gpu_lease = has_active_lease_doc
+    elif host_holds_gpu_lease is not None:
+        holds_gpu_lease = bool(host_holds_gpu_lease)
+    else:
+        holds_gpu_lease = has_active_lease_doc and eff_status == "running"
+
+    if eff_status == "running":
+        experiment_status = "running"
+    else:
+        experiment_status = (
+            _STOP_TO_EXP_STATUS.get(str(research_stop or "").strip())
+            or ("failed" if eff_status == "crashed" else None)
+            or ("completed" if eff_status in ("completed", "completed_with_error") else None)
+            or _PHASE_TO_EXP_STATUS.get(phase.strip().lower(), "unknown")
+        )
+
+    return {
+        "phase": phase,
+        "effective_status": eff_status,
+        "lifecycle_state": _lifecycle_state_for_status(
+            phase, eff_status, host_lifecycle=host_lifecycle_state if isinstance(host_lifecycle_state, str) else None
+        ),
+        "experiment_status": experiment_status,
+        "holds_gpu_lease": holds_gpu_lease,
+        "box_stopped": raw_box_stopped,
+        "heartbeat_stale": heartbeat_stale,
+        "writer_exited_at": writer_exited_at,
+        "research_stop": research_stop,
+        "last_error": last_error,
+        "remaining_sec": remaining_sec,
+        "gpu_lease": gpu_lease,
+        "container_id": container_id,
+        "container_name": container_name,
+    }
+
+
+def resolve_gen2_experiment_status(
+    summary: Optional[Dict[str, Any]],
+    state: Optional[Dict[str, Any]] = None,
+    live: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolve Experiment-page status via the single authoritative Gen 2 lifecycle engine."""
+    return resolve_gen2_lifecycle(summary, state, live)["experiment_status"]
 
 
 def _pid_is_alive(pid: Any) -> Optional[bool]:
@@ -139,14 +359,6 @@ def _writer_lock_is_held(
     if locks is None:
         return None
     return (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in locks
-
-
-def _is_within_root(target: Path, root: Path) -> bool:
-    try:
-        target.resolve().relative_to(root.resolve())
-        return True
-    except (OSError, ValueError):
-        return False
 
 
 def _safe_int(val: Any, default: Optional[int] = 0) -> Optional[int]:
@@ -222,6 +434,98 @@ def _extract_notes_meta(run_dir: Path, raw_notes: Any, now: float) -> Dict[str, 
         }
 
 
+def _parse_confirmation_doc(
+    doc: Dict[str, Any],
+    *,
+    expected_accounts: Optional[Sequence[str]] = None,
+) -> Tuple[bool, List[str], Optional[str], Optional[str], Optional[str]]:
+    """Validate a PLATFORM_FINAL_CONFIRMATION.json document.
+
+    Returns (confirmed, confirmed_ids, operator, confirmed_at_utc, reason).
+    """
+    operator = doc.get("operator")
+    confirmed_at_utc = doc.get("confirmed_at_utc")
+    missing_accts = [str(x).strip() for x in (doc.get("missing_accounts") or []) if str(x).strip()]
+    if missing_accts:
+        return False, [], operator, confirmed_at_utc, f"missing_accounts:{','.join(missing_accts)}"
+
+    if isinstance(doc.get("accounts"), list):
+        accts = [a for a in doc["accounts"] if isinstance(a, dict)]
+        if not accts:
+            return False, [], operator, confirmed_at_utc, "empty_accounts"
+        if doc.get("confirmed") is False:
+            return False, [], operator, confirmed_at_utc, "explicitly_unconfirmed"
+        seen_names: Set[str] = set()
+        confirmed_ids: List[str] = []
+        for acct in accts:
+            aname = str(acct.get("account") or acct.get("owner") or acct.get("name") or "").strip().lower()
+            if aname:
+                seen_names.add(aname)
+            if acct.get("missing") is True or acct.get("absent") is True:
+                return False, [], operator, confirmed_at_utc, f"account_missing:{aname or 'unknown'}"
+            if acct.get("unconfirmed_seats"):
+                return False, [], operator, confirmed_at_utc, f"unconfirmed_seats:{aname or 'unknown'}"
+            refs = [str(r).strip() for r in (acct.get("confirmed_refs") or []) if str(r).strip()]
+            if not refs:
+                return False, [], operator, confirmed_at_utc, f"missing_refs:{aname or 'unknown'}"
+            confirmed_ids.extend(refs)
+        if expected_accounts:
+            exp_set = {str(a).strip().lower() for a in expected_accounts if str(a).strip()}
+            absent = sorted(exp_set - seen_names)
+            if absent:
+                return False, [], operator, confirmed_at_utc, f"missing_expected_accounts:{','.join(absent)}"
+        return True, confirmed_ids, operator, confirmed_at_utc, None
+
+    if doc.get("confirmed") is True:
+        if doc.get("unconfirmed_seats"):
+            return False, [], operator, confirmed_at_utc, "unconfirmed_seats"
+        raw_ids = doc.get("confirmed_submission_ids")
+        if raw_ids is None:
+            raw_ids = doc.get("confirmed_refs")
+        confirmed_ids = [str(x).strip() for x in (raw_ids or []) if str(x).strip()]
+        if not confirmed_ids:
+            return False, [], operator, confirmed_at_utc, "missing_confirmed_refs"
+        return True, confirmed_ids, operator, confirmed_at_utc, None
+
+    return False, [], operator, confirmed_at_utc, "not_confirmed"
+
+
+def _extract_account_refs_map(doc: Dict[str, Any]) -> Optional[Dict[str, frozenset[str]]]:
+    """Extract normalized `{account_name: frozenset(confirmed_refs)}` when `accounts` list is present (NEW-P1-7)."""
+    if not isinstance(doc.get("accounts"), list):
+        return None
+    accts = [a for a in doc["accounts"] if isinstance(a, dict)]
+    if not accts:
+        return None
+    out: Dict[str, frozenset[str]] = {}
+    for idx, acct in enumerate(accts):
+        aname = str(acct.get("account") or acct.get("owner") or acct.get("name") or f"__acct_{idx}").strip().lower()
+        refs = frozenset(str(r).strip() for r in (acct.get("confirmed_refs") or []) if str(r).strip())
+        out[aname] = out.get(aname, frozenset()) | refs
+    return out
+
+
+def _final_selection_result(status: str, deadline_utc: Optional[str], **extra: Any) -> Dict[str, Any]:
+    source = extra.get("source")
+    return {
+        "status": status,
+        "confirmed": False,
+        "confirmed_submission_ids": [],
+        "confirmed_at_utc": None,
+        "operator": None,
+        "competition_deadline_utc": deadline_utc,
+        "hours_to_deadline": None,
+        "confirmation_source": source if source in ("private_host", "run_root") else None,
+        "confirmation_conflict": bool(extra.get("conflict", False)),
+        "legacy_private_root_hint": False,
+        "deadline_missing": False,
+        "warnings": [],
+        "source": source,
+        "conflict": bool(extra.get("conflict", False)),
+        **extra,
+    }
+
+
 def evaluate_gen2_final_selection(
     run_dir: Path,
     *,
@@ -229,42 +533,82 @@ def evaluate_gen2_final_selection(
     private_dir: Optional[Path],
     now: float,
     existing_status: Optional[str] = None,
+    line: Optional[str] = None,
+    expected_accounts: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
+    norm_line = str(line or "").strip().lower() if line is not None else ""
+    if norm_line and norm_line != "kaggle":
+        return _final_selection_result("not_applicable", deadline_utc)
+
     dl_epoch = _parse_iso_utc(deadline_utc)
-    conf_doc = None
-    conf_paths = [run_dir / "PLATFORM_FINAL_CONFIRMATION.json"]
-    if private_dir is not None:
-        conf_paths.append(private_dir / "host" / "PLATFORM_FINAL_CONFIRMATION.json")
-        conf_paths.append(private_dir / "PLATFORM_FINAL_CONFIRMATION.json")
-    for cand in conf_paths:
-        doc = _read_json_safe(cand)
-        if doc is not None:
-            conf_doc = doc
-            break
+    warnings: List[str] = []
+
+    host_path = (private_dir / "host" / "PLATFORM_FINAL_CONFIRMATION.json") if private_dir is not None else None
+    run_path = run_dir / "PLATFORM_FINAL_CONFIRMATION.json"
+    legacy_priv_path = (private_dir / "PLATFORM_FINAL_CONFIRMATION.json") if private_dir is not None else None
+
+    host_doc = _read_json_safe(host_path) if host_path is not None else None
+    run_doc = _read_json_safe(run_path)
+    legacy_priv_doc = _read_json_safe(legacy_priv_path) if legacy_priv_path is not None else None
 
     confirmed = False
     confirmed_ids: List[str] = []
     operator = None
     confirmed_at_utc = None
-    if isinstance(conf_doc, dict):
-        if conf_doc.get("confirmed") is True:
-            confirmed = True
-            confirmed_ids = [
-                str(x) for x in (conf_doc.get("confirmed_submission_ids") or []) if str(x).strip()
-            ]
-            operator = conf_doc.get("operator")
-            confirmed_at_utc = conf_doc.get("confirmed_at_utc")
-        elif isinstance(conf_doc.get("accounts"), list):
-            accts = [a for a in conf_doc["accounts"] if isinstance(a, dict)]
-            if accts and all(not a.get("unconfirmed_seats") and a.get("confirmed_refs") for a in accts):
-                confirmed = True
-                confirmed_ids = [str(r) for a in accts for r in (a.get("confirmed_refs") or [])]
+    source: Optional[str] = None
+    conflict = False
+    legacy_hint = False
+
+    if host_doc is not None and run_doc is not None:
+        h_ok, h_ids, h_op, h_at, _ = _parse_confirmation_doc(host_doc, expected_accounts=expected_accounts)
+        r_ok, r_ids, r_op, r_at, _ = _parse_confirmation_doc(run_doc, expected_accounts=expected_accounts)
+        h_acct_map = _extract_account_refs_map(host_doc)
+        r_acct_map = _extract_account_refs_map(run_doc)
+        if h_ok and r_ok:
+            if h_acct_map is not None and r_acct_map is not None:
+                ids_conflict = h_acct_map != r_acct_map
+            else:
+                ids_conflict = bool(h_ids) and bool(r_ids) and set(h_ids) != set(r_ids)
+        else:
+            ids_conflict = False
+        if h_ok != r_ok or ids_conflict:
+            conflict = True
+            confirmed = False
+            warnings.append("private/host 与 run_dir 的终选确认回执存在冲突，冲突不抵消告警")
+            source = "conflict:private_host_vs_run_dir"
+        else:
+            confirmed = h_ok
+            confirmed_ids = h_ids
+            operator = h_op or r_op
+            confirmed_at_utc = h_at or r_at
+            source = "private_host"
+    elif host_doc is not None:
+        confirmed, confirmed_ids, operator, confirmed_at_utc, _ = _parse_confirmation_doc(
+            host_doc, expected_accounts=expected_accounts
+        )
+        source = "private_host"
+    elif run_doc is not None:
+        confirmed, confirmed_ids, operator, confirmed_at_utc, _ = _parse_confirmation_doc(
+            run_doc, expected_accounts=expected_accounts
+        )
+        source = "run_root"
+
+    if legacy_priv_doc is not None:
+        legacy_hint = True
+        if not confirmed:
+            warnings.append("检测到旧路径 private/PLATFORM_FINAL_CONFIRMATION.json（仅作提示，不视为权威确认）")
 
     hours_left = round((dl_epoch - now) / 3600.0, 2) if dl_epoch is not None else None
+    norm_existing = str(existing_status or "").strip().lower()
+    deadline_missing = dl_epoch is None
     if confirmed:
         status = "confirmed"
-    elif dl_epoch is None:
-        status = existing_status or "not_applicable"
+    elif deadline_missing:
+        warnings.append("缺少 competition_deadline_utc，无法计算截榜倒计时")
+        if norm_existing in ("critical_6h", "urgent_24h"):
+            status = norm_existing
+        else:
+            status = "unknown"
     elif hours_left is not None and hours_left <= 6.0:
         status = "critical_6h"
     elif hours_left is not None and hours_left <= 24.0:
@@ -272,15 +616,20 @@ def evaluate_gen2_final_selection(
     else:
         status = "pending_manual_confirmation"
 
-    return {
-        "status": status,
-        "confirmed": confirmed,
-        "confirmed_submission_ids": confirmed_ids,
-        "confirmed_at_utc": confirmed_at_utc,
-        "operator": operator,
-        "competition_deadline_utc": deadline_utc,
-        "hours_to_deadline": hours_left,
-    }
+    return _final_selection_result(
+        status,
+        deadline_utc,
+        confirmed=confirmed,
+        confirmed_submission_ids=confirmed_ids,
+        confirmed_at_utc=confirmed_at_utc,
+        operator=operator,
+        hours_to_deadline=hours_left,
+        legacy_private_root_hint=legacy_hint,
+        deadline_missing=deadline_missing,
+        warnings=warnings,
+        source=source,
+        conflict=conflict,
+    )
 
 
 def _extract_deploy_probe(dev_champ: Any) -> Tuple[Optional[bool], Optional[bool], Optional[str]]:
@@ -365,26 +714,82 @@ def _compute_run_delivery_guard(
     }
 
 
-def _is_gen2_dir(cur: Path) -> bool:
-    """Confirm directory is a Gen 2 / Pi 1.8.0 run, excluding legacy non-Gen-2 LIVE_STATUS.json."""
-    for fname in ("BOARD_SUMMARY.json", "LIVE_STATUS.json"):
+def _private_dir_matches_run_dir(
+    priv_dir: Path,
+    real_run_dir: Path,
+    expected_run_id: Optional[str] = None,
+) -> Tuple[bool, bool, Dict[str, Any]]:
+    """Return `(compatible, strictly_verified, run_json)` for `priv_dir/RUN.json` vs `real_run_dir`."""
+    try:
+        if priv_dir.is_symlink() or not priv_dir.is_dir():
+            return False, False, {}
+    except OSError:
+        return False, False, {}
+    run_json = _read_json_safe(priv_dir / "RUN.json") or {}
+    if not run_json:
+        return True, False, {}
+    st_rid = str(run_json.get("run_id") or "").strip()
+    if expected_run_id and st_rid and st_rid != expected_run_id:
+        return False, False, {}
+    raw_rp = run_json.get("run_path")
+    if isinstance(raw_rp, str) and raw_rp.strip():
+        try:
+            st_rp = Path(raw_rp.strip()).resolve()
+        except OSError:
+            return False, False, {}
+        if st_rp != real_run_dir:
+            return False, False, {}
+        return True, bool(not expected_run_id or st_rid == expected_run_id), run_json
+    return True, False, run_json
+
+
+def resolve_verified_gen2_private_dir(
+    run_dir: Path,
+    run_id: str,
+    state_dir: Optional[Path],
+) -> Tuple[Optional[Path], Dict[str, Any]]:
+    """O(1) verified lookup of `state_dir/<run_id>` requiring matching `run_path` and `run_id`."""
+    if state_dir is None or not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+        return None, {}
+    try:
+        real_run = Path(run_dir).resolve()
+    except OSError:
+        return None, {}
+    cand = Path(state_dir) / run_id
+    _, strict, run_json = _private_dir_matches_run_dir(cand, real_run, run_id)
+    return (cand, run_json) if strict else (None, {})
+
+
+def _probe_gen2_dir(cur: Path) -> Tuple[bool, Optional[str]]:
+    """Confirm directory is a Gen 2 run and return `(is_gen2, parsed_run_id)` in a single pass."""
+    if cur.name.endswith(".meta"):
+        return False, None
+    found_id: Optional[str] = None
+    is_gen2 = False
+    for fname in ("RUN_MANIFEST.json", "LIVE_STATUS.json", "BOARD_SUMMARY.json"):
         p = cur / fname
-        if p.is_file():
-            doc = _read_json_safe(p)
-            if doc:
-                schema = str(doc.get("schema") or "").lower()
-                if schema.startswith("gen2") or "protocol_version" in doc:
-                    return True
-                if "run_id" in doc and "phase" in doc:
-                    return True
-    mf_path = cur / "RUN_MANIFEST.json"
-    if mf_path.is_file():
-        mf = _read_json_safe(mf_path)
-        if mf:
-            schema = str(mf.get("schema") or "").lower()
-            if schema.startswith("gen2") or "protocol_version" in mf:
-                return True
-    return False
+        if not p.is_file() or p.is_symlink():
+            continue
+        doc = _read_json_safe(p)
+        if not doc:
+            continue
+        rid = str(doc.get("run_id") or "").strip()
+        if rid and not found_id:
+            found_id = rid
+        schema = str(doc.get("schema") or "").lower()
+        if schema.startswith("gen2") or "protocol_version" in doc:
+            is_gen2 = True
+        elif fname == "RUN_MANIFEST.json" and rid and (doc.get("competition") or doc.get("task")):
+            is_gen2 = True
+        elif fname != "RUN_MANIFEST.json" and rid and "phase" in doc:
+            is_gen2 = True
+        if is_gen2 and found_id:
+            return True, found_id
+    return is_gen2, found_id
+
+
+def _is_gen2_dir(cur: Path) -> bool:
+    return _probe_gen2_dir(cur)[0]
 
 
 def discover_gen2_run_dirs(
@@ -395,19 +800,26 @@ def discover_gen2_run_dirs(
 ) -> List[Tuple[Path, Optional[Path]]]:
     """Read-only discovery of Gen 2 run dirs across configured roots and state_dir."""
     seen: Dict[Path, Optional[Path]] = {}
-    state_by_run_id: Dict[str, Path] = {}
+    state_meta_by_id: Dict[str, Tuple[Path, Optional[Path], str]] = {}
 
     if state_dir is not None and state_dir.is_dir():
         try:
             for entry in sorted(state_dir.iterdir()):
-                if not entry.is_dir() or entry.name.startswith("_"):
+                if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("_"):
                     continue
-                state_by_run_id[entry.name] = entry.resolve()
-                run_json = _read_json_safe(entry / "RUN.json")
-                if run_json and run_json.get("run_path"):
-                    rp = Path(str(run_json["run_path"]))
-                    if rp.is_dir():
-                        seen[rp.resolve()] = entry.resolve()
+                resolved_entry = entry.resolve()
+                run_json = _read_json_safe(entry / "RUN.json") or {}
+                st_rid = str(run_json.get("run_id") or "").strip()
+                st_rp: Optional[Path] = None
+                if isinstance(run_json.get("run_path"), str) and run_json["run_path"].strip():
+                    rp = Path(run_json["run_path"].strip())
+                    try:
+                        st_rp = rp.resolve()
+                    except OSError:
+                        st_rp = None
+                    if st_rp is not None and rp.is_dir():
+                        seen[st_rp] = resolved_entry
+                state_meta_by_id[entry.name] = (resolved_entry, st_rp, st_rid)
         except OSError:
             pass
 
@@ -429,10 +841,17 @@ def discover_gen2_run_dirs(
                 continue
             visited_real.add(real_cur)
 
-            if _is_gen2_dir(cur):
-                priv = state_by_run_id.get(cur.name)
-                if real_cur not in seen or (seen[real_cur] is None and priv is not None):
-                    seen[real_cur] = priv
+            is_g2, parsed_rid = _probe_gen2_dir(cur)
+            if is_g2:
+                meta = (state_meta_by_id.get(parsed_rid) if parsed_rid else None) or state_meta_by_id.get(cur.name)
+                cand_priv: Optional[Path] = None
+                if meta is not None:
+                    p_entry, st_rp, st_rid = meta
+                    exp_rid = parsed_rid or cur.name
+                    if (not st_rid or st_rid == exp_rid) and (st_rp is None or st_rp == real_cur):
+                        cand_priv = p_entry
+                if real_cur not in seen or (seen[real_cur] is None and cand_priv is not None):
+                    seen[real_cur] = cand_priv
                 continue
 
             if depth >= max_depth:
@@ -506,12 +925,32 @@ def parse_gen2_run(
     now_ts = time.time() if now is None else float(now)
     run_dir = Path(run_dir).resolve()
 
-    board = _read_json_safe(run_dir / "BOARD_SUMMARY.json") or {}
-    if not board and private_dir is not None:
-        board = _read_json_safe(private_dir / "BOARD_SUMMARY.json") or {}
-    live = _read_json_safe(run_dir / "LIVE_STATUS.json") or {}
     manifest = _read_json_safe(run_dir / "RUN_MANIFEST.json") or {}
-    run_state = _read_json_safe(private_dir / "RUN.json") if private_dir is not None else None
+    manifest_rid = str(manifest.get("run_id") or "").strip()
+
+    live = _read_json_safe(run_dir / "LIVE_STATUS.json") or {}
+    if manifest_rid and live.get("run_id") and str(live.get("run_id")).strip() != manifest_rid:
+        live = {}
+
+    board = _read_json_safe(run_dir / "BOARD_SUMMARY.json") or {}
+    if manifest_rid and board.get("run_id") and str(board.get("run_id")).strip() != manifest_rid:
+        board = {}
+
+    run_id = manifest_rid or str(live.get("run_id") or board.get("run_id") or run_dir.name)
+
+    verified_private: Optional[Path] = None
+    run_state: Optional[Dict[str, Any]] = None
+    if private_dir is not None:
+        ok_bind, _, loaded_state = _private_dir_matches_run_dir(private_dir, run_dir, run_id)
+        if ok_bind:
+            verified_private = private_dir
+            run_state = loaded_state or None
+
+    if not board and verified_private is not None:
+        cand_board = _read_json_safe(verified_private / "BOARD_SUMMARY.json") or {}
+        if not (manifest_rid and cand_board.get("run_id") and str(cand_board.get("run_id")).strip() != manifest_rid):
+            board = cand_board
+
     cost = (
         _read_json_safe(run_dir / "COST_SUMMARY.json")
         or (live.get("cost_summary") if isinstance(live.get("cost_summary"), dict) else None)
@@ -523,10 +962,10 @@ def parse_gen2_run(
         _read_json_safe(run_dir / "FINAL_SELECTION_RECEIPT.json")
         or _read_json_safe(run_dir / "trajectory" / "FINAL_SELECTION_RECEIPT.json")
     )
-    if seal is None and private_dir is not None:
+    if seal is None and verified_private is not None:
         seal = (
-            _read_json_safe(private_dir / "host" / "FINAL_SELECTION_RECEIPT.json")
-            or _read_json_safe(private_dir / "FINAL_SELECTION_RECEIPT.json")
+            _read_json_safe(verified_private / "host" / "FINAL_SELECTION_RECEIPT.json")
+            or _read_json_safe(verified_private / "FINAL_SELECTION_RECEIPT.json")
         )
 
     # Merge circuit breaker from run_dir / board / live / private state dir
@@ -536,8 +975,8 @@ def parse_gen2_run(
         live.get("submit_circuit_breaker"),
         (board.get("submissions") or {}).get("circuit_breaker") if isinstance(board.get("submissions"), dict) else None,
         _read_json_safe(run_dir / "SUBMIT_CIRCUIT_BREAKER.json"),
-        _read_json_safe(private_dir / "SUBMIT_CIRCUIT_BREAKER.json") if private_dir else None,
-        _read_json_safe(private_dir / "host" / "SUBMIT_CIRCUIT_BREAKER.json") if private_dir else None,
+        _read_json_safe(verified_private / "SUBMIT_CIRCUIT_BREAKER.json") if verified_private else None,
+        _read_json_safe(verified_private / "host" / "SUBMIT_CIRCUIT_BREAKER.json") if verified_private else None,
     ):
         if isinstance(cand_b, dict):
             if cand_b.get("open") is True or not breaker.get("open"):
@@ -548,15 +987,60 @@ def parse_gen2_run(
                     "submission_id": cand_b.get("submission_id"),
                 }
 
-    run_id = str(live.get("run_id") or board.get("run_id") or manifest.get("run_id") or run_dir.name)
-    phase = str(live.get("phase") or board.get("phase") or (run_state or {}).get("phase") or "unknown")
-    last_error = live.get("last_error") or board.get("last_error")
+    updated_at = live.get("updated_at") or board.get("heartbeat")
+    if updated_at is None:
+        for fname in _MARKER_FILES:
+            fp = run_dir / fname
+            if fp.is_file():
+                try:
+                    updated_at = fp.stat().st_mtime
+                    break
+                except OSError:
+                    pass
+
+    lc = resolve_gen2_lifecycle(
+        board,
+        run_state,
+        live,
+        private_dir=verified_private,
+        now_ts=now_ts,
+        updated_at=updated_at,
+        held_locks=held_locks,
+    )
+    phase = lc["phase"]
+    eff_status = lc["effective_status"]
+    lifecycle_state = lc["lifecycle_state"]
+    experiment_status = lc["experiment_status"]
+    holds_gpu_lease = lc["holds_gpu_lease"]
+    raw_box_stopped = lc["box_stopped"]
+    heartbeat_stale = lc["heartbeat_stale"]
+    writer_exited_at = lc["writer_exited_at"]
+    research_stop = lc["research_stop"]
+    last_error = lc["last_error"]
+    remaining_sec = lc["remaining_sec"]
+    gpu_lease = lc["gpu_lease"]
+    container_id = lc["container_id"]
+    container_name = lc["container_name"]
+
     mode = str(manifest.get("mode") or live.get("mode") or board.get("mode") or "replay")
     worker = manifest.get("worker") or (run_state or {}).get("host")
-    competition = str(manifest.get("competition") or manifest.get("task") or (seal or {}).get("task") or "gen2")
+    competition = str(
+        manifest.get("competition")
+        or manifest.get("task")
+        or (seal or {}).get("task")
+        or live.get("competition")
+        or board.get("competition")
+        or "gen2"
+    )
     task_name = str(manifest.get("task") or competition)
+    inferred_line = classify_gen2_line(
+        run_id,
+        task=manifest.get("task"),
+        competition=competition,
+        run_dir=run_dir,
+        explicit_line=manifest.get("line") or live.get("line") or board.get("line"),
+    )
 
-    gpu_lease = live.get("gpu_lease") or board.get("gpu_lease") or ((run_state or {}).get("lease") if phase in _ACTIVE_PHASES else None)
     gpu_indices = manifest.get("gpu_indices")
     if gpu_indices is None and isinstance(gpu_lease, dict):
         if isinstance(gpu_lease.get("gpu_indices"), list):
@@ -566,35 +1050,91 @@ def parse_gen2_run(
         elif gpu_lease.get("index") is not None:
             gpu_indices = [gpu_lease["index"]]
 
-    container_id = (
-        live.get("container_id")
-        or board.get("container_id")
-        or (gpu_lease.get("container_id") if isinstance(gpu_lease, dict) else None)
-        or ((run_state or {}).get("container_id") if phase in _ACTIVE_PHASES else None)
-    )
-    container_name = (
-        (gpu_lease.get("container_name") if isinstance(gpu_lease, dict) else None)
-        or ((run_state or {}).get("container_name") if phase in _ACTIVE_PHASES else None)
-    )
+    def _plb_ts(plb_obj: Any, fallback_ts: Optional[float]) -> Optional[float]:
+        if isinstance(plb_obj, dict):
+            for k in ("verified_at", "observed_at", "scored_at", "updated_at"):
+                v = plb_obj.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    return float(v)
+                iso_ts = _parse_iso_utc(v)
+                if iso_ts is not None:
+                    return iso_ts
+        return fallback_ts
 
-    dev_champ = live.get("dev_champion") or board.get("dev_champion") or {}
+    def _num_ts(val: Any) -> Optional[float]:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        return _parse_iso_utc(val)
+
+    # ⑥ Field-level LIVE vs BOARD semantics:
+    # - dev_champion: LIVE key presence wins (null clears stale BOARD value)
+    if "dev_champion" in live:
+        dev_champ = live["dev_champion"] if isinstance(live["dev_champion"], dict) else {}
+    else:
+        dev_champ = board.get("dev_champion") if isinstance(board.get("dev_champion"), dict) else {}
     probe_ok, official_5fold, failure_reason = _extract_deploy_probe(dev_champ)
-    pub_lb_verified = live.get("public_lb_verified") or board.get("public_lb_verified")
-    pub_lb_pending = live.get("public_lb_pending") or board.get("public_lb_pending") or {}
-    raw_eq = live.get("eval_queue") or board.get("eval_queue") or {}
-    eval_queue = (
-        {
+
+    # - public_lb_verified: LIVE key presence in normal same-gen/same-time,
+    #   EXCEPT newer verified BOARD receipt (late score / post-seal refresh) overrides older LIVE.
+    live_ts_val = _num_ts(live.get("updated_at"))
+    board_ts_val = _num_ts(board.get("reconciled_at") or board.get("heartbeat") or board.get("updated_at"))
+    if "public_lb_verified" in live:
+        live_plb = live["public_lb_verified"]
+        board_plb = board.get("public_lb_verified")
+        board_plb_valid = isinstance(board_plb, dict) and board_plb.get("score") is not None
+        live_plb_ts = _plb_ts(live_plb, live_ts_val)
+        board_plb_ts = _plb_ts(board_plb, board_ts_val)
+        board_is_post_seal = (
+            str(board.get("phase") or "").strip().lower() == "sealed"
+            and str(live.get("phase") or "").strip().lower() != "sealed"
+        )
+        board_is_newer = (
+            board_plb_valid
+            and (
+                (board_plb_ts is not None and live_plb_ts is not None and board_plb_ts > live_plb_ts)
+                or (board_ts_val is not None and live_ts_val is not None and board_ts_val > live_ts_val)
+                or board_is_post_seal
+            )
+        )
+        pub_lb_verified = board_plb if board_is_newer else live_plb
+    else:
+        pub_lb_verified = board.get("public_lb_verified")
+
+    # - public_lb_pending & subscription_quota: BOARD primary (LIVE does not produce these)
+    raw_pending = board.get("public_lb_pending") if "public_lb_pending" in board else live.get("public_lb_pending")
+    pub_lb_pending = dict(raw_pending) if isinstance(raw_pending, dict) else {}
+
+    raw_sub_quota = board.get("subscription_quota") if "subscription_quota" in board else live.get("subscription_quota")
+    sub_quota = raw_sub_quota if isinstance(raw_sub_quota, dict) else {}
+
+    # - eval_queue & tool_errors: count dicts; {} in LIVE clears stale BOARD value
+    if "eval_queue" in live:
+        raw_eq = live["eval_queue"]
+    else:
+        raw_eq = board.get("eval_queue")
+    if isinstance(raw_eq, dict) and raw_eq:
+        eval_queue = {
             "scored": _safe_int(raw_eq.get("scored"), 0) or 0,
             "running": _safe_int(raw_eq.get("running"), 0) or 0,
             "queued": _safe_int(raw_eq.get("queued"), 0) or 0,
             "failed": _safe_int(raw_eq.get("failed"), 0) or 0,
         }
-        if isinstance(raw_eq, dict)
-        else {}
-    )
-    budget = live.get("budget") or board.get("budget") or {}
-    sub_quota = live.get("subscription_quota") or board.get("subscription_quota") or {}
-    tool_errors = live.get("tool_errors") or board.get("tool_errors") or {}
+    else:
+        eval_queue = {}
+
+    if "tool_errors" in live:
+        raw_te = live["tool_errors"]
+    else:
+        raw_te = board.get("tool_errors")
+    tool_errors = dict(raw_te) if isinstance(raw_te, dict) else {}
+
+    # - budget: object or null, never overwrites independent COST_SUMMARY truth
+    if "budget" in live:
+        raw_budget = live["budget"]
+    else:
+        raw_budget = board.get("budget")
+    budget = raw_budget if isinstance(raw_budget, dict) else {}
+
     diagnostics = board.get("diagnostics") or live.get("diagnostics") or []
 
     deadline_utc = (
@@ -602,13 +1142,27 @@ def parse_gen2_run(
         or board.get("competition_deadline_utc")
         or manifest.get("competition_deadline_utc")
     )
-    existing_fs = live.get("final_selection_status") or board.get("final_selection_status")
+    # BASE-P1-5: When deadline is missing, preserve highest trusted urgent state across LIVE and BOARD
+    # (critical_6h > urgent_24h) so stale LIVE `not_applicable` never masks BOARD `critical_6h`.
+    _fs_urgency_rank = {"critical_6h": 2, "urgent_24h": 1}
+    existing_fs: Optional[str] = None
+    best_rank = 0
+    for cand_fs in (live.get("final_selection_status"), board.get("final_selection_status")):
+        s_fs = str(cand_fs or "").strip().lower()
+        r_fs = _fs_urgency_rank.get(s_fs, 0)
+        if r_fs > best_rank:
+            best_rank = r_fs
+            existing_fs = s_fs
+    if existing_fs is None:
+        raw_ef = live.get("final_selection_status") or board.get("final_selection_status")
+        existing_fs = str(raw_ef).strip().lower() if raw_ef else None
     fs_info = evaluate_gen2_final_selection(
         run_dir,
         deadline_utc=deadline_utc,
-        private_dir=private_dir,
+        private_dir=verified_private,
         now=now_ts,
-        existing_status=str(existing_fs) if existing_fs else None,
+        existing_status=existing_fs,
+        line=inferred_line,
     )
     hours_to_deadline = (
         live.get("hours_to_competition_deadline")
@@ -627,134 +1181,6 @@ def parse_gen2_run(
         breaker=breaker,
     )
 
-    updated_at = live.get("updated_at") or board.get("heartbeat")
-    if updated_at is None:
-        for fname in _MARKER_FILES:
-            fp = run_dir / fname
-            if fp.is_file():
-                try:
-                    updated_at = fp.stat().st_mtime
-                    break
-                except OSError:
-                    pass
-
-    remaining_sec = live.get("remaining_sec")
-    if remaining_sec is None:
-        remaining_sec = board.get("remaining_sec")
-
-    controller_pid = (
-        (gpu_lease.get("controller_pid") if isinstance(gpu_lease, dict) else None)
-        or (run_state.get("controller_pid") if isinstance(run_state, dict) else None)
-        or (
-            ((run_state or {}).get("lease") or {}).get("controller_pid")
-            if isinstance((run_state or {}).get("lease"), dict)
-            else None
-        )
-        or live.get("controller_pid")
-        or board.get("controller_pid")
-    )
-    lease_until = (
-        (gpu_lease.get("lease_until") if isinstance(gpu_lease, dict) else None)
-        or (gpu_lease.get("deadline_epoch") if isinstance(gpu_lease, dict) else None)
-        or (
-            ((run_state or {}).get("lease") or {}).get("lease_until")
-            if isinstance((run_state or {}).get("lease"), dict)
-            else None
-        )
-        or (
-            ((run_state or {}).get("lease") or {}).get("deadline_epoch")
-            if isinstance((run_state or {}).get("lease"), dict)
-            else None
-        )
-    )
-
-    run_deadline = (
-        live.get("submission_end")
-        or board.get("submission_end")
-        or live.get("research_end")
-        or board.get("research_end")
-    )
-    if not isinstance(run_deadline, (int, float)) or isinstance(run_deadline, bool):
-        if (
-            isinstance(updated_at, (int, float))
-            and not isinstance(updated_at, bool)
-            and isinstance(remaining_sec, (int, float))
-            and not isinstance(remaining_sec, bool)
-        ):
-            run_deadline = float(updated_at) + max(0.0, float(remaining_sec))
-        else:
-            run_deadline = None
-
-    writer_exited_at = (run_state or {}).get("writer_exited_at")
-    eff_status = _effective_status(phase, last_error)
-    if eff_status == "running":
-        pid_alive = _pid_is_alive(controller_pid)
-        writer_alive = _writer_lock_is_held(private_dir, held_locks=held_locks)
-        heartbeat_age = (
-            (now_ts - float(updated_at))
-            if isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool)
-            else None
-        )
-        if writer_exited_at is not None and writer_alive is not True:
-            eff_status = "crashed"
-            phase = "exited"
-            gpu_lease = None
-            container_id = None
-            container_name = None
-            remaining_sec = None
-            if not last_error:
-                last_error = "writer exited without sealing"
-        elif pid_alive is False and writer_alive is not True:
-            eff_status = "crashed"
-            phase = "exited"
-            gpu_lease = None
-            container_id = None
-            container_name = None
-            remaining_sec = None
-            if not last_error:
-                last_error = f"controller_pid {controller_pid} exited without sealing"
-        elif writer_alive is False:
-            eff_status = "crashed"
-            phase = "exited"
-            gpu_lease = None
-            container_id = None
-            container_name = None
-            remaining_sec = None
-            if not last_error:
-                last_error = "writer.lock not held (controller exited without sealing)"
-        elif (
-            writer_alive is not True
-            and isinstance(lease_until, (int, float))
-            and not isinstance(lease_until, bool)
-            and now_ts > float(lease_until) + 120.0
-            and heartbeat_age is not None
-            and heartbeat_age > 600.0
-        ):
-            eff_status = "crashed"
-            phase = "expired"
-            gpu_lease = None
-            container_id = None
-            container_name = None
-            remaining_sec = None
-            if not last_error:
-                last_error = "gpu_lease expired without sealing"
-        elif (
-            writer_alive is not True
-            and pid_alive is not True
-            and isinstance(run_deadline, (int, float))
-            and now_ts > float(run_deadline) + 120.0
-            and heartbeat_age is not None
-            and heartbeat_age > 600.0
-        ):
-            eff_status = "crashed"
-            phase = "expired"
-            gpu_lease = None
-            container_id = None
-            container_name = None
-            remaining_sec = None
-            if not last_error:
-                last_error = "run deadline expired without sealing"
-
     elapsed_sec = live.get("elapsed_sec")
     if elapsed_sec is None and manifest.get("created_at") and updated_at:
         try:
@@ -763,23 +1189,6 @@ def parse_gen2_run(
             elapsed_sec = None
 
     recent_events = live.get("recent_events") if isinstance(live.get("recent_events"), list) else []
-
-    low_id = run_id.lower()
-    low_task = task_name.lower()
-    low_dir = str(run_dir).lower()
-    if "darvin" in low_id or "darvin" in low_task or "ppt322" in low_id or "word" in low_id:
-        inferred_line = "darvin"
-    elif (
-        "traffic" in low_id
-        or "traffic" in low_task
-        or "mlebench" in low_id
-        or "rsi-research" in low_id
-        or "research" in low_id
-        or "/rsi-research/" in low_dir
-    ):
-        inferred_line = "research"
-    else:
-        inferred_line = "kaggle"
 
     return {
         "schema": str(board.get("schema") or live.get("schema") or "gen2-thin-board-v1"),
@@ -791,7 +1200,13 @@ def parse_gen2_run(
         "task": task_name,
         "phase": phase,
         "effective_status": eff_status,
+        "lifecycle_state": lifecycle_state,
+        "experiment_status": experiment_status,
+        "holds_gpu_lease": holds_gpu_lease,
+        "box_stopped": raw_box_stopped,
+        "heartbeat_stale": heartbeat_stale,
         "writer_exited_at": writer_exited_at,
+        "research_stop": research_stop,
         "mode": mode,
         "worker": worker,
         "gpus": manifest.get("gpus") or (len(gpu_indices) if isinstance(gpu_indices, list) else None),
@@ -881,17 +1296,26 @@ def load_gen2_runs(
     now_ts = time.time() if now is None else float(now)
     discovered = discover_gen2_run_dirs(roots, state_dir=state_dir)
     held_locks = _read_proc_flock_writes()
-    out = [
-        parse_gen2_run(rdir, private_dir=pdir, now=now_ts, held_locks=held_locks)
-        for rdir, pdir in discovered
-    ]
-    out.sort(
-        key=lambda r: (
-            0 if r.get("effective_status") == "running" else 1,
-            -(float(r.get("updated_at") or 0.0)),
-            str(r.get("run_id") or ""),
+
+    # Deduplicate alias dirs sharing the same canonical `(line, run_id)` without re-reading RUN.json.
+    best_by_key: Dict[Tuple[str, str], Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
+    for rdir, pdir in discovered:
+        parsed = parse_gen2_run(rdir, private_dir=pdir, now=now_ts, held_locks=held_locks)
+        rid = str(parsed.get("run_id") or "").strip()
+        key = (str(parsed.get("line") or "kaggle").strip().lower(), rid or str(rdir))
+        rank = (
+            1 if pdir is not None else 0,
+            0 if str(parsed.get("name") or "").startswith("_aborted") else 1,
+            1 if parsed.get("competition") and parsed.get("competition") != "gen2" else 0,
+            float(parsed.get("updated_at") or 0.0),
+            1 if str(parsed.get("name") or "") == rid else 0,
+            str(parsed.get("run_dir") or ""),
         )
-    )
+        if key not in best_by_key or rank > best_by_key[key][0]:
+            best_by_key[key] = (rank, parsed)
+
+    out = [item[1] for item in best_by_key.values()]
+    out.sort(key=lambda r: (0 if r.get("effective_status") == "running" else 1, -(float(r.get("updated_at") or 0.0)), str(r.get("run_id") or "")))
     return out
 
 

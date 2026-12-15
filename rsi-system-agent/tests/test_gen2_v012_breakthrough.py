@@ -34,7 +34,6 @@ from integrations.gen2_ops.proxy_guard import (
     validate_public_fetch_url,
 )
 from integrations.gen2_ops.research_tools import PaperSearch, WebFetch
-from integrations.gen2_thin import __version__ as GEN2_THIN_VERSION
 from integrations.gen2_thin.deep_research import DeepResearchManager
 from integrations.gen2_thin.egress_gate import EgressGate, resolve_route
 from integrations.gen2_thin.executor import (
@@ -57,6 +56,7 @@ from integrations.gen2_thin import cli
 from integrations.gen2_thin.profile import SCHEMA_VERSION, parse_profile, validate_resume_policy
 from integrations.gen2_thin.service import Host, HostSocket
 from scripts import gen2_run
+from tests._gen2_test_helpers import StubStreamResponse
 
 
 def _minimal_live_profile(**overrides) -> dict:
@@ -94,9 +94,7 @@ def _minimal_live_profile(**overrides) -> dict:
 # 1. Version, Live Defaults & rsi-research Offline Lockout
 # ==============================================================================
 
-def test_v012_version_and_live_defaults_all_on_vs_rsi_research_locked_off():
-    assert GEN2_THIN_VERSION == "0.1.7"
-
+def test_v012_live_defaults_all_on_vs_rsi_research_locked_off():
     # Live kaggle-live with empty network_research gets boss-approved live-all-on defaults
     live = parse_profile(_minimal_live_profile())
     nr = live["network_research"]
@@ -113,7 +111,7 @@ def test_v012_version_and_live_defaults_all_on_vs_rsi_research_locked_off():
     assert nr["paper"]["enabled"] is True
     alt = live["alt_worker"]
     assert alt["enabled"] is True
-    assert alt["model"] == "claude-fable-5-2"
+    assert alt["model"] == "claude-opus-5-5"
     assert alt["caller_scope"] == "director_only"
     assert alt["max_calls_per_run"] == 10
     assert alt["max_concurrent_calls"] == 1
@@ -161,41 +159,17 @@ def test_v012_version_and_live_defaults_all_on_vs_rsi_research_locked_off():
 
 
 # ==============================================================================
-# 2. Skills 2.0.0 Takeover, 1.0.0 Rollback, Offline Hiding, Short Card & U-Local 3-Col
+# 2. Short Card & U-Local 3-Col
 # ==============================================================================
 
-def test_skills_v2_takeover_v1_rollback_and_offline_hiding():
-    if not gen2_run.DEFAULT_SKILLS_2_0_DIR.is_dir():
-        pytest.skip("rsi-skills-2.0.0 not present on host")
-    # Live: all 3 v2 skills loaded
-    v2_live = gen2_run.resolve_skill_paths([], include_public_research=True)
-    v2_names = [p.name for p in v2_live]
-    assert v2_names == ["rsi-breakthrough", "rsi-public-research", "rsi-verify-deliver"]
-    assert gen2_run.is_using_skills_v2(v2_live) is True
-
-    # Offline / research: rsi-public-research automatically hidden
-    v2_offline = gen2_run.resolve_skill_paths([], include_public_research=False)
-    assert [p.name for p in v2_offline] == ["rsi-breakthrough", "rsi-verify-deliver"]
-    assert "rsi-public-research" not in [p.name for p in v2_offline]
-
-    # Rollback to 1.0.0 works seamlessly
-    if gen2_run.DEFAULT_SKILLS_1_0_DIR.is_dir():
-        v1 = gen2_run.resolve_skill_paths([], default_skills_dir=gen2_run.DEFAULT_SKILLS_1_0_DIR)
-        assert len(v1) == 7
-        assert gen2_run.is_using_skills_v2(v1) is False
-        assert gen2_run.load_goal_text(False) is None
-    goal = gen2_run.load_goal_text(True)
-    assert goal is not None and "争取最大的真实评分提升" in goal
-
-
 def test_sol_worker_short_card_and_alt_worker_profile(tmp_path):
-    card = build_subagent_short_card(
-        goal_text=DEFAULT_GOAL_TEXT,
-        rules_summary="# Enveda CASMI26 Rules\n- Zero NIST external spectra allowed.\n- Offline Kaggle notebook only.",
-    )
+    card = build_subagent_short_card(goal_text=DEFAULT_GOAL_TEXT)
     assert len(card) <= 400
     assert "争取最大的真实评分提升" in card
-    assert "Zero NIST" in card
+    assert "隐藏真值" in card
+    assert "/inputs/gen2/OPENING.md" in card
+    assert "Zero NIST" not in card
+    assert "Competition Rules — Enveda" not in card
     assert "alt-worker" in card
 
     pi = Pi(
@@ -215,7 +189,7 @@ def test_sol_worker_short_card_and_alt_worker_profile(tmp_path):
     )
     pub = tmp_path / "public"
     pub.mkdir()
-    pi.configure(pub, "# Opening", write_gm_memo=False, goal_text=DEFAULT_GOAL_TEXT, rules_summary="Zero NIST.")
+    pi.configure(pub, "# Opening", write_gm_memo=False, goal_text=DEFAULT_GOAL_TEXT)
     assert not (pub / "GM_MEMO.md").exists()
 
     sol_md = (pub / "agents/sol-worker.md").read_text(encoding="utf-8")
@@ -223,12 +197,15 @@ def test_sol_worker_short_card_and_alt_worker_profile(tmp_path):
     # Short card section itself is strictly <= 400 chars
     card_body = body.split("\n\n工作区：")[0].strip()
     assert len(card_body) <= 400
-    assert "Zero NIST" in card_body
+    assert "隐藏真值" in card_body
+    assert "Zero NIST" not in card_body
 
     alt_md = (pub / "agents/alt-worker.md").read_text(encoding="utf-8")
     assert "caller_scope: director_only" in alt_md
-    assert "选方向、破局构想或关键挑刺" in alt_md
-    assert "严禁用于高频写代码" in alt_md
+    assert "单场硬上限 3 次" in alt_md
+    assert "tools: read, grep, ls" in alt_md
+    assert "选方向、破局构想或关键挑刺" not in alt_md
+    assert "严禁用于高频写代码" not in alt_md
 
     models_doc = json.loads((pub / "models.json").read_text(encoding="utf-8"))
     by_id = {m["id"]: m for m in models_doc["providers"]["gen2"]["models"]}
@@ -645,20 +622,8 @@ def test_egress_allow_public_keeps_private_and_telemetry_wall():
         resolve_route("spoof.example.com", 443, allow_public=True, resolve=priv_dns, denied=frozenset())
 
 
-def test_dr_default_provider_chatgpt_single_lane(tmp_path):
-    dr = DeepResearchManager(
-        tmp_path / "run",
-        tmp_path / "priv",
-        live=True,
-        max_per_run=2,
-        default_provider="chatgpt",
-        research_end=time.time() + 3600,
-    )
-    assert dr._resolve_provider("auto") == dr._resolve_provider("chatgpt") == "chatgpt_dr"
-
-
 # ==============================================================================
-# 6. Four-Case Historical Decision-Point Short Replay Benchmark
+# 6. Historical Decision-Point Short Replay Benchmark
 # ==============================================================================
 
 def test_four_case_historical_decision_point_short_replay_benchmark(tmp_path):
@@ -731,28 +696,16 @@ def test_four_case_historical_decision_point_short_replay_benchmark(tmp_path):
     pub = tmp_path / "case3"
     pub.mkdir()
     pi = Pi("gpt-6.2-astra", "openai-responses", 272000, 16384, subagent_model="gpt-6.2-sol")
-    pi.configure(pub, opening_v2, write_gm_memo=False, goal_text=DEFAULT_GOAL_TEXT, rules_summary="Zero NIST; offline inference only.")
+    pi.configure(pub, opening_v2, write_gm_memo=False, goal_text=DEFAULT_GOAL_TEXT)
     sol_text = (pub / "agents/sol-worker.md").read_text(encoding="utf-8")
     short_card = sol_text.split("---", 2)[2].strip().split("\n\n工作区：")[0].strip()
     assert 80 <= len(short_card) <= 400
-    assert "Zero NIST" in short_card
-
-    # Case 4: Compaction FALSIFIED.md + NOTES.md compact snapshot (<=2000 chars, <=1200B excerpts) + async-subagent director_only
-    compaction_ts = (REPO / "integrations/gen2_thin/pi_extensions/headless-compaction.ts").read_text(encoding="utf-8")
-    assert "MAX_SNAPSHOT_CHARS = 2000" in compaction_ts
-    assert "MAX_COMBINED_SUMMARY_CHARS = 8000" in compaction_ts
-    assert "MAX_EXCERPT_BYTES = 1200" in compaction_ts
-    assert "/work/FALSIFIED.md" in compaction_ts
-    assert "### /work/FALSIFIED.md (Preserved Falsified Ledger)" in compaction_ts
-
-    subagent_ts = (REPO / "integrations/gen2_thin/pi_extensions/async-subagent.ts").read_text(encoding="utf-8")
-    assert "alt_worker_director_only" in subagent_ts
-    assert "GEN2_IS_SUBAGENT" in subagent_ts
-    assert "X-RSI-Caller-Role" in subagent_ts
+    assert "隐藏真值" in short_card
+    assert "Zero NIST" not in short_card
 
 
 # =============================================================================
-# 10. Codex Cross-Review Closure Regression Tests (Items 1-7, 9, 11-14)
+# 10. Codex Cross-Review Closure Regression Tests (Items 1-7, 11-14)
 # =============================================================================
 
 def _anthropic_sse_bytes(model_id: str, *, include_delta_cache: bool = True) -> bytes:
@@ -777,46 +730,13 @@ def test_review_item1_beta_query_string_routing(tmp_path):
     """Item 1: /v1/messages?beta=true routes cleanly; /v1/messages/count_tokens?beta=true returns non-terminal 403."""
     alt_sse = _anthropic_sse_bytes("claude-fable-5-2")
 
-    class _FakeResp:
-        def __init__(self, status, payload):
-            self.status = status
-            self._buf = payload
-            self._pos = 0
-            self._closed = False
-
-        def getheader(self, name, default=None):
-            return "text/event-stream" if name.lower() == "content-type" else default
-
-        def read1(self, n=-1):
-            if self._pos >= len(self._buf):
-                return b""
-            chunk = self._buf[self._pos : self._pos + (n if n > 0 else len(self._buf))]
-            self._pos += len(chunk)
-            return chunk
-
-        def read(self, n=-1):
-            return self.read1(n)
-
-        def isclosed(self):
-            return self._closed or self._pos >= len(self._buf)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            self._closed = True
-
-    class _FakeConn:
-        def close(self):
-            pass
-
     class _AltTransport:
         key = "sk-test-beta-only"
         seen_endpoints = []
 
         def request(self, endpoint, body, session, timeout):
             self.seen_endpoints.append(endpoint)
-            return _FakeConn(), _FakeResp(200, alt_sse)
+            return SimpleNamespace(close=lambda: None), StubStreamResponse(200, [alt_sse])
 
     primary_pricing_doc = {
         "model": "gpt-6.2-astra",
@@ -904,34 +824,10 @@ def test_review_item2_director_token_and_custom_alt_worker_name(tmp_path):
     """Item 2: Forged X-RSI-Caller-Role: director without unforgeable token is rejected; custom alt-worker name supported."""
     alt_sse = _anthropic_sse_bytes("claude-fable-5-2")
 
-    class _Resp:
-        status = 200
-        def __init__(self):
-            self._sent = False
-        def getheader(self, name, default=None):
-            return "text/event-stream" if name.lower() == "content-type" else default
-        def read1(self, n=-1):
-            if self._sent:
-                return b""
-            self._sent = True
-            return alt_sse
-        def read(self, n=-1):
-            return self.read1(n)
-        def isclosed(self):
-            return self._sent
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            pass
-
-    class _Conn:
-        def close(self):
-            pass
-
     class _Tx:
         key = "sk-test-item2"
         def request(self, endpoint, body, session, timeout):
-            return _Conn(), _Resp()
+            return SimpleNamespace(close=lambda: None), StubStreamResponse(200, [alt_sse])
 
     secret_tok = "unforgeable-director-token-9876543210abcdef"
     primary_pricing_doc = {"model": "gpt-6.2-astra", "context_window": 272000, "max_output_tokens": 16384, "input_per_million": "0", "output_per_million": "0"}
@@ -981,14 +877,6 @@ def test_review_item2_director_token_and_custom_alt_worker_name(tmp_path):
         assert st_ok == 200
         assert budget.status()["terminal"] is None
 
-    # Extension contract: custom alt_worker.name uses job.isDirectorOnly, strips token from child env & filters models
-    sub_ts = (REPO / "integrations/gen2_thin/pi_extensions/async-subagent.ts").read_text(encoding="utf-8")
-    assert "isDirectorOnly: boolean" in sub_ts
-    assert "delete env.GEN2_ALT_WORKER_TOKEN" in sub_ts
-    assert "collectDirectorOnlyModelIds" in sub_ts
-    assert 'prevHeaders["X-RSI-Alt-Token"] = altToken' in sub_ts
-    assert "mode: 0o600" in sub_ts
-
 
 def test_review_item3_per_attempt_quota_and_durable_call_cap(tmp_path):
     """Item 3: Every retry attempt re-probes /v1/quota & counts toward cap; call count persists across Host restarts."""
@@ -997,37 +885,15 @@ def test_review_item3_per_attempt_quota_and_durable_call_cap(tmp_path):
     probe_calls = [0]
     status_seq = [503, 200]
 
-    class _Resp:
-        def __init__(self, status):
-            self.status = status
-            self._buf = alt_sse if status == 200 else b"upstream unavailable"
-            self._sent = False
-        def getheader(self, name, default=None):
-            return "text/event-stream" if (self.status == 200 and name.lower() == "content-type") else default
-        def read1(self, n=-1):
-            if self._sent:
-                return b""
-            self._sent = True
-            return self._buf
-        def read(self, n=-1):
-            return self.read1(n)
-        def isclosed(self):
-            return self._sent
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            pass
-
-    class _Conn:
-        def close(self):
-            pass
-
     class _FlakyTx:
         key = "sk-test-item3"
         def request(self, endpoint, body, session, timeout):
             idx = min(upstream_attempts[0], len(status_seq) - 1)
             upstream_attempts[0] += 1
-            return _Conn(), _Resp(status_seq[idx])
+            st = status_seq[idx]
+            payload = alt_sse if st == 200 else b"upstream unavailable"
+            hdrs = {"content-type": "text/event-stream"} if st == 200 else {}
+            return SimpleNamespace(close=lambda: None), StubStreamResponse(st, [payload], headers=hdrs)
 
     def _probe():
         probe_calls[0] += 1
@@ -1257,23 +1123,6 @@ def test_review_item7_pdf_subprocess_isolation_pages_timeout_corrupt():
         _extract_pdf_text(raw_pdf, max_chars=2000, timeout=0.001)
 
 
-def test_review_item9_short_card_preserves_zero_nist_from_real_enveda_rules():
-    """Item 9: Real enveda-r1/rules.md heading must not truncate away 'Zero NIST' inside the <=400-char subagent card."""
-    real_rules_path = Path("/home/zengzhitao/.local/state/gen2-tasks/enveda-r1/rules.md")
-    if real_rules_path.is_file():
-        rules_text = real_rules_path.read_text(encoding="utf-8")
-    else:
-        rules_text = (
-            "# Competition Rules — Enveda CASMI 2026 (enveda-CASMI26-molecule-id-mass-spectra)\n\n"
-            "## 1. Hard Compliance Rules (Violation = Disqualification)\n"
-            "- **Zero NIST Data**: NIST mass-spectral libraries are STRICTLY FORBIDDEN.\n"
-        )
-    card = build_subagent_short_card(goal_text=DEFAULT_GOAL_TEXT, rules_summary=rules_text)
-    assert len(card) <= 400
-    assert "Zero NIST" in card
-    assert "Competition Rules — Enveda" not in card
-
-
 def test_review_item11_dr_single_lane_chatgpt_no_gemini_fallback(tmp_path):
     """Item 11: default_provider='chatgpt' must NOT fall back to gemini_dr when chatgpt_dr fails."""
     called_providers: list[str] = []
@@ -1305,6 +1154,7 @@ def test_review_item11_dr_single_lane_chatgpt_no_gemini_fallback(tmp_path):
         max_per_day=10,
         default_provider="chatgpt",
         daily_ledger_path=tmp_path / "ledger.json",
+        gateway_health_url=None,
         research_end=time.time() + 3600,
     )
     try:

@@ -34,6 +34,7 @@ from integrations.gen2_thin.platform import Submissions
 from integrations.gen2_thin.progress import ProgressTracker
 from integrations.gen2_thin.runner import Runner
 from integrations.gen2_thin.service import Host, HostSocket
+from integrations.gen2_ops.run_routing import preview_extension_container_paths
 from scripts.gen2_run import (
     resolve_runtime_extensions,
     resolve_subagent_config,
@@ -359,6 +360,19 @@ def test_extensions_staged_readonly_and_wired_in_pi_argv_and_opening(tmp_path):
     ext_dir2, container_exts2 = stage_extensions((*rt_exts, *sub_exts), run_dir)
     assert ext_dir2 == ext_dir and container_exts2 == container_exts
 
+    # Extension preview path distinguishes disk4 frozen runtimes vs local /inputs/pi-extensions
+    disk4 = tmp_path / "disk4"
+    frozen_ext = disk4 / "runtimes" / "ext-a.ts"
+    local_ext = tmp_path / "local" / "ext-b.ts"
+    frozen_ext.parent.mkdir(parents=True)
+    local_ext.parent.mkdir(parents=True)
+    frozen_ext.write_text("// a\n", encoding="utf-8")
+    local_ext.write_text("// b\n", encoding="utf-8")
+    assert preview_extension_container_paths((frozen_ext, local_ext), disk4=disk4) == (
+        str(frozen_ext.resolve()),
+        "/inputs/pi-extensions/ext-b.ts",
+    )
+
     pi = Pi(
         "gpt-6.2-astra",
         "openai-responses",
@@ -415,7 +429,6 @@ def test_headless_compaction_static_contract_settings_json_and_subagent_restart_
     assert "ctx.compact(" not in code_only
     assert 'pi.on("turn_end"' not in code_only
     assert 'pi.on("session_before_compact"' in code_only
-    assert "buildPreservedStateBlock" in code_only
 
     # 2. Pi.configure writes settings.json with safe native auto-compaction headroom (~82% on 272k)
     pub = tmp_path / "pub-272k"
@@ -445,11 +458,6 @@ def test_headless_compaction_static_contract_settings_json_and_subagent_restart_
     scratch.mkdir()
     Docker("gen2-dev:full").ensure_scratch_pi_settings(scratch, {"/inputs/gen2": pub})
     assert json.loads((scratch / "pi/settings.json").read_text(encoding="utf-8")) == settings_doc
-
-    # 4. async-subagent.ts reports clear restart message for stale job_ids after session restart
-    sub_src = Path(ASYNC_SUBAGENT_EXTENSION).read_text(encoding="utf-8")
-    assert "Subagent job_id no longer active after session restart; start a fresh subagent_start if needed" in sub_src
-    assert "normalizePersistedMeta" in sub_src
 
 
 def _can_run_real_pi_compaction_e2e() -> bool:

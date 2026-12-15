@@ -5,15 +5,15 @@ from __future__ import annotations
 from contextlib import suppress
 from datetime import datetime, timezone
 import difflib
-import hashlib
 import json
 from pathlib import Path
 import shutil
 import time
 
+from ._contracts import digest
 from ._host import read_object, write_object
 
-from .progress import SECRET_RE, _delivery_label, sanitize_line
+from .progress import SECRET_RE, _delivery_label, _pick_slice_metric_value, sanitize_line
 
 TEXT_DIFF_SUFFIXES = {".py", ".sh", ".json", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".md", ".txt", ".c", ".cu", ".h"}
 MAX_DIFF_FILE_BYTES = 256 * 1024
@@ -38,12 +38,7 @@ SAFE_RELAY_FIELDS = (
 )
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+_sha256_file = digest
 
 
 def _redact_multiline(text: str) -> str:
@@ -421,13 +416,13 @@ def assemble_trajectory(
             slice_cell = "-"
             telem = row.get("telemetry") if isinstance(row.get("telemetry"), dict) else {}
             es = telem.get("error_slices") if isinstance(telem.get("error_slices"), dict) else {}
-            by_reg = es.get("by_regime") if isinstance(es.get("by_regime"), dict) else {}
-            if by_reg:
-                bits = [
-                    f"{k}:{float(v['S_state']):.4f}"
-                    for k, v in sorted(by_reg.items())
-                    if isinstance(v, dict) and isinstance(v.get("S_state"), (int, float))
-                ]
+            by_group = es.get("by_group") if isinstance(es.get("by_group"), dict) else {}
+            if by_group:
+                bits = []
+                for k, v in sorted(by_group.items()):
+                    val = _pick_slice_metric_value(v)
+                    if val is not None:
+                        bits.append(f"{k}:{val:.4f}")
                 if bits:
                     slice_cell = " ".join(bits)
             md.append(f"| `{cid[:14]}` | `{row.get('state', '-')}` | `{dev}` | `{proxy}` | `{deliv}` | `{slice_cell}` | `{diff_label}` | {note} |")

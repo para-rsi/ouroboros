@@ -23,11 +23,12 @@ from board.lines import (
     load_darvin_line,
 )
 from board.server import create_server
-
-
-def _write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+from tests.helpers import (
+    create_darvin_sqlite_ledger,
+    make_isolated_board_config,
+    running_board_server,
+    write_json as _write_json,
+)
 
 
 def test_gen2_discovery_and_circuit_breaker_from_private_state(tmp_path: Path) -> None:
@@ -171,29 +172,23 @@ def test_darvin_sqlite_readonly_aggregation(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     runs_dir = tmp_path / "darvin-runs"
-    db_path = runs_dir / "20261202-action314-r02" / "ledger" / "ledger.sqlite3"
-    db_path.parent.mkdir(parents=True)
-
-    conn = sqlite3.connect(db_path)
-    conn.executescript(
-        """
-        CREATE TABLE study (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
-        CREATE TABLE candidate (id TEXT PRIMARY KEY, body TEXT NOT NULL);
-        CREATE TABLE binding (candidate_id TEXT PRIMARY KEY, model_app_id INTEGER, submission_id INTEGER);
-        CREATE TABLE job (job_id TEXT PRIMARY KEY, candidate_id TEXT, task_id TEXT, status TEXT, final_score REAL, updated_at INTEGER);
-        CREATE TABLE local_result (candidate_id TEXT, id TEXT, body TEXT);
-        """
+    create_darvin_sqlite_ledger(
+        runs_dir / "20261202-action314-r02" / "ledger" / "ledger.sqlite3",
+        {"ui_subnet_id": 314, "api_subnet_id": 1000000314, "direction": "max", "title": "动作识别"},
+        candidates=[{"id": "c1", "role": "candidate"}],
+        bindings=[("c1", 16092, 212)],
+        jobs=[
+            {
+                "job_id": "j1",
+                "candidate_id": "c1",
+                "task_id": "t1",
+                "status": "SUCCEEDED",
+                "final_score": 87.32,
+                "updated_at": 1796000000,
+            }
+        ],
+        local_results=[("c1", "lr1", "{}")],
     )
-    conn.execute(
-        "INSERT INTO study VALUES (1, ?)",
-        (json.dumps({"ui_subnet_id": 314, "api_subnet_id": 1000000314, "direction": "max", "title": "动作识别"}),),
-    )
-    conn.execute("INSERT INTO candidate VALUES ('c1', ?)", (json.dumps({"id": "c1", "role": "candidate"}),))
-    conn.execute("INSERT INTO binding VALUES ('c1', 16092, 212)")
-    conn.execute("INSERT INTO job VALUES ('j1', 'c1', 't1', 'SUCCEEDED', 87.32, 1796000000)")
-    conn.execute("INSERT INTO local_result VALUES ('c1', 'lr1', '{}')")
-    conn.commit()
-    conn.close()
 
     res = load_darvin_line(repo_dir=repo, run_dirs=[str(runs_dir)])
     assert res["board_count"] == 1
@@ -312,46 +307,30 @@ def test_http_api_lines_and_gen2_notes_endpoints(tmp_path: Path) -> None:
     (run_dir / "work").mkdir(parents=True)
     (run_dir / "work" / "NOTES.md").write_text("# Demo\nLine 1\n", encoding="utf-8")
 
-    cfg = BoardConfig(
-        host="127.0.0.1",
-        port=0,
+    cfg = make_isolated_board_config(
+        tmp_path,
         roots=[str(tmp_path / "empty-r3")],
         gen2_roots=[str(disk4)],
         gen2_state_dir=tmp_path / "no-state",
         darvin_repo_dir=tmp_path / "no-darvin",
-        darvin_runs_dirs=[],
         rsi_research_dir=tmp_path / "no-res",
-        portfolio_dir=None,
-        egguo_registry_path=None,
-        benchmark_cache_path=None,
-        standings_history_path=None,
-        summary_cache_path=None,
-        harvest_jobs_path=None,
-        enable_live_kaggle=False,
         shared_gpu_sched_path=tmp_path / "no-sched.json",
     )
     store = BoardStateStore(cfg, systemd_discoverer=lambda: [], cockpit_fetcher=lambda u, t: None)
-    srv = create_server(cfg, store)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/lines", timeout=5) as resp:
+    with running_board_server(store, cfg.web_dir) as (_srv, base_url, _opener):
+        with urllib.request.urlopen(f"{base_url}/api/lines", timeout=5) as resp:
             assert resp.status == 200
             data = json.loads(resp.read().decode("utf-8"))
             assert len(data["gen2_runs"]) == 1
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/gen2/notes?run_id=demo-r1", timeout=5) as resp:
+        with urllib.request.urlopen(f"{base_url}/api/gen2/notes?run_id=demo-r1", timeout=5) as resp:
             assert resp.status == 200
             notes = json.loads(resp.read().decode("utf-8"))
             assert "Line 1" in notes["content"]
 
         with pytest.raises(urllib.error.HTTPError) as exc:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/gen2/notes?run_id=../bad", timeout=5)
+            urllib.request.urlopen(f"{base_url}/api/gen2/notes?run_id=../bad", timeout=5)
         assert exc.value.code == 400
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 
 def test_dead_and_expired_gen2_runs_and_ghost_gpu_leases_filtered(tmp_path: Path) -> None:
@@ -409,12 +388,16 @@ def test_dead_and_expired_gen2_runs_and_ghost_gpu_leases_filtered(tmp_path: Path
 
     assert by_id["dead-run-r1"]["effective_status"] == "crashed"
     assert by_id["dead-run-r1"]["phase"] == "exited"
-    assert by_id["dead-run-r1"]["gpu_lease"] is None
-    assert by_id["dead-run-r1"]["container_id"] is None
+    # Item #426 v2: without confirmed container removal (box_stopped/container_removed),
+    # crashing MUST NOT erase the GPU lease / container record.
+    assert by_id["dead-run-r1"]["gpu_lease"] is not None
+    assert by_id["dead-run-r1"]["container_id"] == "cid-dead"
+    assert by_id["dead-run-r1"]["holds_gpu_lease"] is True
 
     assert by_id["expired-run-r2"]["effective_status"] == "crashed"
     assert by_id["expired-run-r2"]["phase"] == "expired"
     assert by_id["expired-run-r2"]["gpu_lease"] is None
+    assert by_id["expired-run-r2"]["holds_gpu_lease"] is False
 
     # 3) rsi-global-gpu-sched.json expired and dead-pid reservations excluded from authoritative leases
     sched = tmp_path / "rsi-global-gpu-sched.json"
@@ -447,9 +430,22 @@ def test_dead_and_expired_gen2_runs_and_ghost_gpu_leases_filtered(tmp_path: Path
             }
         },
     )
+    # BASE-P1-1: dead-run-r1 crashed WITHOUT confirmed container removal (box_stopped!=True),
+    # so its GPU lease MUST remain in authoritative GPU aggregation; expired-run-r2 is filtered out.
     leases = load_authoritative_gpu_leases(sched, gen2_runs=runs, now=t_now)
-    assert leases["active_count"] == 1
-    assert leases["leases"][0]["run_id"] == "live-run"
+    lease_by_run = {l["run_id"]: l for l in leases["leases"]}
+    assert leases["active_count"] == 2
+    assert "live-run" in lease_by_run and lease_by_run["live-run"]["status"] == "running"
+    assert "dead-run-r1" in lease_by_run and lease_by_run["dead-run-r1"]["status"] == "crashed_lease_held"
+    assert "expired-run-r2" not in lease_by_run
+    # Once container removal IS confirmed (box_stopped=True), dead-run-r1 lease is released from aggregation.
+    runs_confirmed_stopped = [
+        ({**r, "box_stopped": True, "holds_gpu_lease": False} if r["run_id"] == "dead-run-r1" else r)
+        for r in runs
+    ]
+    leases_after = load_authoritative_gpu_leases(sched, gen2_runs=runs_confirmed_stopped, now=t_now)
+    assert leases_after["active_count"] == 1
+    assert leases_after["leases"][0]["run_id"] == "live-run"
 
 
 def test_gen2_writer_lock_liveness_without_gpu_lease(tmp_path: Path) -> None:
@@ -552,7 +548,8 @@ def test_gen2_writer_lock_liveness_without_gpu_lease(tmp_path: Path) -> None:
 
     assert by_id["darvin-dead-nolock"]["effective_status"] == "crashed"
     assert by_id["darvin-dead-nolock"]["phase"] == "exited"
-    assert by_id["darvin-dead-nolock"]["container_id"] is None
+    # Item #426 v2: container_id is preserved when box_stopped/container_removed is not confirmed.
+    assert by_id["darvin-dead-nolock"]["container_id"] == "cid-should-clear"
     assert by_id["darvin-dead-nolock"]["remaining_sec"] is None
     assert "writer.lock" in (by_id["darvin-dead-nolock"]["last_error"] or "")
 

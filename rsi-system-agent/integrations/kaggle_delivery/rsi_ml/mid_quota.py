@@ -218,12 +218,17 @@ def _utc_date_from_value(value):
         return None
 
 
-def count_utc_today_submissions(submissions, utc_today=None):
+def count_utc_today_submissions(submissions, utc_today=None, *, claim_dates=None):
     today = utc_today or datetime.now(timezone.utc).date()
     count = 0
     for row in submissions or ():
         raw_date = row.get('date') if isinstance(row, dict) else getattr(row, 'date', None)
-        if _utc_date_from_value(raw_date) == today:
+        submitted = _utc_date_from_value(raw_date)
+        if claim_dates:
+            message = _field(row, 'description', 'message')
+            if message in claim_dates:
+                claim_dates[message] = submitted.isoformat() if submitted else ''
+        if submitted == today:
             count += 1
     return count
 
@@ -369,7 +374,13 @@ def resolve_mid_quota(competition, *, api=None, settings=None, utc_today=None, a
         submissions_disabled = bool(_field(comp, 'submissions_disabled', 'submissionsDisabled', default=False))
         subs_resp = _retry_net(lambda: api.competition_submissions(competition, page_size=50))
         subs = getattr(subs_resp, 'submissions', subs_resp) or []
-        used_today = count_utc_today_submissions(subs, utc_today=utc_today)
+        # Prove inclusion against this quota snapshot, not a prior receipt lookup.
+        claim_dates = dict.fromkeys(cfg.get('claim_messages') or ())
+        today = utc_today or datetime.now(timezone.utc).date()
+        used_today = count_utc_today_submissions(subs, utc_today=today, claim_dates=claim_dates)
+        if not submissions_disabled and '' in claim_dates.values():
+            return {'status': 'quota_unavailable', 'competition': competition, 'source': 'live_kaggle_api',
+                    'checked_epoch': time.time()}
         budget = compute_mid_budget(
             daily_limit=daily_limit,
             used_today=used_today,
@@ -378,6 +389,9 @@ def resolve_mid_quota(competition, *, api=None, settings=None, utc_today=None, a
             submissions_disabled=submissions_disabled,
             mid_cap=mid_cap,
         )
+        if claim_dates:
+            budget['counted_messages'] = [msg for msg, day in claim_dates.items() if day == today.isoformat()]
+            budget['claim_days'] = {msg: day for msg, day in claim_dates.items() if day}
         return {'status': 'ready', 'competition': competition, 'source': 'live_kaggle_api',
                 'checked_epoch': time.time(), **budget}
     except Exception as error:

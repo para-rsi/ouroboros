@@ -37,6 +37,7 @@ class FakeWorkerTransport(WorkerTransport):
         crash_mid_stage_jobs: set[str] | None = None,
         corrupt_transfer_jobs: set[str] | None = None,
         inject_extra_file_jobs: set[str] | None = None,
+        fail_scan_hosts: set[str] | None = None,
     ) -> None:
         self.running_by_host = running_by_host or {}
         self.running_sequence = list(running_sequence or [])
@@ -46,6 +47,7 @@ class FakeWorkerTransport(WorkerTransport):
         self.crash_mid_stage_jobs = set(crash_mid_stage_jobs or set())
         self.corrupt_transfer_jobs = set(corrupt_transfer_jobs or set())
         self.inject_extra_file_jobs = set(inject_extra_file_jobs or set())
+        self.fail_scan_hosts = set(fail_scan_hosts or set())
         self.inspected_scratches: list[tuple[str, str]] = []
         self.pulled_jobs: list[tuple[str, str, str]] = []
         self.container_filter_checks: list[tuple[str, str]] = []
@@ -73,6 +75,8 @@ class FakeWorkerTransport(WorkerTransport):
 
     def inspect_scratch_jobs(self, host: str, scratch_path: str) -> ScratchScanResult:
         self.inspected_scratches.append((host, scratch_path))
+        if host in self.fail_scan_hosts:
+            raise TransportError(f"Simulated SSH transient drop while scanning {host}")
         scratch = Path(scratch_path)
         if not scratch.is_dir():
             return ScratchScanResult(exists=False, has_subagents_dir=False, jobs={})
@@ -144,9 +148,7 @@ class FakeWorkerTransport(WorkerTransport):
             (staging_dir / "unexpected_extra.bin").write_bytes(b"sneaky")
 
 
-def _write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+from tests._helpers import write_json as _write_json
 
 
 def _make_job(
@@ -157,6 +159,7 @@ def _make_job(
     session_bytes: bytes | None = None,
     stderr_bytes: bytes = b"",
     meta_override: dict[str, Any] | None = None,
+    summary_override: dict[str, Any] | None = None,
     include_summary: bool = True,
     include_steering: bool = False,
 ) -> Path:
@@ -184,7 +187,10 @@ def _make_job(
         meta.update(meta_override)
     _write_json(jdir / "meta.json", meta)
     if include_summary:
-        _write_json(jdir / "summary.json", meta)
+        summary = dict(meta)
+        if summary_override:
+            summary.update(summary_override)
+        _write_json(jdir / "summary.json", summary)
     if include_steering:
         (jdir / "steering.jsonl").write_bytes(b'{"type":"steer","text":"check CV"}\n')
     return jdir
@@ -678,3 +684,88 @@ def test_g1_scenario6_sha_mismatch_rejected_and_not_published(tmp_path: Path) ->
     assert m["totals"]["failed_retryable"] == 1
     assert "SHA/size mismatch" in m["errors"][0]["error"]
     assert not (live_lake / "l0/subagents/live/gen2-sha-r1/sub-sha-001").exists()
+
+
+def test_g1_scan_transport_error_is_per_host_retryable(tmp_path: Path) -> None:
+    """TransportError during inspect_scratch_jobs on one host must NOT abort other hosts."""
+    state_root = tmp_path / "state"
+    live_lake = tmp_path / "lake-live"
+    res_lake = tmp_path / "lake-research"
+
+    for rid, host in (("gen2-flaky-r1", "gpu52"), ("gen2-healthy-r1", "gpu16")):
+        run_dir = tmp_path / "runs" / rid
+        scratch = tmp_path / "scratch" / f"{rid}.xxxx"
+        _make_job(scratch, f"sub-{host}-001")
+        _write_json(run_dir / "SEAL.json", {"refs": []})
+        _write_json(
+            state_root / rid / "RUN.json",
+            {
+                "run_id": rid,
+                "run_path": str(run_dir),
+                "host": host,
+                "phase": "sealed",
+                "box_stopped": True,
+                "writer_exited_at": 1796600500.0,
+                "scratch": str(scratch),
+            },
+        )
+
+    m = run_sidecar_archive(
+        state_root=state_root,
+        live_lake_root=live_lake,
+        research_lake_root=res_lake,
+        transport=FakeWorkerTransport(fail_scan_hosts={"gpu52"}),
+    )
+    assert m["totals"]["archived_ok"] == 1
+    assert m["totals"]["failed_retryable"] == 1
+    assert m["by_host"]["gpu16"]["archived_ok"] == 1
+    assert m["by_host"]["gpu52"]["failed_retryable"] == 1
+    assert len(m["errors"]) == 1 and m["errors"][0]["host"] == "gpu52"
+    assert m["errors"][0]["retryable"] is True
+    assert "transport_error_during_scan" in m["errors"][0]["error"]
+
+
+def test_g1_rescue_manifest_splits_missing_parent_done_and_job_id_bound_corroboration(tmp_path: Path) -> None:
+    """RESCUE_MANIFEST splits missing_parent_done_jobs vs strictly job_id-bound corroborated_terminal_jobs."""
+    state_root = tmp_path / "state"
+    live_lake = tmp_path / "lake-live"
+    res_lake = tmp_path / "lake-research"
+    run_dir = tmp_path / "runs/gen2-corrob-r1"
+    scratch = tmp_path / "scratch/gen2-corrob-r1.aaaa"
+
+    _make_job(scratch, "sub-bound-001", include_summary=True)
+    _make_job(scratch, "sub-spoof-002", include_summary=True, summary_override={"job_id": "sub-OTHER-999"})
+    _make_job(scratch, "sub-running-003", include_summary=False, meta_override={"status": "running", "exit_code": None})
+
+    _write_json(run_dir / "SEAL.json", {"refs": []})
+    _write_json(
+        state_root / "gen2-corrob-r1/RUN.json",
+        {
+            "run_id": "gen2-corrob-r1",
+            "run_path": str(run_dir),
+            "host": "gpu16",
+            "phase": "sealed",
+            "box_stopped": True,
+            "writer_exited_at": 1796600600.0,
+            "scratch": str(scratch),
+        },
+    )
+
+    tx = FakeWorkerTransport()
+    m1 = run_sidecar_archive(state_root=state_root, live_lake_root=live_lake, research_lake_root=res_lake, transport=tx)
+    assert m1["totals"]["archived_ok"] == 3
+    assert m1["totals"]["missing_parent_done_jobs"] == 3
+    assert m1["totals"]["corroborated_terminal_jobs"] == 1
+    assert m1["totals"]["uncorroborated_missing_parent_done_jobs"] == 2
+    assert m1["by_host"]["gpu16"]["corroborated_terminal_jobs"] == 1
+    assert m1["by_host"]["gpu16"]["uncorroborated_missing_parent_done_jobs"] == 2
+
+    rec_spoof = json.loads((live_lake / "l0/subagents/live/gen2-corrob-r1/sub-spoof-002/ARCHIVED.json").read_text())
+    assert rec_spoof["parent_link"]["child_terminal_corroborated"] is False
+    assert rec_spoof["parent_link"]["child_terminal_proof"]["summary_job_id_mismatch"] is True
+    assert rec_spoof["parent_link"]["child_terminal_proof"]["job_id_bound"] is False
+
+    m2 = run_sidecar_archive(state_root=state_root, live_lake_root=live_lake, research_lake_root=res_lake, transport=tx)
+    assert m2["totals"]["skipped_already_archived"] == 3
+    assert m2["totals"]["corroborated_terminal_jobs"] == 1
+    assert m2["totals"]["uncorroborated_missing_parent_done_jobs"] == 2

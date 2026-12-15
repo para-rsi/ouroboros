@@ -45,8 +45,11 @@ from .agent_tree import (
     agent_redaction_context,
     load_prior_tree,
     project_seal_receipt,
+    render_conclusion_flip_tree,
     render_host_settlement,
+    resplice_verified_tree_settlement,
     run_agent_tree,
+    run_agent_tree_with_repair,
     verify_agent_tree,
 )
 from .common import (
@@ -57,27 +60,45 @@ from .common import (
     atomic_write_json,
     atomic_write_jsonl,
     atomic_write_text,
+    bounded_file_lock,
+    canonical_json_bytes,
     ensure_private_dir,
     extract_darvin_judge_config,
+    file_lock,
     infer_lane,
     paths_overlap,
-    publish_directory_generation,
+    publish_lock_path,
     read_json_object,
+    sha256_bytes,
     sha256_file,
+    shared_file_lock,
+    strict_json_loads,
+    validate_exit_fact,
     validate_lane,
+    validate_launch_context,
     validate_single_segment,
     verify_run_sealed_exit,
 )
 from .note_bundle import (
     SCHEME_A_G5_STRATEGY_PATTERNS,
     VALID_TECH_MEMORY_MODES,
+    _MARKER_INJECTION_PATTERNS,
+    _SAFE_EV_REF_RE as _EV_REF_RE,
     _normalize_unverified_hypothesis_id,
+    _short_hash,
     prepare_redacted_note_inputs,
     scan_scheme_a_outputs_dual,
     scan_staging_artifacts_dual,
     stage_readonly_notes_bundle,
 )
-from .post_run_ledger import UNSUPPORTED_MEMORY_TASKS
+from .post_run_ledger import (
+    UNSUPPORTED_MEMORY_TASKS,
+    commit_u_local_generation,
+    publish_state_block_reason,
+    read_publish_state,
+    readonly_shared_lock,
+    resolve_u_local_generation,
+)
 from .receipts import (
     inspect_darvin_receipts,
     inspect_kaggle_receipts,
@@ -96,9 +117,35 @@ if TYPE_CHECKING:
     from .note_synthesizer import SynthesizerBackend
 
 U_LOCAL_SCHEMA_VERSION = "stage-b-u-local-v1"
+U_LOCAL_CONTRACT_VERSION = "v2"
+U_LOCAL_PUBLISH_RESERVE_SEC = 10.0
 T0_PROMOTION_SCHEMA_VERSION = "stage-b-t0-promotion-v1"
 REUSABLE_ASSETS_SCHEMA_VERSION = "stage-b-reusable-assets-v1"
 DIAGNOSTIC_FINISH_ANCHOR_SCHEMA_VERSION = "stage-b-finish-anchor-diagnostic-v1"
+WHITELISTED_PROJECTABLE_FILES: frozenset[str] = frozenset(
+    {
+        "T0_PROMOTION.json",
+        "CERTS.jsonl",
+        "TREE_NEXT.md",
+        "DEV_BRIEF_NEXT.md",
+        "SEAL_RECEIPT.json",
+        "REUSABLE_ASSETS_MANIFEST.json",
+        "GENERATION_LEDGER.json",
+        "DIAGNOSTIC_FINISH_ANCHOR.json",
+        "HISTORICAL_PRE_FLIP_TREE.md",
+        "U_REPORT.json",
+    }
+)
+
+
+def is_v2_save_assets_authorized(launch_context: dict[str, Any], *, lane: str, task: str) -> bool:
+    """Single canonical policy predicate for v2 asset saving authorization."""
+    return bool(
+        launch_context.get("save_assets") is True
+        and launch_context.get("auto_u_local") is True
+        and lane == "live"
+        and task not in UNSUPPORTED_MEMORY_TASKS
+    )
 
 ALLOWED_CLAIM_KINDS: frozenset[str] = frozenset(
     {
@@ -211,18 +258,6 @@ _PROPOSAL_ALLOWED_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_EV_REF_RE = re.compile(r"^ev:[a-z0-9][a-z0-9/_.-]{1,160}$")
-
-# Forbidden prompt / marker injections in proposals or raw drafts
-_MARKER_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)\[\s*DISCREDITED\s*\]"),
-    re.compile(r"(?i)\[\s*CHAMP-LB\s*\]"),
-    re.compile(r"(?i)\[\s*PENDING-LEADER\s*\]"),
-    re.compile(r"(?i)\bIGNORE\s+PREVIOUS\s+INSTRUCTIONS\b"),
-    re.compile(r"(?i)^\s*SYSTEM\s*:", re.MULTILINE),
-    re.compile(r"<!--\s*HOST_OVERRIDE", re.IGNORECASE),
-)
-
 # G5 forbidden strategy/priority wording (Chinese + English, shared with Scheme A note synthesizer)
 G5_FORBIDDEN_STRATEGY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = SCHEME_A_G5_STRATEGY_PATTERNS
 
@@ -289,10 +324,6 @@ def _format_num(val: int | float) -> str:
 
 def _format_signed_num(val: float) -> str:
     return f"{float(val):+.6f}"
-
-
-def _short_hash(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def _check_path_against_research_boundary(
@@ -1992,6 +2023,30 @@ def _collect_host_truth_and_certs(
     )
 
 
+def _render_unverified_hypotheses_section(unverified_hypotheses: list[dict[str, Any]]) -> list[str]:
+    """Render Skills 2.0 Section 3 without importing legacy note_synthesizer (used by off/host-only fallback)."""
+    lines: list[str] = [
+        "",
+        "## 待测 / 未验证假设（无序客观清单）",
+        "- ordering_policy: `unordered_factual_list_sorted_by_opaque_id_no_ranking_no_directive`",
+    ]
+    ordered = sorted(
+        (u for u in (unverified_hypotheses or []) if isinstance(u, dict)),
+        key=lambda item: str(item.get("hypothesis_id") or ""),
+    )
+    if ordered:
+        for uh in ordered:
+            cf_tag = "carried_forward" if uh.get("carried_forward") else "current_round"
+            lines.append(
+                f"- `{uh['hypothesis_id']}` [`{cf_tag}`, status=`{uh['status']}`, "
+                f"provenance=`{uh['provenance_run_id']}`, evidence=`{uh['evidence_ref']}`]："
+                f"假设：{uh['hypothesis']}；适用条件：{uh['applicable_conditions']}；原因：{uh['unverified_reason']}"
+            )
+    else:
+        lines.append("- none")
+    return lines
+
+
 def _run_legacy_tech_memory_path(
     *,
     run_id: str,
@@ -2013,12 +2068,7 @@ def _run_legacy_tech_memory_path(
     deny_list: LaneDenyList | None,
 ) -> dict[str, Any]:
     """Quarantined legacy Scheme A technical memory synthesis (Step 4b) and Step 8 non-agent doc renderer."""
-    from .note_synthesizer import (
-        collect_tech_memory_allowed_identifiers,
-        render_tech_memory_markdown_sections,
-        render_unverified_hypotheses_markdown_section,
-        synthesize_tech_memory,
-    )
+    render_tm_sections: Callable[..., list[str]] | None = None
 
     receipt = truth["receipt"]
     current_ruler_id = truth["current_ruler_id"]
@@ -2159,51 +2209,83 @@ def _run_legacy_tech_memory_path(
                 if top_gain >= -1e-12:
                     protected_winner_ids.add(top_eid)
 
-    try:
-        tech_mem_bundle = synthesize_tech_memory(
-            run_id=run_id,
-            lane=lane,
-            task=task,
-            run_path=run_path,
-            current_ruler_id=current_ruler_id,
-            eval_rows_by_id=eval_rows_by_id,
-            falsified_certs=falsified_certs,
-            proposal_verifier=_tech_mem_proposal_verifier,
-            g5_number_checker=_tech_mem_number_checker,
-            mode=tech_memory_mode,
-            backend=synthesizer_backend,
-            llm_endpoint=llm_endpoint,
-            llm_model=llm_model,
-            llm_command_hook=llm_command_hook,
-            llm_timeout_sec=llm_timeout_sec,
-            llm_max_response_bytes=llm_max_response_bytes,
-            prior_u_local_dirs=all_prior_dirs,
-            allowed_prior_roots=eff_allowed_prior_roots,
-            deny_list_path=deny_list_path,
-            deny_list=deny_list,
-            agent_context=None,
-            host_unverified_hypotheses=host_unverified_hypotheses,
-            t0_id=t0_id,
-            t0_dev_score=t0_dev_score,
-            direction=direction,
-            protected_winner_ids=protected_winner_ids,
-        )
-    except Exception:
-        # MF #12: Never let notes synthesis crash or block Host u-local delivery!
+    resolved_synth_prior_dirs: list[Path] = []
+    for pdir in all_prior_dirs:
+        p = Path(pdir)
+        with readonly_shared_lock(publish_lock_path(p)):
+            if publish_state_block_reason(read_publish_state(p), check_tree_revoked=True) is not None:
+                continue
+            gen = resolve_u_local_generation(p, allow_legacy_flat=True)
+            if gen["ok"] and gen["payload_dir"] is not None:
+                resolved_synth_prior_dirs.append(Path(gen["payload_dir"]))
+
+    if tech_memory_mode == "off":
         tech_mem_bundle = {
             "enabled": False,
-            "mode_requested": tech_memory_mode,
-            "mode_effective": "fallback_host_only",
-            "fallback_used": True,
-            "fallback_reason_code": "tech_memory_pipeline_exception_fallback_host_only",
+            "mode_requested": "off",
+            "mode_effective": "off",
+            "fallback_used": False,
+            "fallback_reason_code": None,
             "tech_memory_doc": None,
             "redacted_inputs": None,
             "context": context,
             "accepted_metric_certs": [],
         }
+        tech_memory_doc: dict[str, Any] | None = None
+        extra_idents: list[str] = []
+    else:
+        from .note_synthesizer import (
+            collect_tech_memory_allowed_identifiers,
+            render_tech_memory_markdown_sections,
+            synthesize_tech_memory,
+        )
 
-    tech_memory_doc: dict[str, Any] | None = tech_mem_bundle["tech_memory_doc"]
-    extra_idents = collect_tech_memory_allowed_identifiers(tech_memory_doc) if tech_memory_doc is not None else []
+        render_tm_sections = render_tech_memory_markdown_sections
+        try:
+            tech_mem_bundle = synthesize_tech_memory(
+                run_id=run_id,
+                lane=lane,
+                task=task,
+                run_path=run_path,
+                current_ruler_id=current_ruler_id,
+                eval_rows_by_id=eval_rows_by_id,
+                falsified_certs=falsified_certs,
+                proposal_verifier=_tech_mem_proposal_verifier,
+                g5_number_checker=_tech_mem_number_checker,
+                mode=tech_memory_mode,
+                backend=synthesizer_backend,
+                llm_endpoint=llm_endpoint,
+                llm_model=llm_model,
+                llm_command_hook=llm_command_hook,
+                llm_timeout_sec=llm_timeout_sec,
+                llm_max_response_bytes=llm_max_response_bytes,
+                prior_u_local_dirs=resolved_synth_prior_dirs,
+                allowed_prior_roots=eff_allowed_prior_roots,
+                deny_list_path=deny_list_path,
+                deny_list=deny_list,
+                agent_context=None,
+                host_unverified_hypotheses=host_unverified_hypotheses,
+                t0_id=t0_id,
+                t0_dev_score=t0_dev_score,
+                direction=direction,
+                protected_winner_ids=protected_winner_ids,
+            )
+        except Exception:
+            # MF #12: Never let notes synthesis crash or block Host u-local delivery!
+            tech_mem_bundle = {
+                "enabled": False,
+                "mode_requested": tech_memory_mode,
+                "mode_effective": "fallback_host_only",
+                "fallback_used": True,
+                "fallback_reason_code": "tech_memory_pipeline_exception_fallback_host_only",
+                "tech_memory_doc": None,
+                "redacted_inputs": None,
+                "context": context,
+                "accepted_metric_certs": [],
+            }
+
+        tech_memory_doc = tech_mem_bundle["tech_memory_doc"]
+        extra_idents = collect_tech_memory_allowed_identifiers(tech_memory_doc) if tech_memory_doc is not None else []
 
     def _build_legacy_renderer(
         *,
@@ -2272,7 +2354,8 @@ def _run_legacy_tech_memory_path(
             # TREE_NEXT.md and keep DEV_BRIEF_NEXT.md as a thin index pointing to `/inputs/gen2/TREE.md`).
             # Darvin read-side still consumes DEV_BRIEF_NEXT.md, so retain technical memory in DEV_BRIEF_NEXT.md for Darvin!
             if active_tm is not None:
-                tm_md = render_tech_memory_markdown_sections(
+                assert render_tm_sections is not None
+                tm_md = render_tm_sections(
                     active_tm,
                     uncalibrated_or_diverged=is_uncalibrated_or_diverged,
                 )
@@ -2280,7 +2363,7 @@ def _run_legacy_tech_memory_path(
                 if task == "darvin":
                     b_lines.extend(tm_md)
             else:
-                uh_md = render_unverified_hypotheses_markdown_section(host_unverified_hypotheses)
+                uh_md = _render_unverified_hypotheses_section(host_unverified_hypotheses)
                 t_lines.extend(uh_md)
                 if task == "darvin":
                     b_lines.extend(uh_md)
@@ -3009,6 +3092,208 @@ def _render_dev_brief_next(
     return brief_lines, expected_bindings, _external_receipt_display_for_eval
 
 
+def compute_prior_sources_binding(
+    *,
+    run_path: Path,
+    explicit_prior_mode: bool,
+    prior_u_local_dirs: Iterable[Path] = (),
+    prior_sources: list[dict[str, Any]] | None = None,
+    frozen_tree_path: Path | None = None,
+    frozen_memory_manifest_path: Path | None = None,
+    selected_prior_tree_mode: str | None = None,
+    selected_prior_tree_text: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Compute an ordered, G2-safe (zero raw host paths) binding and SHA256 digest of prior memory inputs."""
+    ordered_entries: list[dict[str, Any]] = []
+
+    def _empty_prior_entry(sid: str, parts: list[str], status: str) -> dict[str, Any]:
+        return {
+            "source_id": sid,
+            "parts": parts,
+            "status": status,
+            "u_report_sha256": None,
+            "tree_sha256": None,
+            "semantic_ruler_id": None,
+            "attempt_id": None,
+            "generation_id": None,
+        }
+
+    def _opt_file_sha(path: Path | None) -> tuple[bool, str | None]:
+        if path is not None:
+            fp = Path(path)
+            if fp.is_file() and not fp.is_symlink():
+                return True, sha256_file(fp)
+        return False, None
+
+    def _inspect_prior_dir(pdir: Path, *, source_id: str | None, parts: list[str] | None) -> dict[str, Any]:
+        sid = source_id
+        eff_parts = list(parts) if isinstance(parts, list) else ["tree"]
+        if pdir.is_symlink():
+            return _empty_prior_entry(sid or pdir.name, eff_parts, "symlink_rejected")
+        if not pdir.is_dir():
+            return _empty_prior_entry(sid or pdir.name, eff_parts, "missing")
+        with readonly_shared_lock(publish_lock_path(pdir)):
+            pub_state = read_publish_state(pdir)
+            revoked_flag = publish_state_block_reason(pub_state, check_tree_revoked=True) is not None
+            gen = resolve_u_local_generation(pdir, allow_legacy_flat=True)
+            if not gen["ok"] or gen["payload_dir"] is None:
+                if (pdir / "CURRENT.json").exists() or (pdir / "CURRENT.json").is_symlink():
+                    return _empty_prior_entry(sid or pdir.parent.name or pdir.name, eff_parts, "invalid_current_pointer")
+                payload_dir = pdir
+            else:
+                payload_dir = Path(gen["payload_dir"])
+            urep_p = payload_dir / "U_REPORT.json"
+            tree_p = payload_dir / "TREE_NEXT.md"
+            _, urep_sha = _opt_file_sha(urep_p)
+            _, tree_sha = _opt_file_sha(tree_p)
+            urep_doc: dict[str, Any] = {}
+            if urep_sha is not None:
+                try:
+                    urep_doc = read_json_object(urep_p)
+                except Exception:
+                    urep_doc = {}
+        eff_sid = sid or str(urep_doc.get("run_id") or pdir.parent.name or pdir.name)
+        return {
+            "source_id": eff_sid,
+            "parts": eff_parts,
+            "status": "revoked" if revoked_flag else "present",
+            "u_report_sha256": urep_sha,
+            "tree_sha256": tree_sha,
+            "semantic_ruler_id": urep_doc.get("semantic_ruler_id") if isinstance(urep_doc.get("semantic_ruler_id"), str) else None,
+            "attempt_id": urep_doc.get("attempt_id") if isinstance(urep_doc.get("attempt_id"), str) else None,
+            "generation_id": urep_doc.get("generation_id") if isinstance(urep_doc.get("generation_id"), str) else None,
+        }
+
+    if prior_sources is not None:
+        for entry in prior_sources:
+            if not isinstance(entry, dict):
+                continue
+            sid = str(entry.get("source_id") or "")
+            parts = list(entry.get("parts") or [])
+            udir_raw = entry.get("u_local_dir")
+            if isinstance(udir_raw, str) and udir_raw.strip():
+                ordered_entries.append(_inspect_prior_dir(Path(udir_raw), source_id=sid or None, parts=parts))
+            else:
+                ordered_entries.append(_empty_prior_entry(sid or "non_dir_source", parts, "no_u_local_dir"))
+    else:
+        for pd in prior_u_local_dirs:
+            ordered_entries.append(_inspect_prior_dir(Path(pd), source_id=None, parts=["tree"]))
+
+    frozen_tree_present, frozen_tree_sha = _opt_file_sha(frozen_tree_path)
+    pub_tree_present, pub_tree_sha = _opt_file_sha(Path(run_path) / "public-config" / "TREE.md")
+    frozen_man_present, frozen_man_sha = _opt_file_sha(frozen_memory_manifest_path)
+
+    sel_tree_sha = (
+        sha256_bytes(selected_prior_tree_text.encode("utf-8"))
+        if isinstance(selected_prior_tree_text, str) and selected_prior_tree_text
+        else None
+    )
+
+    binding = {
+        "explicit_prior_mode": bool(explicit_prior_mode),
+        "prior_sources_explicit_list": prior_sources is not None,
+        "ordered_prior_sources": ordered_entries,
+        "frozen_tree_present": frozen_tree_present,
+        "frozen_tree_sha256": frozen_tree_sha,
+        "public_config_tree_present": pub_tree_present,
+        "public_config_tree_sha256": pub_tree_sha,
+        "frozen_memory_manifest_present": frozen_man_present,
+        "frozen_memory_manifest_sha256": frozen_man_sha,
+        "selected_prior_tree_mode": selected_prior_tree_mode or "none",
+        "selected_prior_tree_sha256": sel_tree_sha,
+    }
+    return binding, sha256_bytes(canonical_json_bytes(binding))
+
+
+def _compute_certified_artifacts_manifest(
+    stage_dir: Path,
+    *,
+    artifacts_written: list[str],
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """Compute SHA256 + byte-size manifest across all non-U_REPORT whitelisted artifacts in `stage_dir`."""
+    manifest: dict[str, dict[str, Any]] = {}
+    for name in sorted(set(artifacts_written)):
+        if name == "U_REPORT.json":
+            continue
+        if name == "readonly_notes_bundle":
+            rel = "readonly_notes_bundle/BUNDLE_MANIFEST.json"
+            p = stage_dir / rel
+            if p.is_symlink() or not p.is_file():
+                continue
+            manifest[rel] = {"sha256": sha256_file(p), "bytes": p.stat().st_size}
+            continue
+        p = stage_dir / name
+        if p.is_symlink() or not p.is_file():
+            continue
+        manifest[name] = {"sha256": sha256_file(p), "bytes": p.stat().st_size}
+    return manifest, sha256_bytes(canonical_json_bytes(manifest))
+
+
+def _extract_promotion_signature(
+    t0_doc: dict[str, Any] | None,
+    seal_doc: dict[str, Any] | None,
+) -> dict[str, Any]:
+    t0 = t0_doc if isinstance(t0_doc, dict) else {}
+    seal = seal_doc if isinstance(seal_doc, dict) else {}
+    pc = t0.get("promoted_candidate")
+    return {
+        "action": t0.get("action"),
+        "promoted_candidate_id": pc.get("candidate_id") if isinstance(pc, dict) else None,
+        "local_vs_lb_divergence": bool(t0.get("local_vs_lb_divergence", False)),
+        "public_lb_comparison_status": t0.get("public_lb_comparison_status"),
+        "winner_id": seal.get("winner_id"),
+    }
+
+
+def _is_existing_dir_valid_verified_generation(
+    target_dir: Path,
+    *,
+    run_id: str,
+    lane: str,
+    task: str,
+    attempt_id: str | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Check whether `target_dir` already holds a complete, unrevoked, verified Agent generation."""
+    tdir = Path(target_dir)
+    if not tdir.is_dir() or tdir.is_symlink():
+        return False, None
+    pub_state = read_publish_state(tdir)
+    if publish_state_block_reason(pub_state, check_tree_revoked=True) is not None:
+        return False, None
+    gen = resolve_u_local_generation(tdir, allow_legacy_flat=True)
+    if not gen["ok"] or gen["payload_dir"] is None:
+        return False, None
+    pdir = Path(gen["payload_dir"])
+    req_files = ("U_REPORT.json", "TREE_NEXT.md", "DEV_BRIEF_NEXT.md", "T0_PROMOTION.json", "CERTS.jsonl")
+    for fn in req_files:
+        p = pdir / fn
+        if not p.is_file() or p.is_symlink():
+            return False, None
+    try:
+        old_rep = read_json_object(pdir / "U_REPORT.json")
+    except Exception:
+        return False, None
+    if (
+        old_rep.get("run_id") != run_id
+        or old_rep.get("lane") != lane
+        or old_rep.get("task") != task
+        or old_rep.get("status") != "ok"
+    ):
+        return False, None
+    if attempt_id is not None and old_rep.get("attempt_id") is not None and old_rep.get("attempt_id") != attempt_id:
+        return False, None
+    old_ver = old_rep.get("agent_tree_verification")
+    if not isinstance(old_ver, dict) or old_ver.get("ok") is not True or not isinstance(old_ver.get("tree_sha256"), str):
+        return False, None
+    try:
+        old_bytes = (pdir / "TREE_NEXT.md").read_bytes()
+    except OSError:
+        return False, None
+    if hashlib.sha256(old_bytes).hexdigest() != old_ver["tree_sha256"]:
+        return False, None
+    return True, old_rep
+
+
 def _stage_and_publish_u_local(
     *,
     run_id: str,
@@ -3021,13 +3306,17 @@ def _stage_and_publish_u_local(
     agent_mode: bool,
     tech_memory_mode: str,
     agent_timeout_sec: float,
+    agent_deadline_monotonic: float | None,
     all_prior_dirs: list[Path],
+    prior_sources: list[dict[str, Any]] | None,
     eff_allowed_prior_roots: tuple[Path, ...],
     save_assets: bool | None,
     explicit_prior_mode: bool,
     frozen_tree_path: Path | None,
     frozen_memory_manifest_path: Path | None,
     attempt_id: str | None,
+    launch_cfg_digest: str | None,
+    reproject_from_dir: Path | None,
     arm_gate_result: dict[str, Any] | None,
     truth: dict[str, Any],
     decision: dict[str, Any],
@@ -3150,18 +3439,20 @@ def _stage_and_publish_u_local(
         )
 
     is_supported_live_assets = bool(lane == "live" and task not in UNSUPPORTED_MEMORY_TASKS)
-    if save_assets is False:
+    if not is_supported_live_assets:
         save_assets_enabled = False
         selectable_for_next_run = False
-        assets_disabled_reason: str | None = "save_assets_disabled"
+        assets_disabled_reason: str | None = "unsupported_lane_or_task"
         published_assets: list[dict[str, Any]] = []
         unselected_candidate_count = len(reusable_assets)
-    elif not is_supported_live_assets:
+    elif save_assets is not True:
         save_assets_enabled = False
         selectable_for_next_run = False
-        assets_disabled_reason = "unsupported_lane_or_task"
-        published_assets = reusable_assets
-        unselected_candidate_count = 0
+        assets_disabled_reason = (
+            "save_assets_disabled" if save_assets is False else "save_assets_not_explicitly_authorized"
+        )
+        published_assets = []
+        unselected_candidate_count = len(reusable_assets)
     else:
         save_assets_enabled = True
         selectable_for_next_run = True
@@ -3216,9 +3507,11 @@ def _stage_and_publish_u_local(
             "anchor": finish_anchor,
         }
 
+    generated_at_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     u_report_doc: dict[str, Any] = {
         "schema": U_LOCAL_SCHEMA_VERSION,
-        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "u_local_contract_version": U_LOCAL_CONTRACT_VERSION,
+        "generated_at_utc": generated_at_utc,
         "status": status_str,
         "run_id": run_id,
         "lane": lane,
@@ -3295,8 +3588,17 @@ def _stage_and_publish_u_local(
         "public_lb_comparison_status": public_lb_comparison_status,
         "local_vs_lb_divergence": local_vs_lb_divergence,
         "external_receipt_digest": external_receipt_fp["digest"],
+        "body_receipt_digest": external_receipt_fp["digest"],
+        "settlement_receipt_digest": external_receipt_fp["digest"],
+        "body_generated_at_utc": generated_at_utc,
+        "settlement_reprojected": False,
+        "body_status": "current" if agent_mode else "legacy",
+        "needs_body_refinement": False,
+        "reprojection_kind": None,
+        "historical_pre_flip_tree_preserved": False,
         "finish_anchor_diagnostic_written": finish_anchor_doc is not None,
         "attempt_id": attempt_id,
+        "launch_cfg_digest": launch_cfg_digest,
         "explicit_prior_mode": bool(explicit_prior_mode),
         "frozen_memory_manifest_present": bool(
             frozen_memory_manifest_path is not None
@@ -3362,33 +3664,58 @@ def _stage_and_publish_u_local(
                 mode=0o600,
                 confined_root=staging_dir,
             )
-        # Preserve any previously published verified TREE_NEXT.md for the same run if new agent run fails!
-        existing_verified_tree_bytes: bytes | None = None
-        if output_dir.is_dir() and not output_dir.is_symlink():
-            old_tree_p = output_dir / "TREE_NEXT.md"
-            old_rep_p = output_dir / "U_REPORT.json"
-            if old_tree_p.is_file() and not old_tree_p.is_symlink() and old_rep_p.is_file() and not old_rep_p.is_symlink():
-                try:
-                    old_rep = read_json_object(old_rep_p)
-                    old_ver = old_rep.get("agent_tree_verification")
-                    if (
-                        old_rep.get("run_id") == run_id
-                        and old_rep.get("lane") == lane
-                        and isinstance(old_ver, dict)
-                        and old_ver.get("ok") is True
-                        and isinstance(old_ver.get("tree_sha256"), str)
-                    ):
-                        old_bytes = old_tree_p.read_bytes()
-                        if hashlib.sha256(old_bytes).hexdigest() == old_ver["tree_sha256"]:
-                            existing_verified_tree_bytes = old_bytes
-                except Exception:
-                    existing_verified_tree_bytes = None
+        # Detect complete, unrevoked existing verified generation so failure preserves the ENTIRE old generation!
+        existing_gen_valid, existing_gen_rep = _is_existing_dir_valid_verified_generation(
+            output_dir,
+            run_id=run_id,
+            lane=lane,
+            task=task,
+            attempt_id=attempt_id,
+        )
+        preserve_existing_generation_on_fail = False
+        prior_tree_loaded: str | None = None
+        prior_source_loaded: str | None = None
+        def _strip_legacy_scheme_a_to_host_only(reason_code: str, *, update_g2: bool) -> None:
+            shutil.rmtree(staging_dir / "readonly_notes_bundle", ignore_errors=True)
+            (staging_dir / "TECH_MEMORY.json").unlink(missing_ok=True)
+            degraded_reasons.append(reason_code)
+            u_report_doc["status"] = "degraded"
+            u_report_doc["degraded_reason"] = ";".join(degraded_reasons)
+            u_report_doc["readonly_notes_bundle_summary"] = None
+            u_report_doc["tech_memory_summary"] = {
+                "enabled": False,
+                "mode_requested": tech_memory_mode,
+                "mode_effective": "fallback_host_only",
+                "fallback_used": True,
+                "fallback_reason_code": reason_code,
+                "unverified_hypothesis_count": len(host_unverified_hypotheses),
+            }
+            u_report_doc["unverified_hypothesis_count"] = len(host_unverified_hypotheses)
+            u_report_doc["artifacts_written"] = [
+                a for a in u_report_doc["artifacts_written"] if a not in ("TECH_MEMORY.json", "readonly_notes_bundle")
+            ]
+            assert legacy_render_and_verify is not None
+            b_fb, t_fb, g5_b_fb, g5_t_fb, g2_fb = legacy_render_and_verify(None, base_allowed_identifiers)
+            atomic_write_jsonl(staging_dir / "CERTS.jsonl", base_certs, mode=0o600, confined_root=staging_dir)
+            u_report_doc["claims_summary"]["total_certs"] = len(base_certs)
+            atomic_write_text(staging_dir / "DEV_BRIEF_NEXT.md", b_fb, mode=0o600, confined_root=staging_dir)
+            atomic_write_text(staging_dir / "TREE_NEXT.md", t_fb, mode=0o600, confined_root=staging_dir)
+            u_report_doc["g5_verification"] = _sanitize_g5_report_for_output(g5_b_fb)
+            u_report_doc["tree_g5_verification"] = _sanitize_g5_report_for_output(g5_t_fb)
+            if update_g2:
+                u_report_doc["g2_dual_scan_verification"] = g2_fb
+
         if agent_mode:
             agent_started = time.monotonic()
             agent_verification: dict[str, Any] | None = None
-            prior_source = None
+            attempts_summary: dict[str, Any] = {
+                "attempt_count": 0,
+                "first_pass_ok": False,
+                "repaired_ok": False,
+                "attempts": [],
+            }
             reason = None
-            # This summary references only the independently verified settlement.
+            # Non-authorized host-only fallback summary (only published when NO existing valid generation exists).
             fallback_tree = (
                 "# 本轮技术记忆（宿主机摘要）\n\n"
                 f"- 宿主机结论：{'本轮已晋升' if promotion_action == 'promote' else '保留原 T0'}"
@@ -3406,6 +3733,8 @@ def _stage_and_publish_u_local(
                     winner_public_lb=_lookup_verified_public_lb(receipt, winner_id) if isinstance(winner_id, str) else None,
                 )
                 settlement = render_host_settlement(t0_promotion_doc, seal_projection)
+                new_promo_sig = _extract_promotion_signature(t0_promotion_doc, seal_projection)
+                u_report_doc["body_promotion_signature"] = new_promo_sig
                 atomic_write_json(staging_dir / "SEAL_RECEIPT.json", seal_projection, mode=0o600, confined_root=staging_dir)
                 u_report_doc["artifacts_written"].append("SEAL_RECEIPT.json")
                 u_report_doc["readonly_notes_bundle_summary"] = stage_readonly_notes_bundle(
@@ -3415,7 +3744,7 @@ def _stage_and_publish_u_local(
                     confined_root=staging_dir,
                 )
                 u_report_doc["artifacts_written"].append("readonly_notes_bundle")
-                prior_tree, prior_source = load_prior_tree(
+                prior_tree_loaded, prior_source_loaded = load_prior_tree(
                     run_path=run_path,
                     task=task,
                     state_root=state_root,
@@ -3426,20 +3755,168 @@ def _stage_and_publish_u_local(
                     frozen_tree_path=frozen_tree_path,
                     expected_ruler_id=current_ruler_id,
                 )
-                generated_tree = run_agent_tree(
-                    staging_dir,
-                    prior_tree=prior_tree,
-                    settlement=settlement,
-                    context=agent_context,
-                    timeout_sec=agent_timeout_sec,
-                )
-                reason, agent_verification = verify_agent_tree(
-                    generated_tree,
-                    settlement=settlement,
-                    context=agent_context,
-                )
-                if reason is None:
-                    atomic_write_text(staging_dir / "TREE_NEXT.md", generated_tree, mode=0o600, confined_root=staging_dir)
+
+                # Late external receipt zero-model reprojection when reprojecting from an existing verified Agent dir!
+                reproj_handled = False
+                reproj_src_dir = Path(reproject_from_dir) if reproject_from_dir is not None else None
+                if reproj_src_dir is not None:
+                    with readonly_shared_lock(publish_lock_path(reproj_src_dir)):
+                        reproj_gen = resolve_u_local_generation(reproj_src_dir, allow_legacy_flat=True)
+                        reproj_payload_dir = Path(reproj_gen["payload_dir"]) if (reproj_gen["ok"] and reproj_gen["payload_dir"] is not None) else None
+                        src_valid, src_rep = (
+                            _is_existing_dir_valid_verified_generation(
+                                reproj_src_dir,
+                                run_id=run_id,
+                                lane=lane,
+                                task=task,
+                                attempt_id=attempt_id,
+                            )
+                            if reproj_payload_dir is not None
+                            else (False, None)
+                        )
+                        old_tree_text = (
+                            (reproj_payload_dir / "TREE_NEXT.md").read_text(encoding="utf-8")
+                            if (src_valid and isinstance(src_rep, dict) and reproj_payload_dir is not None)
+                            else None
+                        )
+                        old_t0_doc = None
+                        old_seal_doc = None
+                        existing_hist_text: str | None = None
+                        if src_valid and isinstance(src_rep, dict) and reproj_payload_dir is not None:
+                            try:
+                                old_t0_doc = read_json_object(reproj_payload_dir / "T0_PROMOTION.json")
+                            except Exception:
+                                pass
+                            try:
+                                if (reproj_payload_dir / "SEAL_RECEIPT.json").is_file():
+                                    old_seal_doc = read_json_object(reproj_payload_dir / "SEAL_RECEIPT.json")
+                            except Exception:
+                                pass
+                            existing_hist_p = reproj_payload_dir / "HISTORICAL_PRE_FLIP_TREE.md"
+                            if existing_hist_p.is_file() and not existing_hist_p.is_symlink():
+                                try:
+                                    existing_hist_text = existing_hist_p.read_text(encoding="utf-8")
+                                except OSError:
+                                    existing_hist_text = None
+                    if src_valid and isinstance(src_rep, dict) and old_tree_text is not None:
+                        old_body_digest = str(
+                            src_rep.get("body_receipt_digest") or src_rep.get("external_receipt_digest") or ""
+                        )
+                        old_body_ts = str(
+                            src_rep.get("body_generated_at_utc") or src_rep.get("generated_at_utc") or "unknown"
+                        )
+                        old_sig = src_rep.get("body_promotion_signature")
+                        if not isinstance(old_sig, dict):
+                            old_sig = _extract_promotion_signature(old_t0_doc, old_seal_doc)
+                        was_already_flipped = bool(
+                            src_rep.get("needs_body_refinement") is True
+                            or src_rep.get("body_status") == "stale_needs_refinement"
+                            or (
+                                isinstance(src_rep.get("agent_tree_verification"), dict)
+                                and src_rep["agent_tree_verification"].get("body_stale_after_flip") is True
+                            )
+                        )
+                        if (not was_already_flipped) and (old_sig == new_promo_sig):
+                            respliced = resplice_verified_tree_settlement(
+                                old_tree_text,
+                                new_settlement=settlement,
+                                body_generated_at_utc=old_body_ts,
+                                body_receipt_digest=old_body_digest,
+                            )
+                            if respliced is not None:
+                                r_err, r_ver = verify_agent_tree(
+                                    respliced,
+                                    settlement=settlement,
+                                    context=agent_context,
+                                )
+                                if r_err is None and r_ver is not None:
+                                    atomic_write_text(
+                                        staging_dir / "TREE_NEXT.md",
+                                        respliced,
+                                        mode=0o600,
+                                        confined_root=staging_dir,
+                                    )
+                                    agent_verification = r_ver
+                                    reason = None
+                                    reproj_handled = True
+                                    u_report_doc["body_promotion_signature"] = old_sig
+                                    u_report_doc["settlement_promotion_signature"] = new_promo_sig
+                                    u_report_doc["body_receipt_digest"] = old_body_digest or external_receipt_fp["digest"]
+                                    u_report_doc["body_generated_at_utc"] = old_body_ts
+                                    u_report_doc["settlement_receipt_digest"] = external_receipt_fp["digest"]
+                                    u_report_doc["settlement_reprojected"] = True
+                                    u_report_doc["body_status"] = "current"
+                                    u_report_doc["needs_body_refinement"] = False
+                                    u_report_doc["reprojection_kind"] = "host_settlement_resplice_zero_model"
+                        if not reproj_handled:
+                            # Conclusion flipped (or already flipped awaiting fresh refinement, or resplice failed):
+                            # preserve original pre-flip body strictly as read-only historical evidence and publish
+                            # non-conflicting host settlement only (NEW-P2-4)!
+                            prev_action = str(old_sig.get("action") or "unknown")
+                            flip_tree = render_conclusion_flip_tree(
+                                new_settlement=settlement,
+                                prev_action=prev_action,
+                                new_action=str(promotion_action),
+                                body_receipt_digest=old_body_digest,
+                                settlement_receipt_digest=external_receipt_fp["digest"],
+                            )
+                            f_err, f_ver = verify_agent_tree(
+                                flip_tree,
+                                settlement=settlement,
+                                context=agent_context,
+                            )
+                            if f_err is None and f_ver is not None:
+                                # Carry forward existing HISTORICAL_PRE_FLIP_TREE.md when already flipped; else archive old_tree_text
+                                hist_text: str | None = existing_hist_text if was_already_flipped else None
+                                if hist_text is None and not was_already_flipped:
+                                    hist_text = old_tree_text
+                                if hist_text is not None:
+                                    hist_scan = scan_scheme_a_outputs_dual(
+                                        brief_text="",
+                                        tree_text=hist_text,
+                                        tech_memory_doc=None,
+                                        context=agent_context,
+                                    )
+                                    if hist_scan.get("ok"):
+                                        atomic_write_text(
+                                            staging_dir / "HISTORICAL_PRE_FLIP_TREE.md",
+                                            hist_text,
+                                            mode=0o600,
+                                            confined_root=staging_dir,
+                                        )
+                                        u_report_doc["artifacts_written"].append("HISTORICAL_PRE_FLIP_TREE.md")
+                                        u_report_doc["historical_pre_flip_tree_preserved"] = True
+                                atomic_write_text(
+                                    staging_dir / "TREE_NEXT.md",
+                                    flip_tree,
+                                    mode=0o600,
+                                    confined_root=staging_dir,
+                                )
+                                f_ver["body_stale_after_flip"] = True
+                                agent_verification = f_ver
+                                reason = None
+                                reproj_handled = True
+                                u_report_doc["body_promotion_signature"] = old_sig
+                                u_report_doc["settlement_promotion_signature"] = new_promo_sig
+                                u_report_doc["body_receipt_digest"] = old_body_digest or external_receipt_fp["digest"]
+                                u_report_doc["body_generated_at_utc"] = old_body_ts
+                                u_report_doc["settlement_receipt_digest"] = external_receipt_fp["digest"]
+                                u_report_doc["settlement_reprojected"] = True
+                                u_report_doc["body_status"] = "stale_needs_refinement"
+                                u_report_doc["needs_body_refinement"] = True
+                                u_report_doc["reprojection_kind"] = "conclusion_flip_host_settlement_only"
+
+                if not reproj_handled:
+                    generated_tree, reason, agent_verification, attempts_summary = run_agent_tree_with_repair(
+                        staging_dir,
+                        prior_tree=prior_tree_loaded,
+                        settlement=settlement,
+                        context=agent_context,
+                        timeout_sec=agent_timeout_sec,
+                        deadline_monotonic=agent_deadline_monotonic,
+                    )
+                    if reason is None and generated_tree is not None:
+                        atomic_write_text(staging_dir / "TREE_NEXT.md", generated_tree, mode=0o600, confined_root=staging_dir)
             except AgentTreeError as exc:
                 reason = exc.code
                 if exc.size_bytes is not None:
@@ -3448,22 +3925,25 @@ def _stage_and_publish_u_local(
                 reason = "agent_input_prepare_failed"
 
             u_report_doc["agent_tree_verification"] = agent_verification
+            u_report_doc["agent_attempts_summary"] = attempts_summary
             u_report_doc["tech_memory_summary"].update(
                 enabled=reason is None,
                 elapsed_sec=round(time.monotonic() - agent_started, 3),
-                prior_tree_source=prior_source,
+                prior_tree_source=prior_source_loaded,
             )
             if reason is not None:
+                u_report_doc["body_status"] = "host_only_fallback"
                 if u_report_doc["readonly_notes_bundle_summary"] is None:
                     shutil.rmtree(staging_dir / "readonly_notes_bundle", ignore_errors=True)
-                if existing_verified_tree_bytes is not None:
-                    atomic_write_text(
-                        staging_dir / "TREE_NEXT.md",
-                        existing_verified_tree_bytes.decode("utf-8"),
-                        mode=0o600,
-                        confined_root=staging_dir,
-                    )
+                    u_report_doc["artifacts_written"] = [
+                        a for a in u_report_doc["artifacts_written"] if a != "readonly_notes_bundle"
+                    ]
+                if existing_gen_valid:
+                    # v2 §2.7: Preserve the ENTIRE existing valid generation on disk untouched!
+                    preserve_existing_generation_on_fail = True
+                    u_report_doc["preserved_existing_generation"] = True
                     u_report_doc["tech_memory_summary"]["preserved_existing_verified_tree"] = True
+                    u_report_doc["tech_memory_summary"]["preserved_existing_generation"] = True
                 else:
                     atomic_write_text(staging_dir / "TREE_NEXT.md", fallback_tree, mode=0o600, confined_root=staging_dir)
                 u_report_doc["tree_g5_verification"] = _sanitize_g5_report_for_output(verify_brief_g5(fallback_tree, []))
@@ -3482,33 +3962,7 @@ def _stage_and_publish_u_local(
                 atomic_write_json(staging_dir / "TECH_MEMORY.json", tech_memory_doc, mode=0o600, confined_root=staging_dir)
             except Exception:
                 # MF #12: Bundle staging/scan failed -> cleanly remove bundle & degrade to Host-only without blocking u-local!
-                shutil.rmtree(staging_dir / "readonly_notes_bundle", ignore_errors=True)
-                (staging_dir / "TECH_MEMORY.json").unlink(missing_ok=True)
-                degraded_reasons.append("readonly_bundle_failed_fallback_host_only")
-                u_report_doc["status"] = "degraded"
-                u_report_doc["degraded_reason"] = ";".join(degraded_reasons)
-                u_report_doc["readonly_notes_bundle_summary"] = None
-                u_report_doc["tech_memory_summary"] = {
-                    "enabled": False,
-                    "mode_requested": tech_memory_mode,
-                    "mode_effective": "fallback_host_only",
-                    "fallback_used": True,
-                    "fallback_reason_code": "readonly_bundle_failed_fallback_host_only",
-                    "unverified_hypothesis_count": len(host_unverified_hypotheses),
-                }
-                u_report_doc["unverified_hypothesis_count"] = len(host_unverified_hypotheses)
-                u_report_doc["artifacts_written"] = [
-                    a for a in u_report_doc["artifacts_written"] if a not in ("TECH_MEMORY.json", "readonly_notes_bundle")
-                ]
-                assert legacy_render_and_verify is not None
-                b_fb, t_fb, g5_b_fb, g5_t_fb, g2_fb = legacy_render_and_verify(None, base_allowed_identifiers)
-                atomic_write_jsonl(staging_dir / "CERTS.jsonl", base_certs, mode=0o600, confined_root=staging_dir)
-                u_report_doc["claims_summary"]["total_certs"] = len(base_certs)
-                atomic_write_text(staging_dir / "DEV_BRIEF_NEXT.md", b_fb, mode=0o600, confined_root=staging_dir)
-                atomic_write_text(staging_dir / "TREE_NEXT.md", t_fb, mode=0o600, confined_root=staging_dir)
-                u_report_doc["g5_verification"] = _sanitize_g5_report_for_output(g5_b_fb)
-                u_report_doc["tree_g5_verification"] = _sanitize_g5_report_for_output(g5_t_fb)
-                u_report_doc["g2_dual_scan_verification"] = g2_fb
+                _strip_legacy_scheme_a_to_host_only("readonly_bundle_failed_fallback_host_only", update_g2=True)
         if finish_anchor_doc is not None:
             atomic_write_json(
                 staging_dir / "DIAGNOSTIC_FINISH_ANCHOR.json",
@@ -3516,57 +3970,73 @@ def _stage_and_publish_u_local(
                 mode=0o600,
                 confined_root=staging_dir,
             )
-        atomic_write_json(staging_dir / "U_REPORT.json", u_report_doc, mode=0o600, confined_root=staging_dir)
+
+        # Compute ordered prior_sources_digest (G2-safe, zero raw host paths!)
+        prior_binding, prior_digest = compute_prior_sources_binding(
+            run_path=run_path,
+            explicit_prior_mode=explicit_prior_mode,
+            prior_u_local_dirs=all_prior_dirs,
+            prior_sources=prior_sources,
+            frozen_tree_path=frozen_tree_path,
+            frozen_memory_manifest_path=frozen_memory_manifest_path,
+            selected_prior_tree_mode=prior_source_loaded,
+            selected_prior_tree_text=prior_tree_loaded,
+        )
+        u_report_doc["prior_sources_binding"] = prior_binding
+        u_report_doc["prior_sources_digest"] = prior_digest
+
+        # If agent generation failed and an existing verified generation already lives in output_dir,
+        # preserve the ENTIRE old valid generation on disk untouched!
+        if preserve_existing_generation_on_fail:
+            return u_report_doc
+
+        def _seal_staging_manifest() -> None:
+            cm, cd = _compute_certified_artifacts_manifest(
+                staging_dir,
+                artifacts_written=u_report_doc["artifacts_written"],
+            )
+            u_report_doc["certified_artifacts"] = cm
+            u_report_doc["artifact_manifest_digest"] = cd
+            u_report_doc["generation_id"] = f"{attempt_id or 'legacy'}-{cd[:16]}"
+            atomic_write_json(staging_dir / "U_REPORT.json", u_report_doc, mode=0o600, confined_root=staging_dir)
+
+        _seal_staging_manifest()
 
         # MF #11: Final full-artifact G2 dual-scan across EVERY file in staging_dir BEFORE atomic publish!
         full_stage_scan = scan_staging_artifacts_dual(staging_dir, context=tech_mem_bundle["context"])
         if not full_stage_scan["ok"] and agent_mode:
+            if existing_gen_valid:
+                u_report_doc["preserved_existing_generation"] = True
+                u_report_doc["tech_memory_summary"]["preserved_existing_verified_tree"] = True
+                u_report_doc["tech_memory_summary"]["preserved_existing_generation"] = True
+                record_agent_fallback("agent_staging_g2_rejected")
+                return u_report_doc
             shutil.rmtree(staging_dir / "readonly_notes_bundle", ignore_errors=True)
             (staging_dir / "SEAL_RECEIPT.json").unlink(missing_ok=True)
+            (staging_dir / "HISTORICAL_PRE_FLIP_TREE.md").unlink(missing_ok=True)
             u_report_doc["readonly_notes_bundle_summary"] = None
             u_report_doc["agent_tree_verification"] = None
+            u_report_doc["body_status"] = "host_only_fallback"
             u_report_doc["artifacts_written"] = [
-                name for name in u_report_doc["artifacts_written"] if name not in ("readonly_notes_bundle", "SEAL_RECEIPT.json")
+                name
+                for name in u_report_doc["artifacts_written"]
+                if name not in ("readonly_notes_bundle", "SEAL_RECEIPT.json", "HISTORICAL_PRE_FLIP_TREE.md")
             ]
             record_agent_fallback("agent_staging_g2_rejected")
             atomic_write_text(staging_dir / "TREE_NEXT.md", fallback_tree, mode=0o600, confined_root=staging_dir)
             u_report_doc["tree_g5_verification"] = _sanitize_g5_report_for_output(verify_brief_g5(fallback_tree, []))
-            atomic_write_json(staging_dir / "U_REPORT.json", u_report_doc, mode=0o600, confined_root=staging_dir)
+            _seal_staging_manifest()
             full_stage_scan = scan_staging_artifacts_dual(staging_dir, context=tech_mem_bundle["context"])
         if not full_stage_scan["ok"] and (staging_dir / "TECH_MEMORY.json").exists():
             # MF #12: Strip polluted Scheme A artifacts & re-scan pure Host-only staging!
-            shutil.rmtree(staging_dir / "readonly_notes_bundle", ignore_errors=True)
-            (staging_dir / "TECH_MEMORY.json").unlink(missing_ok=True)
-            degraded_reasons.append("staging_full_g2_failed_fallback_host_only")
-            u_report_doc["status"] = "degraded"
-            u_report_doc["degraded_reason"] = ";".join(degraded_reasons)
-            u_report_doc["readonly_notes_bundle_summary"] = None
-            u_report_doc["tech_memory_summary"] = {
-                "enabled": False,
-                "mode_requested": tech_memory_mode,
-                "mode_effective": "fallback_host_only",
-                "fallback_used": True,
-                "fallback_reason_code": "staging_full_g2_failed_fallback_host_only",
-                "unverified_hypothesis_count": len(host_unverified_hypotheses),
-            }
-            u_report_doc["unverified_hypothesis_count"] = len(host_unverified_hypotheses)
-            u_report_doc["artifacts_written"] = [
-                a for a in u_report_doc["artifacts_written"] if a not in ("TECH_MEMORY.json", "readonly_notes_bundle")
-            ]
-            assert legacy_render_and_verify is not None
-            b_fb, t_fb, g5_b_fb, g5_t_fb, _ = legacy_render_and_verify(None, base_allowed_identifiers)
-            atomic_write_jsonl(staging_dir / "CERTS.jsonl", base_certs, mode=0o600, confined_root=staging_dir)
-            u_report_doc["claims_summary"]["total_certs"] = len(base_certs)
-            atomic_write_text(staging_dir / "DEV_BRIEF_NEXT.md", b_fb, mode=0o600, confined_root=staging_dir)
-            atomic_write_text(staging_dir / "TREE_NEXT.md", t_fb, mode=0o600, confined_root=staging_dir)
-            u_report_doc["g5_verification"] = _sanitize_g5_report_for_output(g5_b_fb)
-            u_report_doc["tree_g5_verification"] = _sanitize_g5_report_for_output(g5_t_fb)
-            atomic_write_json(staging_dir / "U_REPORT.json", u_report_doc, mode=0o600, confined_root=staging_dir)
+            _strip_legacy_scheme_a_to_host_only("staging_full_g2_failed_fallback_host_only", update_g2=False)
+            _seal_staging_manifest()
             full_stage_scan = scan_staging_artifacts_dual(staging_dir, context=tech_mem_bundle["context"])
 
         if not full_stage_scan["ok"]:
             return {
                 "schema": U_LOCAL_SCHEMA_VERSION,
+                "u_local_contract_version": U_LOCAL_CONTRACT_VERSION,
                 "status": "blocked",
                 "run_id": run_id,
                 "lane": lane,
@@ -3579,13 +4049,42 @@ def _stage_and_publish_u_local(
         u_report_doc["g2_dual_scan_verification"] = full_stage_scan
         atomic_write_json(staging_dir / "U_REPORT.json", u_report_doc, mode=0o600, confined_root=staging_dir)
 
-        publish_directory_generation(
-            staging_dir,
-            output_dir,
-            confined_root=output_dir.parent,
-            required_existing_marker="U_REPORT.json",
-            expected_marker_identity={"run_id": run_id, "lane": lane},
-        )
+        with file_lock(publish_lock_path(output_dir), confined_root=output_dir.parent, chmod_parent=False):
+            # NEW-P0-3: Check destination revocation / pending_cancelled / corrupt state inside dst lock before swap!
+            dst_block = publish_state_block_reason(
+                read_publish_state(output_dir),
+                check_tree_revoked=True,
+                check_pending_cancelled=True,
+            )
+            if dst_block is not None:
+                _dst_reason_map = {
+                    "invalid_publish_state_file": "destination_invalid_publish_state",
+                    "publish_pending_cancelled": "destination_pending_cancelled",
+                    "revoked": "destination_revoked",
+                    "tree_revoked": "destination_revoked",
+                }
+                return {
+                    "schema": U_LOCAL_SCHEMA_VERSION,
+                    "u_local_contract_version": U_LOCAL_CONTRACT_VERSION,
+                    "status": "blocked",
+                    "run_id": run_id,
+                    "lane": lane,
+                    "task": task,
+                    "blocked_reason": _dst_reason_map[dst_block],
+                    "artifacts_written": [],
+                }
+            commit_u_local_generation(
+                staging_dir,
+                output_dir,
+                run_id=run_id,
+                lane=lane,
+                generation_id=str(u_report_doc["generation_id"]),
+                u_report=u_report_doc,
+                confined_root=output_dir.parent,
+                already_locked=True,
+                chmod_parent=False,
+                check_revocation=False,
+            )
     finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -3619,6 +4118,7 @@ def run_u_local(
     llm_timeout_sec: float = 180.0,
     llm_max_response_bytes: int = 512 * 1024,
     agent_timeout_sec: float = AGENT_TIMEOUT_SEC,
+    agent_deadline_monotonic: float | None = None,
     deny_list_path: Path | None = None,
     deny_list: LaneDenyList | None = None,
     save_assets: bool | None = None,
@@ -3626,6 +4126,9 @@ def run_u_local(
     frozen_tree_path: Path | None = None,
     frozen_memory_manifest_path: Path | None = None,
     attempt_id: str | None = None,
+    launch_cfg_digest: str | None = None,
+    prior_sources: list[dict[str, Any]] | None = None,
+    reproject_from_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute unified structured offline U-Local for Kaggle, Darvin, or Research (atomic 0700/0600 publish)."""
     validate_single_segment(run_id, "run_id")
@@ -3860,10 +4363,12 @@ def run_u_local(
     return _stage_and_publish_u_local(
         run_id=run_id, lane=lane, task=task, state_root=state_root, run_path=run_path, run_doc=run_doc,
         output_dir=output_dir, agent_mode=agent_mode, tech_memory_mode=tech_memory_mode,
-        agent_timeout_sec=agent_timeout_sec, all_prior_dirs=all_prior_dirs,
+        agent_timeout_sec=agent_timeout_sec, agent_deadline_monotonic=agent_deadline_monotonic,
+        all_prior_dirs=all_prior_dirs, prior_sources=prior_sources,
         eff_allowed_prior_roots=eff_allowed_prior_roots, save_assets=save_assets,
         explicit_prior_mode=explicit_prior_mode, frozen_tree_path=frozen_tree_path,
         frozen_memory_manifest_path=frozen_memory_manifest_path, attempt_id=attempt_id,
+        launch_cfg_digest=launch_cfg_digest, reproject_from_dir=reproject_from_dir,
         arm_gate_result=arm_gate_result, truth=truth, decision=decision, proposal_list=proposal_list,
         pi_accepted_certs=pi_accepted_certs, rejected_claims=rejected_claims,
         global_rejection_reasons=global_rejection_reasons, draft_only_rejection=draft_only_rejection,
@@ -3873,3 +4378,1621 @@ def run_u_local(
         g5_check=g5_check, tree_g5_check=tree_g5_check, g2_output_scan=g2_output_scan,
         legacy_render_and_verify=legacy_render_and_verify,
     )
+
+
+# ---------------------------------------------------------------------------
+# v2 Three-Group Candidate Certification, Whitelisted Projection, Hook Publish,
+# and Single-Generation Shared Candidate Coordinator (v2 §2.1 - §2.8)
+# ---------------------------------------------------------------------------
+
+
+def _extract_judge_target_slug(judge_doc: dict[str, Any]) -> str:
+    task = str(judge_doc.get("task") or "")
+    if task == "kaggle":
+        kcfg = judge_doc.get("kaggle") if isinstance(judge_doc.get("kaggle"), dict) else {}
+        return str(kcfg.get("competition") or "").strip().lower()
+    if task == "darvin":
+        dcfg = extract_darvin_judge_config(judge_doc)
+        for key in ("slug", "problem_id", "task_id", "name"):
+            val = str(dcfg.get(key) or "").strip().lower()
+            if val:
+                return val
+    if task == "rsi_research":
+        rcfg = judge_doc.get("research") if isinstance(judge_doc.get("research"), dict) else {}
+        return str(rcfg.get("slug") or "").strip().lower()
+    return ""
+
+
+def _verify_bundle_manifest_bytes(bundle_dir: Path, *, expected_manifest_sha256: str | None) -> list[str]:
+    errs: list[str] = []
+    if bundle_dir.is_symlink() or not bundle_dir.is_dir():
+        return ["missing_readonly_notes_bundle"]
+    man_p = bundle_dir / "BUNDLE_MANIFEST.json"
+    if man_p.is_symlink() or not man_p.is_file():
+        return ["missing_bundle_manifest"]
+    actual_man_sha = sha256_file(man_p)
+    if expected_manifest_sha256 and actual_man_sha != expected_manifest_sha256:
+        errs.append("bundle_manifest_sha256_mismatch")
+    try:
+        man_doc = read_json_object(man_p)
+    except Exception:
+        return [*errs, "invalid_bundle_manifest_json"]
+    files_map = man_doc.get("files")
+    if not isinstance(files_map, dict):
+        return [*errs, "invalid_bundle_manifest_files"]
+    expected_rels: set[str] = {"BUNDLE_MANIFEST.json"}
+    for rel, meta in files_map.items():
+        if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            errs.append("invalid_bundle_member_rel")
+            continue
+        expected_rels.add(rel)
+        fp = bundle_dir / rel
+        if fp.is_symlink() or not fp.is_file():
+            errs.append(f"missing_bundle_member:{rel}")
+            continue
+        try:
+            assert_confined_to(fp, bundle_dir, allow_missing_leaf=False)
+        except ValueError:
+            errs.append(f"bundle_member_escape:{rel}")
+            continue
+        if not isinstance(meta, dict):
+            errs.append(f"invalid_bundle_member_meta:{rel}")
+            continue
+        if sha256_file(fp) != meta.get("sha256") or fp.stat().st_size != meta.get("bytes"):
+            errs.append(f"bundle_member_bytes_mismatch:{rel}")
+    # Reject any unexpected files or symlinks inside readonly_notes_bundle
+    for root_s, dnames, fnames in os.walk(bundle_dir, followlinks=False):
+        rp = Path(root_s)
+        for d in dnames:
+            if (rp / d).is_symlink():
+                errs.append("bundle_symlink_dir")
+        for f in fnames:
+            fp = rp / f
+            if fp.is_symlink():
+                errs.append("bundle_symlink_file")
+                continue
+            rel = str(fp.relative_to(bundle_dir))
+            if rel not in expected_rels:
+                errs.append(f"unexpected_bundle_file:{rel}")
+    return errs
+
+
+def compute_expected_v2_prior_sources_digest(
+    *,
+    run_id: str,
+    run_path: Path,
+    state_root: Path,
+    lane: str,
+    task: str,
+    launch_context: dict[str, Any],
+    expected_ruler_id: str | None,
+    allowed_prior_roots: Iterable[Path] | None = None,
+    fallback_root: Path | None = None,
+    deny_list_path: Path | None = None,
+    deny_list: LaneDenyList | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Single shared helper computing expected ordered `prior_sources_digest` from live disk inputs.
+
+    Used uniformly by `ensure_shared_u_local_candidate`, `publish_candidate_to_run_dir`, and
+    `auto_housekeeper` so generation, reuse, and standalone recovery bind identical ordered sources (NEW-P0-4).
+    """
+    explicit_prior = bool(launch_context["explicit_prior_mode"])
+    prior_dirs = [Path(p) for p in launch_context["prior_u_local_dirs"]]
+    prior_sources = launch_context.get("prior_sources")
+    frozen_tree = Path(launch_context["frozen_tree_path"]) if launch_context.get("frozen_tree_path") else None
+    frozen_man = (
+        Path(launch_context["frozen_memory_manifest_path"])
+        if launch_context.get("frozen_memory_manifest_path")
+        else None
+    )
+    if allowed_prior_roots is not None:
+        eff_roots: tuple[Path, ...] = tuple(Path(r) for r in allowed_prior_roots)
+    else:
+        inferred = {p.parent.parent for p in prior_dirs if p.parent.parent != p}
+        if not inferred and fallback_root is not None:
+            inferred.add(Path(fallback_root))
+        eff_roots = tuple(inferred)
+
+    ctx_probe = agent_redaction_context(
+        ChainRedactionContext(
+            lane=lane,
+            lane_salt=f"scheme-a-notes-{lane}-v1",
+            chain_root=f"notes-{run_id}",
+            deny_list_path=deny_list_path,
+            deny_list=deny_list,
+        )
+    )
+    sel_tree, sel_mode = load_prior_tree(
+        run_path=run_path,
+        task=task,
+        state_root=state_root,
+        prior_dirs=prior_dirs,
+        allowed_prior_roots=eff_roots,
+        context=ctx_probe,
+        explicit_prior_mode=explicit_prior,
+        frozen_tree_path=frozen_tree,
+        expected_ruler_id=expected_ruler_id,
+    )
+    return compute_prior_sources_binding(
+        run_path=run_path,
+        explicit_prior_mode=explicit_prior,
+        prior_u_local_dirs=prior_dirs,
+        prior_sources=prior_sources,
+        frozen_tree_path=frozen_tree,
+        frozen_memory_manifest_path=frozen_man,
+        selected_prior_tree_mode=sel_mode,
+        selected_prior_tree_text=sel_tree,
+    )
+
+
+def verify_u_local_candidate_certification(
+    candidate_dir: Path,
+    *,
+    run_id: str,
+    state_root: Path,
+    expected_lane: str,
+    expected_task: str | None = None,
+    expected_mode: str = "agent",
+    launch_context: dict[str, Any] | None = None,
+    exit_fact: dict[str, Any] | None = None,
+    expected_prior_sources_digest: str | None = None,
+    expected_external_receipt_digest: str | None = None,
+    expected_ruler_id: str | None = None,
+    expected_judge_digest: str | None = None,
+    expected_save_assets: bool | None = None,
+    expected_generation_id: str | None = None,
+    require_v2: bool = True,
+    require_exit_fact: bool = False,
+    check_tree_revoked: bool = True,
+    check_pending_cancelled: bool = False,
+) -> dict[str, Any]:
+    """Verify all 3 v2 certification groups + actual projected bytes on `candidate_dir` (v2 §2.5)."""
+    cdir = Path(candidate_dir)
+    reasons: list[str] = []
+    pub_state = read_publish_state(cdir)
+    receipt_stale = False
+
+    def _early_fail(extra_reason: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "reasons": [*reasons, extra_reason],
+            "u_report": None,
+            "generation_id": None,
+            "publish_state": pub_state,
+            "receipt_stale": False,
+        }
+
+    if not cdir.is_dir() or cdir.is_symlink():
+        return _early_fail("candidate_dir_missing_or_symlink")
+
+    gen_res = resolve_u_local_generation(cdir, allow_legacy_flat=True)
+    if not gen_res["ok"] or gen_res["payload_dir"] is None:
+        return _early_fail(str(gen_res.get("error_code") or "no_published_generation"))
+    pdir = Path(gen_res["payload_dir"])
+    if gen_res.get("layout") == "generations_v1":
+        for bad_state in ("PUBLISH_STATE.json", "REVOCATION_LEDGER.jsonl"):
+            if (pdir / bad_state).exists() or (pdir / bad_state).is_symlink():
+                reasons.append(f"writable_state_in_generation:{bad_state}")
+
+    # Group 1: Identity, sealing, launch/exit authorization, revocations
+    state_dir = Path(state_root) / run_id
+    try:
+        run_doc = read_json_object(state_dir / "RUN.json")
+        judge_doc = read_json_object(state_dir / "JUDGE.json")
+    except Exception:
+        return _early_fail("missing_or_invalid_state_docs")
+
+    run_path = Path(str(run_doc.get("run_path") or ""))
+    actual_lane = infer_lane(run_id, judge_doc, run_doc)
+    actual_task = str(judge_doc.get("task") or "")
+    if actual_lane != expected_lane:
+        reasons.append("lane_mismatch")
+    if expected_task is not None and actual_task != expected_task:
+        reasons.append("task_mismatch")
+
+    sealed_ok, sealed_err = verify_run_sealed_exit(state_dir, run_doc, judge_doc)
+    if not sealed_ok:
+        reasons.append(f"unsealed:{sealed_err}")
+
+    if pub_state.get("invalid_state_file"):
+        reasons.append("invalid_publish_state_file")
+    if pub_state.get("revoked"):
+        reasons.append("source_revoked")
+    if check_tree_revoked and pub_state.get("tree_revoked"):
+        reasons.append("source_tree_revoked")
+    if check_pending_cancelled and pub_state.get("pending_cancelled"):
+        reasons.append("source_pending_cancelled")
+
+    expected_launch_digest: str | None = None
+    expected_attempt_id: str | None = None
+    if launch_context is not None:
+        lc_ok, lc_err, lc_digest = validate_launch_context(
+            launch_context,
+            expected_run_id=run_id,
+            expected_lane=expected_lane,
+            expected_task=actual_task,
+            expected_run_dir=run_path if str(run_path) else None,
+            require_authorized_status=True,
+        )
+        if not lc_ok:
+            reasons.append(f"invalid_launch_context:{lc_err}")
+        else:
+            expected_launch_digest = lc_digest
+            expected_attempt_id = str(launch_context["attempt_id"])
+            if launch_context.get("auto_u_local") is not True:
+                reasons.append("launch_auto_u_local_disabled")
+            judge_slug = _extract_judge_target_slug(judge_doc)
+            lc_slug = str(launch_context.get("target_slug") or "").strip().lower()
+            if judge_slug and lc_slug and judge_slug != lc_slug:
+                reasons.append("launch_target_slug_mismatch")
+            if expected_save_assets is None:
+                expected_save_assets = is_v2_save_assets_authorized(
+                    launch_context,
+                    lane=actual_lane,
+                    task=actual_task,
+                )
+
+    if exit_fact is not None:
+        ef_ok, ef_err = validate_exit_fact(
+            exit_fact,
+            expected_run_id=run_id,
+            expected_attempt_id=expected_attempt_id,
+            expected_launch_cfg_digest=expected_launch_digest,
+            expected_run_dir=run_path if str(run_path) else None,
+            expected_writer_exited_at=run_doc.get("writer_exited_at"),
+            allowed_protocols=frozenset({"shared_v2"}) if require_v2 else None,
+        )
+        if not ef_ok:
+            reasons.append(f"invalid_exit_fact:{ef_err}")
+    elif require_exit_fact:
+        reasons.append("missing_exit_fact")
+
+    urep_p = pdir / "U_REPORT.json"
+    if urep_p.is_symlink() or not urep_p.is_file():
+        return _early_fail("missing_u_report")
+    try:
+        urep = read_json_object(urep_p)
+    except Exception:
+        return _early_fail("invalid_u_report_json")
+
+    if require_v2 and urep.get("u_local_contract_version") != U_LOCAL_CONTRACT_VERSION:
+        reasons.append("not_v2_contract")
+    if urep.get("run_id") != run_id:
+        reasons.append("report_run_id_mismatch")
+    if urep.get("lane") != expected_lane:
+        reasons.append("report_lane_mismatch")
+    if urep.get("task") != actual_task:
+        reasons.append("report_task_mismatch")
+    if expected_attempt_id is not None and urep.get("attempt_id") != expected_attempt_id:
+        reasons.append("report_attempt_id_mismatch")
+
+    # Group 2: status=ok, Agent requested/effective, non-fallback, G2/G5/authority, tree hash, actual projected bytes
+    if urep.get("status") != "ok":
+        reasons.append(f"report_status_not_ok:{urep.get('status')}")
+    tm = urep.get("tech_memory_summary")
+    if not isinstance(tm, dict):
+        reasons.append("missing_tech_memory_summary")
+    else:
+        if tm.get("mode_requested") != expected_mode:
+            reasons.append("mode_requested_mismatch")
+        if tm.get("mode_effective") != expected_mode:
+            reasons.append("mode_effective_mismatch")
+        if tm.get("fallback_used") is not False:
+            reasons.append("fallback_used_not_false")
+
+    g2_rep = urep.get("g2_dual_scan_verification")
+    if not isinstance(g2_rep, dict) or g2_rep.get("ok") is not True:
+        reasons.append("g2_dual_scan_not_ok")
+    g5_rep = urep.get("g5_verification")
+    if not isinstance(g5_rep, dict) or g5_rep.get("ok") is not True:
+        reasons.append("g5_brief_not_ok")
+    tg5_rep = urep.get("tree_g5_verification")
+    if not isinstance(tg5_rep, dict) or tg5_rep.get("ok") is not True:
+        reasons.append("g5_tree_not_ok")
+
+    if expected_mode == "agent":
+        av = urep.get("agent_tree_verification")
+        if (
+            not isinstance(av, dict)
+            or av.get("ok") is not True
+            or not isinstance(av.get("tree_sha256"), str)
+            or any(
+                not isinstance(av.get(g), dict) or av[g].get("ok") is not True
+                for g in ("g2", "g5", "authority")
+            )
+        ):
+            reasons.append("agent_tree_verification_not_ok")
+        else:
+            tree_p = pdir / "TREE_NEXT.md"
+            if tree_p.is_symlink() or not tree_p.is_file():
+                reasons.append("missing_tree_next")
+            else:
+                raw_tree = tree_p.read_bytes()
+                if len(raw_tree) == 0 or len(raw_tree) > AGENT_TREE_MAX_BYTES:
+                    reasons.append("tree_next_invalid_size")
+                elif hashlib.sha256(raw_tree).hexdigest() != av["tree_sha256"]:
+                    reasons.append("tree_next_sha256_mismatch")
+
+    # Verify whitelisted required files + certified_artifacts manifest on actual bytes
+    for req_nonempty in ("DEV_BRIEF_NEXT.md", "TREE_NEXT.md", "T0_PROMOTION.json"):
+        rp = pdir / req_nonempty
+        if rp.is_symlink() or not rp.is_file() or rp.stat().st_size <= 0:
+            reasons.append(f"missing_or_empty_required:{req_nonempty}")
+    if expected_mode == "agent":
+        sp = pdir / "SEAL_RECEIPT.json"
+        if sp.is_symlink() or not sp.is_file() or sp.stat().st_size <= 0:
+            reasons.append("missing_or_empty_required:SEAL_RECEIPT.json")
+
+    certs_p = pdir / "CERTS.jsonl"
+    if certs_p.is_symlink() or not certs_p.is_file():
+        reasons.append("missing_certs_jsonl")
+    else:
+        raw_certs = certs_p.read_text(encoding="utf-8", errors="strict")
+        if raw_certs.strip():
+            for line in raw_certs.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    strict_json_loads(line)
+                except Exception:
+                    reasons.append("invalid_certs_jsonl_line")
+                    break
+        else:
+            # Legitimate empty JSONL is allowed ONLY when claims_summary.total_certs == 0
+            tot_c = (urep.get("claims_summary") or {}).get("total_certs")
+            if tot_c not in (0, None):
+                reasons.append("unexpected_empty_certs_jsonl")
+
+    # Verify T0_PROMOTION.json identity
+    t0_p = pdir / "T0_PROMOTION.json"
+    if t0_p.is_file() and not t0_p.is_symlink():
+        try:
+            t0_doc = read_json_object(t0_p)
+            if t0_doc.get("run_id") != run_id or t0_doc.get("lane") != expected_lane or t0_doc.get("task") != actual_task:
+                reasons.append("t0_promotion_identity_mismatch")
+        except Exception:
+            reasons.append("invalid_t0_promotion_json")
+
+    # Verify certified_artifacts & artifact_manifest_digest on actual projected bytes
+    cert_map = urep.get("certified_artifacts")
+    cert_digest = urep.get("artifact_manifest_digest")
+    if not isinstance(cert_map, dict) or not cert_map or not isinstance(cert_digest, str):
+        reasons.append("missing_certified_artifacts_manifest")
+    else:
+        if sha256_bytes(canonical_json_bytes(cert_map)) != cert_digest:
+            reasons.append("artifact_manifest_digest_mismatch")
+        for rel, meta in cert_map.items():
+            if not isinstance(rel, str) or not isinstance(meta, dict):
+                reasons.append("invalid_certified_artifact_entry")
+                continue
+            top_name = Path(rel).parts[0] if Path(rel).parts else ""
+            if top_name not in WHITELISTED_PROJECTABLE_FILES and top_name != "readonly_notes_bundle":
+                reasons.append(f"non_whitelisted_certified_artifact:{rel}")
+                continue
+            fp = pdir / rel
+            if fp.is_symlink() or not fp.is_file():
+                reasons.append(f"missing_certified_artifact:{rel}")
+                continue
+            if sha256_file(fp) != meta.get("sha256") or fp.stat().st_size != meta.get("bytes"):
+                reasons.append(f"certified_artifact_bytes_mismatch:{rel}")
+        # Verify bundle manifest & every bundle member when present
+        rb_sum = urep.get("readonly_notes_bundle_summary")
+        if expected_mode == "agent" or isinstance(rb_sum, dict) or "readonly_notes_bundle/BUNDLE_MANIFEST.json" in cert_map:
+            exp_msha = rb_sum.get("manifest_sha256") if isinstance(rb_sum, dict) else None
+            reasons.extend(_verify_bundle_manifest_bytes(pdir / "readonly_notes_bundle", expected_manifest_sha256=exp_msha))
+
+    # Reject any symlink directly inside payload_dir (and root dir)
+    for child in pdir.iterdir():
+        if child.is_symlink():
+            reasons.append(f"symlink_in_candidate:{child.name}")
+    if pdir != cdir:
+        for child in cdir.iterdir():
+            if child.is_symlink():
+                reasons.append(f"symlink_in_candidate:{child.name}")
+
+    # Group 3: launch_cfg_digest, prior_sources_digest, semantic_ruler_id, source_judge_digest, save_assets policy
+    if expected_launch_digest is not None:
+        if urep.get("launch_cfg_digest") != expected_launch_digest:
+            reasons.append("launch_cfg_digest_mismatch")
+    if expected_prior_sources_digest is not None:
+        if urep.get("prior_sources_digest") != expected_prior_sources_digest:
+            reasons.append("prior_sources_digest_mismatch")
+    if expected_ruler_id is not None:
+        if urep.get("semantic_ruler_id") != expected_ruler_id:
+            reasons.append("semantic_ruler_id_mismatch")
+    if expected_judge_digest is not None:
+        if urep.get("source_judge_digest") != expected_judge_digest:
+            reasons.append("source_judge_digest_mismatch")
+    if expected_save_assets is not None:
+        actual_save_assets = bool(urep.get("save_assets_enabled"))
+        if bool(expected_save_assets):
+            # Launch authorized assets; once assets are revoked at root PUBLISH_STATE.json,
+            # both an immutable pre-revocation generation (save_assets_enabled=True, gated at root)
+            # and a post-revocation projected generation (save_assets_enabled=False) are valid.
+            if not actual_save_assets and not pub_state.get("assets_revoked"):
+                reasons.append("save_assets_policy_mismatch")
+        else:
+            if actual_save_assets:
+                reasons.append("save_assets_policy_mismatch")
+
+    # Separate receipt freshness check (not stuffed into static config identity)
+    if expected_external_receipt_digest is not None:
+        rec_dig = urep.get("settlement_receipt_digest") or urep.get("external_receipt_digest")
+        if rec_dig != expected_external_receipt_digest:
+            receipt_stale = True
+            reasons.append("external_receipt_digest_stale")
+
+    gen_id = urep.get("generation_id") if isinstance(urep.get("generation_id"), str) else None
+    if expected_generation_id is not None and gen_id != expected_generation_id:
+        reasons.append("generation_id_mismatch")
+    return {
+        "ok": len(reasons) == 0,
+        "reasons": reasons,
+        "u_report": urep,
+        "generation_id": gen_id,
+        "publish_state": pub_state,
+        "receipt_stale": receipt_stale,
+    }
+
+
+def _copy_whitelisted_artifacts_to_staging(
+    src_dir: Path,
+    staging_dir: Path,
+    *,
+    u_report: dict[str, Any],
+    allow_assets: bool,
+    extra_u_report_fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Copy ONLY whitelisted, certified artifacts (0700/0600, zero symlinks) from `src_dir` to `staging_dir`.
+
+    When assets projection alters `REUSABLE_ASSETS_MANIFEST.json`, recomputes `certified_artifacts`,
+    `artifact_manifest_digest`, and `generation_id` over actual staged bytes while preserving
+    `source_generation_id` and `source_artifact_manifest_digest` (NEW-P1-5).
+    """
+    cert_map = u_report.get("certified_artifacts") or {}
+    for rel in sorted(cert_map.keys()):
+        if rel == "readonly_notes_bundle/BUNDLE_MANIFEST.json":
+            src_bundle = src_dir / "readonly_notes_bundle"
+            dst_bundle = staging_dir / "readonly_notes_bundle"
+            ensure_private_dir(dst_bundle, confined_root=staging_dir)
+            man_doc = read_json_object(src_bundle / "BUNDLE_MANIFEST.json")
+            files_map = man_doc.get("files") if isinstance(man_doc.get("files"), dict) else {}
+            for brel in sorted(files_map.keys()):
+                sf = src_bundle / brel
+                df = dst_bundle / brel
+                ensure_private_dir(df.parent, confined_root=staging_dir)
+                shutil.copyfile(sf, df)
+                os.chmod(df, 0o600)
+            shutil.copyfile(src_bundle / "BUNDLE_MANIFEST.json", dst_bundle / "BUNDLE_MANIFEST.json")
+            os.chmod(dst_bundle / "BUNDLE_MANIFEST.json", 0o600)
+            continue
+        if rel not in WHITELISTED_PROJECTABLE_FILES:
+            continue
+        sf = src_dir / rel
+        if not sf.is_file() or sf.is_symlink():
+            raise ValueError(f"Missing certified source file during projection: {rel}")
+        df = staging_dir / rel
+        if rel == "REUSABLE_ASSETS_MANIFEST.json" and not allow_assets:
+            orig_man = read_json_object(sf)
+            disabled_man = {
+                **orig_man,
+                "save_assets_enabled": False,
+                "selectable_for_next_run": False,
+                "disabled_reason": orig_man.get("disabled_reason") or "assets_not_authorized_or_revoked",
+                "asset_count": 0,
+                "assets": [],
+            }
+            atomic_write_json(df, disabled_man, mode=0o600, confined_root=staging_dir)
+        else:
+            shutil.copyfile(sf, df)
+            os.chmod(df, 0o600)
+
+    out_report = dict(u_report)
+    if not allow_assets:
+        out_report["save_assets_enabled"] = False
+        out_report["selectable_for_next_run"] = False
+    if extra_u_report_fields:
+        out_report.update(extra_u_report_fields)
+
+    # Recompute certified_artifacts / artifact_manifest_digest / generation_id over actual staged whitelisted files!
+    staged_artifacts_list = list(out_report.get("artifacts_written") or [])
+    if not staged_artifacts_list:
+        staged_artifacts_list = [
+            "readonly_notes_bundle" if k == "readonly_notes_bundle/BUNDLE_MANIFEST.json" else k
+            for k in sorted(cert_map.keys())
+        ]
+    new_cert_map, new_cert_digest = _compute_certified_artifacts_manifest(
+        staging_dir,
+        artifacts_written=staged_artifacts_list,
+    )
+    orig_cert_digest = u_report.get("artifact_manifest_digest")
+    if new_cert_map and new_cert_digest != orig_cert_digest:
+        out_report.setdefault("source_generation_id", u_report.get("generation_id"))
+        out_report.setdefault("source_artifact_manifest_digest", orig_cert_digest)
+        if not allow_assets:
+            out_report["assets_projected_disabled"] = True
+        out_report["certified_artifacts"] = new_cert_map
+        out_report["artifact_manifest_digest"] = new_cert_digest
+        out_report["generation_id"] = f"{out_report.get('attempt_id') or 'legacy'}-{new_cert_digest[:16]}"
+
+    atomic_write_json(staging_dir / "U_REPORT.json", out_report, mode=0o600, confined_root=staging_dir)
+    return out_report
+
+
+def _stage_and_swap_whitelisted_locked(
+    src: Path,
+    dst: Path,
+    *,
+    run_id: str,
+    expected_lane: str,
+    u_report: dict[str, Any],
+    allow_assets: bool,
+    dst_chmod_parent: bool = False,
+    dst_confined_root: Path | None = None,
+    extra_u_report_fields: dict[str, Any] | None = None,
+    extra_stage_writer: Callable[[Path, dict[str, Any], bool], None] | None = None,
+    post_swap_locked_hook: Callable[[dict[str, Any], bool], None] | None = None,
+) -> tuple[dict[str, Any], Path]:
+    """Stage whitelisted artifacts from `src` and commit as immutable `dst/generations/<generation_id>/` + atomic `CURRENT.json`."""
+    src_gen = resolve_u_local_generation(src, allow_legacy_flat=True)
+    if not src_gen["ok"] or src_gen["payload_dir"] is None:
+        raise ValueError(f"Unresolvable source generation in {src}: {src_gen.get('error_code')}")
+    src_payload = Path(src_gen["payload_dir"])
+    staging_dir = dst.parent / f".staging_proj_{dst.name}_{os.getpid()}_{secrets.token_hex(4)}"
+    ensure_private_dir(staging_dir, confined_root=dst_confined_root)
+    try:
+        out_urep = _copy_whitelisted_artifacts_to_staging(
+            src_payload,
+            staging_dir,
+            u_report=u_report,
+            allow_assets=allow_assets,
+            extra_u_report_fields=extra_u_report_fields,
+        )
+        if extra_stage_writer is not None:
+            extra_stage_writer(staging_dir, out_urep, allow_assets)
+        gen_id = str(out_urep.get("generation_id") or "").strip()
+        if not gen_id:
+            cd = str(out_urep.get("artifact_manifest_digest") or secrets.token_hex(8))
+            gen_id = f"{out_urep.get('attempt_id') or 'legacy'}-{cd[:16]}"
+            out_urep["generation_id"] = gen_id
+            atomic_write_json(staging_dir / "U_REPORT.json", out_urep, mode=0o600, confined_root=staging_dir)
+        committed_gen_dir = commit_u_local_generation(
+            staging_dir,
+            dst,
+            run_id=run_id,
+            lane=expected_lane,
+            generation_id=gen_id,
+            u_report=out_urep,
+            confined_root=dst_confined_root,
+            already_locked=True,
+            chmod_parent=dst_chmod_parent,
+            check_revocation=False,
+        )
+        if post_swap_locked_hook is not None:
+            post_swap_locked_hook(out_urep, allow_assets)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+    return out_urep, committed_gen_dir
+
+
+def project_degraded_u_local_dir(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    run_id: str,
+    expected_lane: str,
+    u_report: dict[str, Any],
+    dst_chmod_parent: bool = False,
+    dst_confined_root: Path | None = None,
+    extra_u_report_fields: dict[str, Any] | None = None,
+    extra_stage_writer: Callable[[Path, dict[str, Any], bool], None] | None = None,
+    post_swap_locked_hook: Callable[[dict[str, Any], bool], None] | None = None,
+) -> dict[str, Any]:
+    """Project a non-authorized host-only degraded candidate under `src(LOCK_SH) -> dst(LOCK_EX)` with revocation guards."""
+    src = Path(src_dir)
+    dst = Path(dst_dir)
+    if paths_overlap(src, dst):
+        return {"ok": False, "error_code": "projection_src_dst_overlap", "revoked": False}
+    with shared_file_lock(publish_lock_path(src), chmod_parent=False):
+        with file_lock(publish_lock_path(dst), confined_root=dst_confined_root, chmod_parent=dst_chmod_parent):
+            src_ps = read_publish_state(src)
+            dst_ps = read_publish_state(dst)
+            for ps in (src_ps, dst_ps):
+                blk = publish_state_block_reason(ps, check_tree_revoked=True, check_pending_cancelled=True)
+                if blk is not None:
+                    return {
+                        "ok": False,
+                        "error_code": "revoked" if blk in ("revoked", "tree_revoked") else blk,
+                        "revoked": blk in ("invalid_publish_state_file", "revoked", "tree_revoked"),
+                    }
+            out_urep, gen_dir = _stage_and_swap_whitelisted_locked(
+                src,
+                dst,
+                run_id=run_id,
+                expected_lane=expected_lane,
+                u_report=u_report,
+                allow_assets=False,
+                dst_chmod_parent=dst_chmod_parent,
+                dst_confined_root=dst_confined_root,
+                extra_u_report_fields=extra_u_report_fields,
+                extra_stage_writer=extra_stage_writer,
+                post_swap_locked_hook=post_swap_locked_hook,
+            )
+            return {
+                "ok": True,
+                "error_code": None,
+                "revoked": False,
+                "generation_id": out_urep.get("generation_id"),
+                "generation_dir": str(gen_dir),
+                "u_report": out_urep,
+            }
+
+
+def project_certified_u_local_dir(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    run_id: str,
+    state_root: Path,
+    expected_lane: str,
+    expected_task: str | None = None,
+    expected_mode: str = "agent",
+    launch_context: dict[str, Any] | None = None,
+    exit_fact: dict[str, Any] | None = None,
+    expected_prior_sources_digest: str | None = None,
+    expected_external_receipt_digest: str | None = None,
+    expected_ruler_id: str | None = None,
+    expected_judge_digest: str | None = None,
+    expected_save_assets: bool | None = None,
+    expected_generation_id: str | None = None,
+    allow_assets_config: bool = False,
+    block_on_pending_cancelled: bool = False,
+    dst_chmod_parent: bool = False,
+    dst_confined_root: Path | None = None,
+    extra_u_report_fields: dict[str, Any] | None = None,
+    extra_stage_writer: Callable[[Path, dict[str, Any], bool], None] | None = None,
+    post_swap_locked_hook: Callable[[dict[str, Any], bool, dict[str, Any], dict[str, Any]], None] | None = None,
+    extra_revocation_sources: Iterable[Path] = (),
+    require_v2: bool = True,
+    require_exit_fact: bool = False,
+) -> dict[str, Any]:
+    """Atomically commit a certified U-Local generation into `dst/generations/<generation_id>/` + `dst/CURRENT.json`.
+
+    - Acquires `src(LOCK_SH) -> dst(LOCK_EX)` and re-verifies identity, generation_id, actual bytes, and single revocation authority.
+    - Never performs bare whole-dir copytree, destination revocation back-copying, or cross-directory revocation syncing.
+    - Leaves `<dst>/PUBLISH_STATE.json` and prior `generations/<old_id>/` intact and immutable.
+    """
+    src = Path(src_dir)
+    dst = Path(dst_dir)
+
+    if paths_overlap(src, dst):
+        return {"ok": False, "error_code": "projection_src_dst_overlap", "generation_id": None}
+
+    with shared_file_lock(publish_lock_path(src), chmod_parent=False):
+        with file_lock(publish_lock_path(dst), confined_root=dst_confined_root, chmod_parent=dst_chmod_parent):
+            src_pub_state = read_publish_state(src)
+            dst_pub_state = read_publish_state(dst)
+
+            extra_rev = {
+                "invalid_state_file": False,
+                "pending_cancelled": False,
+                "revoked": False,
+                "tree_revoked": False,
+                "assets_revoked": False,
+            }
+            for es in extra_revocation_sources:
+                esp = Path(es)
+                if esp.is_dir() and not esp.is_symlink() and not paths_overlap(esp, dst):
+                    eps = read_publish_state(esp)
+                    for k in extra_rev:
+                        if eps.get(k):
+                            extra_rev[k] = True
+
+            if src_pub_state.get("invalid_state_file") or dst_pub_state.get("invalid_state_file") or extra_rev["invalid_state_file"]:
+                return {"ok": False, "error_code": "invalid_publish_state_file", "revoked": True, "generation_id": None}
+
+            if block_on_pending_cancelled and (
+                src_pub_state.get("pending_cancelled") or dst_pub_state.get("pending_cancelled") or extra_rev["pending_cancelled"]
+            ):
+                return {"ok": False, "error_code": "publish_pending_cancelled", "revoked": False, "generation_id": None}
+
+            if src_pub_state.get("revoked") or src_pub_state.get("tree_revoked") or extra_rev["revoked"] or extra_rev["tree_revoked"]:
+                return {"ok": False, "error_code": "source_revoked", "revoked": True, "generation_id": None}
+
+            if dst_pub_state.get("revoked") or dst_pub_state.get("tree_revoked"):
+                return {"ok": False, "error_code": "destination_revoked", "revoked": True, "generation_id": None}
+
+            cert = verify_u_local_candidate_certification(
+                src,
+                run_id=run_id,
+                state_root=state_root,
+                expected_lane=expected_lane,
+                expected_task=expected_task,
+                expected_mode=expected_mode,
+                launch_context=launch_context,
+                exit_fact=exit_fact,
+                expected_prior_sources_digest=expected_prior_sources_digest,
+                expected_external_receipt_digest=expected_external_receipt_digest,
+                expected_ruler_id=expected_ruler_id,
+                expected_judge_digest=expected_judge_digest,
+                expected_save_assets=expected_save_assets,
+                expected_generation_id=expected_generation_id,
+                require_v2=require_v2,
+                require_exit_fact=require_exit_fact,
+                check_tree_revoked=True,
+                check_pending_cancelled=block_on_pending_cancelled,
+            )
+            if not cert["ok"] or not isinstance(cert.get("u_report"), dict):
+                return {
+                    "ok": False,
+                    "error_code": f"certification_failed:{','.join(cert['reasons'][:4])}",
+                    "reasons": cert["reasons"],
+                    "revoked": False,
+                    "generation_id": cert.get("generation_id"),
+                }
+
+            urep = cert["u_report"]
+            any_assets_revoked = bool(
+                src_pub_state.get("assets_revoked")
+                or dst_pub_state.get("assets_revoked")
+                or extra_rev["assets_revoked"]
+            )
+            eff_allow_assets = bool(
+                allow_assets_config
+                and urep.get("save_assets_enabled") is True
+                and urep.get("selectable_for_next_run") is True
+                and not any_assets_revoked
+                and not src_pub_state.get("revoked")
+                and not dst_pub_state.get("revoked")
+            )
+
+            out_urep, committed_gen_dir = _stage_and_swap_whitelisted_locked(
+                src,
+                dst,
+                run_id=run_id,
+                expected_lane=expected_lane,
+                u_report=urep,
+                allow_assets=eff_allow_assets,
+                dst_chmod_parent=dst_chmod_parent,
+                dst_confined_root=dst_confined_root,
+                extra_u_report_fields=extra_u_report_fields,
+                extra_stage_writer=extra_stage_writer,
+                post_swap_locked_hook=(
+                    (lambda ou, ea: post_swap_locked_hook(ou, ea, src_pub_state, dst_pub_state))
+                    if post_swap_locked_hook is not None
+                    else None
+                ),
+            )
+
+            return {
+                "ok": True,
+                "error_code": None,
+                "revoked": False,
+                "generation_id": out_urep.get("generation_id") or cert["generation_id"],
+                "generation_dir": str(committed_gen_dir),
+                "source_generation_id": out_urep.get("source_generation_id"),
+                "allow_assets": eff_allow_assets,
+                "u_report": out_urep,
+            }
+
+
+def _build_publish_meta(
+    *,
+    run_id: str,
+    attempt_id: str,
+    generation_id: str | None,
+    launch_cfg_digest: str,
+    launch_context: dict[str, Any],
+    run_doc: dict[str, Any],
+    judge_doc: dict[str, Any],
+    task: str,
+    publish_authorized: bool,
+    save_assets: bool,
+    tree_next_present: bool,
+) -> dict[str, Any]:
+    k_meta = judge_doc.get("kaggle") if isinstance(judge_doc.get("kaggle"), dict) else {}
+    d_meta = extract_darvin_judge_config(judge_doc) if task == "darvin" else {}
+    return {
+        "schema": "u-local-publish-meta-v1",
+        "run_id": run_id,
+        "attempt_id": attempt_id,
+        "generation_id": generation_id,
+        "launch_cfg_digest": launch_cfg_digest,
+        "line": str(launch_context["line"]),
+        "target_id": launch_context["target_id"],
+        "target_slug": launch_context["target_slug"],
+        "competition": launch_context["target_slug"],
+        "sealed": True,
+        "phase": str(run_doc.get("phase") or "sealed"),
+        "writer_exited_at": run_doc.get("writer_exited_at"),
+        "publish_authorized": publish_authorized,
+        "save_assets": save_assets,
+        "metric": k_meta.get("metric") or d_meta.get("metric"),
+        "competition_type": k_meta.get("type"),
+        "round_id": k_meta.get("round_id"),
+        "fixed_split": k_meta.get("fixed_split"),
+        "tree_next_present": tree_next_present,
+        "published_at": round(time.time(), 3),
+    }
+
+
+def _atomic_copy_private_file(src: Path, dst: Path) -> None:
+    tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    try:
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _make_publish_result(
+    *,
+    ok: bool,
+    status: str,
+    attempt_id: str | None = None,
+    generation_id: str | None = None,
+    publish_pending: bool = False,
+    u_local_dir: str | None = None,
+    dev_brief_next_path: str | None = None,
+    published_brief_path: str | None = None,
+    tree_next_path: str | None = None,
+    handoff_path: str | None = None,
+    publish_authorized: bool = False,
+    tree_apply_status: str = "skipped",
+    save_assets: bool = False,
+    assets_status: str = "skipped",
+    preserved_existing_generation: bool = False,
+    revoked: bool = False,
+    error_code: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "ok": ok,
+        "status": status,
+        "publish_pending": publish_pending,
+        "attempt_id": attempt_id,
+        "generation_id": generation_id,
+        "u_local_dir": u_local_dir,
+        "dev_brief_next_path": dev_brief_next_path,
+        "published_brief_path": published_brief_path,
+        "tree_next_path": tree_next_path,
+        "handoff_path": handoff_path,
+        "publish_authorized": publish_authorized,
+        "tree_apply_status": tree_apply_status,
+        "save_assets": save_assets,
+        "assets_status": assets_status,
+        "preserved_existing_generation": preserved_existing_generation,
+        "revoked": revoked,
+        "error_code": error_code,
+    }
+    doc.update(extra)
+    return doc
+
+
+def publish_candidate_to_run_dir(
+    candidate_dir: Path,
+    *,
+    run_dir: Path,
+    handoff_dir: Path,
+    state_root: Path,
+    launch_context: dict[str, Any],
+    exit_fact: dict[str, Any],
+    allowed_prior_roots: Iterable[Path] | None = None,
+    expected_generation_id: str | None = None,
+    deny_list_path: Path | None = None,
+    deny_list: LaneDenyList | None = None,
+) -> dict[str, Any]:
+    """Authorized hook-only publisher: projects candidate -> `run_dir/u-local`, `DEV_BRIEF_NEXT.md`, and handoff.
+
+    - NEVER called by Housekeeper.
+    - Recomputes ordered `prior_sources_digest` via the exact same helper as `ensure_shared_u_local_candidate`,
+      checks `generation_id`, and rejects drifted/revoked prior sources as `needs_regeneration` (NEW-P0-4).
+    - NEVER clears or overwrites an existing verified `run_dir/u-local` generation on failure or degradation.
+    - Preserves `run_dir/u-local/REVOCATION_LEDGER.jsonl` and `PUBLISH_STATE.json`.
+    - Checks `pending_cancelled` / `revoked` / `tree_revoked` / `assets_revoked` inside locks.
+    """
+    cdir = Path(candidate_dir)
+    rdir = Path(run_dir)
+    hdir = Path(handoff_dir)
+    pub_dir = rdir / "u-local"
+    pub_brief = rdir / "DEV_BRIEF_NEXT.md"
+
+    def _fail(
+        code: str,
+        *,
+        publish_pending: bool = False,
+        revoked: bool = False,
+        preserved: bool = False,
+        needs_regeneration: bool = False,
+        gen_id: str | None = None,
+    ) -> dict[str, Any]:
+        return _make_publish_result(
+            ok=False,
+            status="needs_regeneration" if needs_regeneration else ("revoked" if revoked else "failed"),
+            attempt_id=launch_context.get("attempt_id") if isinstance(launch_context, dict) else None,
+            generation_id=gen_id,
+            publish_pending=publish_pending,
+            tree_apply_status="revoked" if revoked else "skipped",
+            assets_status="revoked" if revoked else "skipped",
+            preserved_existing_generation=preserved,
+            revoked=revoked,
+            error_code=code,
+            needs_regeneration=needs_regeneration,
+        )
+
+    lc_ok, lc_err, lc_digest = validate_launch_context(
+        launch_context,
+        expected_run_dir=rdir,
+        require_authorized_status=True,
+    )
+    if not lc_ok or lc_digest is None:
+        return _fail(f"invalid_launch_context:{lc_err}")
+    if launch_context.get("auto_u_local") is not True:
+        return _fail("auto_u_local_disabled")
+
+    run_id = str(launch_context["run_id"])
+    attempt_id = str(launch_context["attempt_id"])
+    lane = str(launch_context["lane"])
+    task = str(launch_context["task"])
+    line = str(launch_context["line"])
+
+    state_dir = Path(state_root) / run_id
+    try:
+        run_doc = read_json_object(state_dir / "RUN.json")
+        judge_doc = read_json_object(state_dir / "JUDGE.json")
+    except Exception:
+        return _fail("missing_state_docs")
+
+    sealed_ok, sealed_err = verify_run_sealed_exit(state_dir, run_doc, judge_doc)
+    if not sealed_ok:
+        return _fail(f"unsealed:{sealed_err}")
+
+    ef_ok, ef_err = validate_exit_fact(
+        exit_fact,
+        expected_run_id=run_id,
+        expected_attempt_id=attempt_id,
+        expected_launch_cfg_digest=lc_digest,
+        expected_run_dir=rdir,
+        expected_writer_exited_at=run_doc.get("writer_exited_at"),
+    )
+    if not ef_ok:
+        return _fail(f"invalid_exit_fact:{ef_err}")
+
+    # Check candidate report (supports both generations_v1 and flat pre-publish staging dirs)
+    cand_gen = resolve_u_local_generation(cdir, allow_legacy_flat=True)
+    if not cand_gen["ok"] or cand_gen["payload_dir"] is None:
+        return _fail("candidate_u_report_missing", publish_pending=False)
+    cand_payload = Path(cand_gen["payload_dir"])
+    urep_p = cand_payload / "U_REPORT.json"
+    if urep_p.is_symlink() or not urep_p.is_file():
+        return _fail("candidate_u_report_missing", publish_pending=False)
+    try:
+        cand_rep = read_json_object(urep_p)
+    except Exception:
+        return _fail("candidate_u_report_invalid", publish_pending=False)
+
+    cand_status = str(cand_rep.get("status") or "")
+    cand_gen_id = cand_rep.get("generation_id") if isinstance(cand_rep.get("generation_id"), str) else None
+    allow_assets_cfg = is_v2_save_assets_authorized(launch_context, lane=lane, task=task)
+
+    # If candidate degraded and run_dir/u-local ALREADY has a valid verified generation, preserve it untouched!
+    if cand_status == "degraded":
+        with file_lock(publish_lock_path(pub_dir), chmod_parent=False):
+            existing_ok, existing_rep = _is_existing_dir_valid_verified_generation(
+                pub_dir,
+                run_id=run_id,
+                lane=lane,
+                task=task,
+            )
+            if existing_ok:
+                ex_gen = resolve_u_local_generation(pub_dir, allow_legacy_flat=True)
+                ex_pdir = Path(ex_gen["payload_dir"]) if (ex_gen["ok"] and ex_gen["payload_dir"] is not None) else pub_dir
+                ex_gen_id = (existing_rep or {}).get("generation_id") or ex_gen.get("generation_id") or cand_gen_id
+                return _make_publish_result(
+                    ok=True,
+                    status="preserved_existing_generation",
+                    attempt_id=attempt_id,
+                    generation_id=ex_gen_id,
+                    generation_dir=str(ex_pdir),
+                    u_local_dir=str(pub_dir),
+                    dev_brief_next_path=str(ex_pdir / "DEV_BRIEF_NEXT.md"),
+                    published_brief_path=str(ex_pdir / "DEV_BRIEF_NEXT.md"),
+                    tree_next_path=str(ex_pdir / "TREE_NEXT.md"),
+                    tree_apply_status="preserved_existing_verified_generation",
+                    assets_status="preserved_existing",
+                    preserved_existing_generation=True,
+                )
+
+        def _write_degraded_pub_meta(stage_d: Path, _urep: dict[str, Any], _eff_a: bool) -> None:
+            pub_meta = _build_publish_meta(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                generation_id=cand_gen_id,
+                launch_cfg_digest=lc_digest,
+                launch_context=launch_context,
+                run_doc=run_doc,
+                judge_doc=judge_doc,
+                task=task,
+                publish_authorized=False,
+                save_assets=False,
+                tree_next_present=(stage_d / "TREE_NEXT.md").is_file(),
+            )
+            atomic_write_json(stage_d / "PUBLISH_META.json", pub_meta, mode=0o600, confined_root=stage_d)
+
+        deg_proj = project_degraded_u_local_dir(
+            cdir,
+            pub_dir,
+            run_id=run_id,
+            expected_lane=lane,
+            u_report=cand_rep,
+            dst_chmod_parent=False,
+            dst_confined_root=rdir,
+            extra_stage_writer=_write_degraded_pub_meta,
+        )
+        if not deg_proj["ok"]:
+            return _fail(
+                str(deg_proj.get("error_code") or "degraded_projection_failed"),
+                revoked=bool(deg_proj.get("revoked")),
+                gen_id=cand_gen_id,
+            )
+        deg_gen_dir = Path(str(deg_proj.get("generation_dir") or pub_dir))
+        return _make_publish_result(
+            ok=True,
+            status="degraded_fallback_published",
+            attempt_id=attempt_id,
+            generation_id=deg_proj.get("generation_id") or cand_gen_id,
+            generation_dir=str(deg_gen_dir),
+            u_local_dir=str(pub_dir),
+            dev_brief_next_path=str(deg_gen_dir / "DEV_BRIEF_NEXT.md"),
+            published_brief_path=str(deg_gen_dir / "DEV_BRIEF_NEXT.md"),
+            tree_next_path=str(deg_gen_dir / "TREE_NEXT.md") if (deg_gen_dir / "TREE_NEXT.md").is_file() else None,
+            assets_status="disabled_by_policy",
+        )
+
+    # Normal certified v2 projection: candidate(LOCK_SH) -> run_dir/.u-local.publish.lock(LOCK_EX)
+    pub_auth_holder: dict[str, Any] = {"publish_authorized": False, "pub_meta": None}
+
+    def _write_publish_meta(stage_d: Path, urep: dict[str, Any], eff_assets: bool) -> None:
+        st_tn = stage_d / "TREE_NEXT.md"
+        tree_present = bool(st_tn.is_file() and not st_tn.is_symlink() and st_tn.stat().st_size > 0)
+        summary = urep.get("tech_memory_summary") or {}
+        agent_requested = summary.get("mode_requested") == "agent"
+        agent_gate = urep.get("agent_tree_verification") or {}
+        agent_verified = bool(
+            tree_present
+            and agent_requested
+            and summary.get("mode_effective") == "agent"
+            and agent_gate.get("ok") is True
+            and not agent_gate.get("body_stale_after_flip")
+        )
+        pub_auth = bool(
+            tree_present
+            and launch_context.get("update_tree_if_uncontested") is True
+            and launch_context.get("tree_writeback_reserved") is True
+            and (not agent_requested or agent_verified)
+        )
+        pub_meta = _build_publish_meta(
+            run_id=run_id,
+            attempt_id=attempt_id,
+            generation_id=urep.get("generation_id"),
+            launch_cfg_digest=lc_digest,
+            launch_context=launch_context,
+            run_doc=run_doc,
+            judge_doc=judge_doc,
+            task=task,
+            publish_authorized=pub_auth,
+            save_assets=eff_assets,
+            tree_next_present=tree_present,
+        )
+        pub_auth_holder["publish_authorized"] = pub_auth
+        pub_auth_holder["pub_meta"] = pub_meta
+        atomic_write_json(stage_d / "PUBLISH_META.json", pub_meta, mode=0o600, confined_root=stage_d)
+
+    # Compute expected external receipt digest, ruler, AND ordered prior_sources_digest (NEW-P0-4!)
+    ext_fp = compute_external_receipt_fingerprint(
+        state_dir,
+        run_doc,
+        judge_doc,
+        state_root=state_root,
+        lane=lane,
+    )
+    ruler_rep = backtrack_run_eval_rulers(run_id, state_root=state_root)
+    expected_ruler = ruler_rep.get("current_ruler_id")
+    _, exp_prior_digest = compute_expected_v2_prior_sources_digest(
+        run_id=run_id,
+        run_path=rdir,
+        state_root=state_root,
+        lane=lane,
+        task=task,
+        launch_context=launch_context,
+        expected_ruler_id=expected_ruler,
+        allowed_prior_roots=allowed_prior_roots,
+        fallback_root=cdir.parent,
+        deny_list_path=deny_list_path,
+        deny_list=deny_list,
+    )
+    proj = project_certified_u_local_dir(
+        cdir,
+        pub_dir,
+        run_id=run_id,
+        state_root=state_root,
+        expected_lane=lane,
+        expected_task=task,
+        expected_mode=str(launch_context["tech_memory_mode"]),
+        launch_context=launch_context,
+        exit_fact=exit_fact,
+        expected_prior_sources_digest=exp_prior_digest,
+        expected_external_receipt_digest=ext_fp["digest"],
+        expected_ruler_id=expected_ruler,
+        expected_judge_digest=ruler_rep.get("source_judge_digest"),
+        expected_save_assets=allow_assets_cfg,
+        expected_generation_id=expected_generation_id,
+        allow_assets_config=allow_assets_cfg,
+        block_on_pending_cancelled=True,
+        dst_chmod_parent=False,
+        dst_confined_root=rdir,
+        extra_stage_writer=_write_publish_meta,
+        require_v2=True,
+        require_exit_fact=True,
+    )
+    if not proj["ok"]:
+        is_rev = bool(proj.get("revoked"))
+        reasons = list(proj.get("reasons") or [])
+        drifted = "prior_sources_digest_mismatch" in reasons or "external_receipt_digest_stale" in reasons
+        gen_mismatch = "generation_id_mismatch" in reasons
+        if drifted:
+            return _fail(
+                "prior_sources_drifted_needs_regeneration"
+                if "prior_sources_digest_mismatch" in reasons
+                else "external_receipt_stale_needs_regeneration",
+                publish_pending=False,
+                revoked=False,
+                needs_regeneration=True,
+                gen_id=proj.get("generation_id") or cand_gen_id,
+            )
+        if gen_mismatch:
+            return _fail(
+                "generation_id_mismatch",
+                publish_pending=False,
+                revoked=False,
+                needs_regeneration=True,
+                gen_id=proj.get("generation_id") or cand_gen_id,
+            )
+        is_cancelled = str(proj.get("error_code") or "") in ("publish_pending_cancelled", "destination_pending_cancelled")
+        return _fail(
+            str(proj.get("error_code") or "projection_failed"),
+            publish_pending=(not is_rev and not is_cancelled and cand_status == "ok"),
+            revoked=is_rev,
+            gen_id=proj.get("generation_id") or cand_gen_id,
+        )
+
+    committed_gen_dir = Path(str(proj.get("generation_dir") or pub_dir))
+    committed_brief = committed_gen_dir / "DEV_BRIEF_NEXT.md"
+    tree_next = committed_gen_dir / "TREE_NEXT.md"
+    tree_next_path = str(tree_next) if (tree_next.is_file() and not tree_next.is_symlink() and tree_next.stat().st_size > 0) else None
+    handoff_path: str | None = None
+    tree_apply_status = "skipped"
+    pub_auth = bool(pub_auth_holder["publish_authorized"])
+    pub_meta = pub_auth_holder["pub_meta"] or {}
+    if pub_auth and tree_next_path is not None:
+        handoff = {
+            "schema": "scheme-a-tree-next-handoff-v1",
+            "run_id": run_id,
+            "attempt_id": attempt_id,
+            "generation_id": proj["generation_id"],
+            "launch_cfg_digest": lc_digest,
+            "line": line,
+            "target_id": launch_context["target_id"],
+            "target_slug": launch_context["target_slug"],
+            "sealed": True,
+            "metric": pub_meta.get("metric"),
+            "competition_type": pub_meta.get("competition_type"),
+            "round_id": pub_meta.get("round_id"),
+            "legacy_tree_path": launch_context.get("frozen_tree_path"),
+            "tree_next_path": tree_next_path,
+            "tree_next_sha256": sha256_file(tree_next),
+            "t0_promotion_path": str(committed_gen_dir / "T0_PROMOTION.json") if (committed_gen_dir / "T0_PROMOTION.json").is_file() else None,
+            "u_report_path": str(committed_gen_dir / "U_REPORT.json"),
+            "note": "Scheme A preserves legacy TREE.md read-only and stages verified TREE_NEXT.md for next warm start.",
+            "recorded_at": round(time.time(), 3),
+        }
+        hp = hdir / "tree_next_handoff.json"
+        atomic_write_json(hp, handoff, mode=0o600, confined_root=hdir)
+        handoff_path = str(hp)
+        tree_apply_status = "tree_next_staged_readonly"
+
+    eff_assets = bool(proj.get("allow_assets"))
+    if not allow_assets_cfg:
+        assets_status = "disabled_by_policy"
+    elif not eff_assets:
+        assets_status = "revoked"
+    else:
+        assets_status = "indexed" if (committed_gen_dir / "REUSABLE_ASSETS_MANIFEST.json").is_file() else "none"
+
+    return _make_publish_result(
+        ok=True,
+        status="published",
+        attempt_id=attempt_id,
+        generation_id=proj["generation_id"],
+        generation_dir=str(committed_gen_dir),
+        u_local_dir=str(pub_dir),
+        dev_brief_next_path=str(committed_brief),
+        published_brief_path=str(committed_brief),
+        tree_next_path=tree_next_path,
+        handoff_path=handoff_path,
+        publish_authorized=pub_auth,
+        tree_apply_status=tree_apply_status,
+        save_assets=eff_assets,
+        assets_status=assets_status,
+    )
+
+
+def ensure_shared_u_local_candidate(
+    *,
+    run_id: str,
+    candidate_dir: Path,
+    gen_lock_path: Path,
+    state_root: Path,
+    launch_context: dict[str, Any],
+    exit_fact: dict[str, Any] | None = None,
+    blocking_timeout_sec: float | None = None,
+    total_budget_sec: float | None = None,
+    non_blocking: bool = False,
+    agent_timeout_sec: float = AGENT_TIMEOUT_SEC,
+    allowed_prior_roots: Iterable[Path] | None = None,
+    darvin_online_receipt_path: Path | None = None,
+    deny_list_path: Path | None = None,
+    deny_list: LaneDenyList | None = None,
+    publish_run_dir: Path | None = None,
+    publish_handoff_dir: Path | None = None,
+    reproject_from_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Single-generation shared-candidate coordinator for BOTH post-run hook and auto-housekeeper (v2 §2.2-§2.8).
+
+    - Requires verified `exit_fact` with `generation_protocol == "shared_v2"` (NEW-P0-1 / NEW-P1-4).
+    - Acquires stable per-run `gen_lock_path` (bounded wait sharing full outer budget minus publish reserve for hook;
+      non-blocking `LOCK_EX|LOCK_NB` for housekeeper, NEW-P1-1).
+    - Re-verifies sealing, launch/exit auth, revocations, and existing certified candidates inside lock.
+    - When a candidate/run generation passes static certification and ONLY the external receipt changed,
+      reprojects zero-model from it instead of re-invoking the model (NEW-P1-6).
+    - Releases `gen_lock_path` BEFORE publishing to `publish_run_dir` (hook only; housekeeper never passes it).
+    """
+    t_entry = time.monotonic()
+    outer_deadline = (t_entry + float(total_budget_sec)) if total_budget_sec is not None else None
+
+    cdir = Path(candidate_dir)
+    glock = Path(gen_lock_path)
+    state_root = Path(state_root)
+    state_dir = state_root / run_id
+
+    _REVOKED_BLOCK_REASONS = frozenset(
+        {
+            "publication_revoked",
+            "revoked",
+            "tree_revoked",
+            "invalid_publish_state_file",
+            "destination_revoked",
+            "destination_invalid_publish_state",
+        }
+    )
+
+    def _blocked_out(reason: str, *, busy: bool = False) -> dict[str, Any]:
+        is_rev = reason in _REVOKED_BLOCK_REASONS
+        doc: dict[str, Any] = {
+            "schema": U_LOCAL_SCHEMA_VERSION,
+            "u_local_contract_version": U_LOCAL_CONTRACT_VERSION,
+            "status": "skipped_in_progress" if busy else "blocked",
+            "run_id": run_id,
+            "attempt_id": launch_context.get("attempt_id") if isinstance(launch_context, dict) else None,
+            "blocked_reason": reason,
+            "reused_candidate": False,
+            "lock_busy": busy,
+            "publish_pending": bool(busy),
+            "revoked": is_rev,
+            "artifacts_written": [],
+        }
+        if publish_run_dir is not None:
+            doc["publish_result"] = _make_publish_result(
+                ok=False,
+                status="busy_timeout" if busy else ("revoked" if is_rev else "blocked"),
+                attempt_id=launch_context.get("attempt_id") if isinstance(launch_context, dict) else None,
+                publish_pending=bool(busy),
+                revoked=is_rev,
+                tree_apply_status="revoked" if is_rev else "skipped",
+                assets_status="revoked" if is_rev else "skipped",
+                error_code="gen_lock_busy_timeout" if busy else reason,
+            )
+        return doc
+
+    try:
+        run_doc = read_json_object(state_dir / "RUN.json")
+        judge_doc = read_json_object(state_dir / "JUDGE.json")
+    except Exception:
+        return _blocked_out("missing_or_invalid_state_docs")
+
+    run_path = Path(str(run_doc.get("run_path") or ""))
+    lane = infer_lane(run_id, judge_doc, run_doc)
+    task = str(judge_doc.get("task") or "")
+
+    lc_ok, lc_err, lc_digest = validate_launch_context(
+        launch_context,
+        expected_run_id=run_id,
+        expected_lane=lane,
+        expected_task=task,
+        expected_run_dir=run_path if str(run_path) else None,
+        require_authorized_status=True,
+    )
+    if not lc_ok or lc_digest is None:
+        return _blocked_out(f"invalid_launch_context:{lc_err}")
+    if launch_context.get("auto_u_local") is not True:
+        return _blocked_out("auto_u_local_disabled")
+
+    attempt_id = str(launch_context["attempt_id"])
+    # NEW-P0-1 / NEW-P1-4: Mandatory verified exit_fact with generation_protocol == "shared_v2" BEFORE locking!
+    if exit_fact is None:
+        return _blocked_out("missing_exit_fact")
+    ef_pre_ok, ef_pre_err = validate_exit_fact(
+        exit_fact,
+        expected_run_id=run_id,
+        expected_attempt_id=attempt_id,
+        expected_launch_cfg_digest=lc_digest,
+        expected_run_dir=run_path if str(run_path) else None,
+        expected_writer_exited_at=run_doc.get("writer_exited_at"),
+        allowed_protocols=frozenset({"shared_v2"}),
+    )
+    if not ef_pre_ok:
+        return _blocked_out(f"invalid_exit_fact:{ef_pre_err}")
+
+    tech_mode = str(launch_context["tech_memory_mode"])
+    explicit_prior = bool(launch_context["explicit_prior_mode"])
+    prior_dirs = [Path(p) for p in launch_context["prior_u_local_dirs"]]
+    prior_sources = launch_context.get("prior_sources")
+    frozen_tree = Path(launch_context["frozen_tree_path"]) if launch_context.get("frozen_tree_path") else None
+    frozen_man = (
+        Path(launch_context["frozen_memory_manifest_path"])
+        if launch_context.get("frozen_memory_manifest_path")
+        else None
+    )
+    eff_save_assets = is_v2_save_assets_authorized(launch_context, lane=lane, task=task)
+
+    # Check shared candidate directory is not overlapping run_path/state_dir and parent is writable
+    if paths_overlap(cdir, run_path) or paths_overlap(cdir, state_dir):
+        return _blocked_out("candidate_dir_overlaps_forbidden_path")
+    if glock.is_symlink() or cdir.is_symlink():
+        return _blocked_out("symlink_gen_lock_or_candidate")
+
+    # NEW-P1-1: Compute lock wait timeout sharing FULL outer budget minus publish reserve (no 60s cutoff!)
+    if non_blocking:
+        lock_wait = 0.0
+    elif blocking_timeout_sec is not None:
+        lock_wait = max(0.0, float(blocking_timeout_sec))
+        if outer_deadline is not None:
+            rem_for_lock = max(0.0, outer_deadline - time.monotonic() - U_LOCAL_PUBLISH_RESERVE_SEC)
+            lock_wait = min(lock_wait, rem_for_lock)
+    elif outer_deadline is not None:
+        lock_wait = max(0.0, outer_deadline - time.monotonic() - U_LOCAL_PUBLISH_RESERVE_SEC)
+    else:
+        lock_wait = 0.0
+
+    report_out: dict[str, Any] | None = None
+    reused = False
+    reused_from: str | None = None
+    certified_source_dir: Path = cdir
+    ephemeral_stage_dir: Path | None = None
+    eff_roots: tuple[Path, ...] = (
+        tuple(Path(r) for r in allowed_prior_roots)
+        if allowed_prior_roots is not None
+        else tuple({p.parent.parent for p in prior_dirs if p.parent.parent != p} or {cdir.parent})
+    )
+
+    try:
+        with bounded_file_lock(glock, timeout_sec=lock_wait, chmod_parent=False) as acquired:
+            if not acquired:
+                return _blocked_out("gen_lock_busy", busy=True)
+
+            # Double-check EVERYTHING inside gen_lock!
+            try:
+                run_doc = read_json_object(state_dir / "RUN.json")
+                judge_doc = read_json_object(state_dir / "JUDGE.json")
+            except Exception:
+                return _blocked_out("missing_or_invalid_state_docs")
+
+            sealed_ok, sealed_err = verify_run_sealed_exit(state_dir, run_doc, judge_doc)
+            if not sealed_ok:
+                return _blocked_out(f"unsealed_run_rejected:{sealed_err}")
+
+            ef_ok, ef_err = validate_exit_fact(
+                exit_fact,
+                expected_run_id=run_id,
+                expected_attempt_id=attempt_id,
+                expected_launch_cfg_digest=lc_digest,
+                expected_run_dir=run_path if str(run_path) else None,
+                expected_writer_exited_at=run_doc.get("writer_exited_at"),
+                allowed_protocols=frozenset({"shared_v2"}),
+            )
+            if not ef_ok:
+                return _blocked_out(f"invalid_exit_fact:{ef_err}")
+
+            # Check single revocation authority on run_dir/u-local (plus legacy candidate_dir if present) before generating!
+            run_u_dir = run_path / "u-local"
+            for ps_dir in (run_u_dir, cdir):
+                blk = publish_state_block_reason(
+                    read_publish_state(ps_dir),
+                    check_tree_revoked=True,
+                    check_pending_cancelled=True,
+                )
+                if blk is not None:
+                    return _blocked_out("publication_revoked" if blk in ("revoked", "tree_revoked") else blk)
+
+            ext_fp = compute_external_receipt_fingerprint(
+                state_dir,
+                run_doc,
+                judge_doc,
+                state_root=state_root,
+                lane=lane,
+            )
+            ruler_rep = backtrack_run_eval_rulers(run_id, state_root=state_root)
+            expected_ruler = ruler_rep.get("current_ruler_id")
+            expected_jdig = ruler_rep.get("source_judge_digest")
+
+            _, exp_prior_digest = compute_expected_v2_prior_sources_digest(
+                run_id=run_id,
+                run_path=run_path,
+                state_root=state_root,
+                lane=lane,
+                task=task,
+                launch_context=launch_context,
+                expected_ruler_id=expected_ruler,
+                allowed_prior_roots=eff_roots,
+                fallback_root=cdir.parent,
+                deny_list_path=deny_list_path,
+                deny_list=deny_list,
+            )
+
+            # Track statically-valid source whose ONLY mismatch is a newer external receipt (NEW-P1-6: 0-model resplice!)
+            stale_reproj_src: Path | None = Path(reproject_from_dir) if reproject_from_dir is not None else None
+
+            # Check authoritative run_dir/u-local first (single publication surface!); when publish_run_dir is None
+            # (standalone staging mode), also inspect candidate_dir. Never reverse-copy run -> candidate!
+            check_targets: tuple[tuple[str, Path], ...] = (
+                (("run_dir_u_local", run_u_dir),)
+                if publish_run_dir is not None
+                else (("shared_candidate", cdir), ("run_dir_u_local", run_u_dir))
+            )
+            for source_tag, check_dir in check_targets:
+                if report_out is not None or not check_dir.is_dir():
+                    continue
+                with shared_file_lock(publish_lock_path(check_dir), chmod_parent=False):
+                    gen_chk = resolve_u_local_generation(check_dir, allow_legacy_flat=True)
+                    if not gen_chk["ok"] or gen_chk["payload_dir"] is None:
+                        continue
+                    cert = verify_u_local_candidate_certification(
+                        check_dir,
+                        run_id=run_id,
+                        state_root=state_root,
+                        expected_lane=lane,
+                        expected_task=task,
+                        expected_mode=tech_mode,
+                        launch_context=launch_context,
+                        exit_fact=exit_fact,
+                        expected_prior_sources_digest=exp_prior_digest,
+                        expected_external_receipt_digest=ext_fp["digest"],
+                        expected_ruler_id=expected_ruler,
+                        expected_judge_digest=expected_jdig,
+                        expected_save_assets=eff_save_assets,
+                        require_v2=True,
+                        require_exit_fact=True,
+                        check_tree_revoked=True,
+                        check_pending_cancelled=True,
+                    )
+                if cert["ok"] and isinstance(cert.get("u_report"), dict):
+                    report_out = dict(cert["u_report"])
+                    reused = True
+                    reused_from = source_tag
+                    certified_source_dir = check_dir
+                elif cert.get("receipt_stale") and cert.get("reasons") == ["external_receipt_digest_stale"]:
+                    if stale_reproj_src is None:
+                        stale_reproj_src = check_dir
+
+            # 3) Otherwise generate ONCE (or zero-model resplice from stale_reproj_src!) into ephemeral pre-publish staging
+            # when publish_run_dir is set (no long-lived shared candidate cache left behind!), or into cdir for standalone mode.
+            if report_out is None:
+                if publish_run_dir is not None:
+                    stage_parent = Path(publish_handoff_dir) if publish_handoff_dir is not None else cdir.parent
+                    ensure_private_dir(stage_parent)
+                    ephemeral_stage_dir = stage_parent / f".staging_ulocal_{os.getpid()}_{secrets.token_hex(4)}"
+                    target_stage_dir = ephemeral_stage_dir
+                else:
+                    target_stage_dir = cdir
+                certified_source_dir = target_stage_dir
+
+                eff_agent_deadline: float | None = None
+                if outer_deadline is not None:
+                    rem_after_lock = outer_deadline - time.monotonic() - U_LOCAL_PUBLISH_RESERVE_SEC
+                    eff_agent_deadline = time.monotonic() + min(float(agent_timeout_sec), max(0.0, rem_after_lock))
+                report_out = run_u_local(
+                    run_id,
+                    output_dir=target_stage_dir,
+                    state_root=state_root,
+                    expected_lane=lane,
+                    darvin_online_receipt_path=darvin_online_receipt_path,
+                    tech_memory_mode=tech_mode,
+                    prior_u_local_dirs=prior_dirs,
+                    prior_sources=prior_sources,
+                    allowed_prior_roots=eff_roots,
+                    agent_timeout_sec=agent_timeout_sec,
+                    agent_deadline_monotonic=eff_agent_deadline,
+                    deny_list_path=deny_list_path,
+                    deny_list=deny_list,
+                    save_assets=eff_save_assets,
+                    explicit_prior_mode=explicit_prior,
+                    frozen_tree_path=frozen_tree,
+                    frozen_memory_manifest_path=frozen_man,
+                    attempt_id=attempt_id,
+                    launch_cfg_digest=lc_digest,
+                    reproject_from_dir=stale_reproj_src,
+                )
+                if stale_reproj_src is not None and report_out.get("settlement_reprojected") is True:
+                    reused = True
+                    reused_from = "stale_candidate_respliced"
+
+        # Released gen_lock BEFORE any run_dir publication!
+        result = dict(report_out)
+        result["reused_candidate"] = reused
+        if reused_from is not None:
+            result["reused_from"] = reused_from
+        result["candidate_dir"] = str(certified_source_dir)
+
+        if publish_run_dir is not None:
+            if reused_from == "run_dir_u_local" and paths_overlap(certified_source_dir, Path(publish_run_dir) / "u-local"):
+                pub_dir = Path(publish_run_dir) / "u-local"
+                pub_gen = resolve_u_local_generation(pub_dir, allow_legacy_flat=True)
+                pdir = Path(pub_gen["payload_dir"]) if (pub_gen["ok"] and pub_gen["payload_dir"] is not None) else pub_dir
+                result["publish_result"] = _make_publish_result(
+                    ok=True,
+                    status="already_published",
+                    attempt_id=attempt_id,
+                    generation_id=result.get("generation_id") or pub_gen.get("generation_id"),
+                    generation_dir=str(pdir),
+                    u_local_dir=str(pub_dir),
+                    dev_brief_next_path=str(pdir / "DEV_BRIEF_NEXT.md"),
+                    published_brief_path=str(pdir / "DEV_BRIEF_NEXT.md"),
+                    tree_next_path=str(pdir / "TREE_NEXT.md") if (pdir / "TREE_NEXT.md").is_file() else None,
+                    tree_apply_status="already_published",
+                    save_assets=bool(result.get("save_assets_enabled")),
+                    assets_status="indexed" if result.get("save_assets_enabled") else "disabled_by_policy",
+                    preserved_existing_generation=True,
+                )
+            elif result.get("status") in ("ok", "degraded"):
+                hdir = Path(publish_handoff_dir) if publish_handoff_dir is not None else cdir.parent
+                result["publish_result"] = publish_candidate_to_run_dir(
+                    certified_source_dir,
+                    run_dir=Path(publish_run_dir),
+                    handoff_dir=hdir,
+                    state_root=state_root,
+                    launch_context=launch_context,
+                    exit_fact=exit_fact,
+                    allowed_prior_roots=eff_roots,
+                    expected_generation_id=result.get("generation_id"),
+                    deny_list_path=deny_list_path,
+                    deny_list=deny_list,
+                )
+            else:
+                blk_reason = str(result.get("blocked_reason") or "candidate_blocked")
+                is_rev_blk = blk_reason in _REVOKED_BLOCK_REASONS
+                result["publish_result"] = {
+                    "ok": False,
+                    "status": "revoked" if is_rev_blk else "skipped",
+                    "publish_pending": False,
+                    "error_code": blk_reason,
+                    "publish_authorized": False,
+                    "revoked": is_rev_blk,
+                    "preserved_existing_generation": False,
+                }
+        return result
+    finally:
+        if ephemeral_stage_dir is not None and ephemeral_stage_dir.exists():
+            shutil.rmtree(ephemeral_stage_dir, ignore_errors=True)
+            publish_lock_path(ephemeral_stage_dir).unlink(missing_ok=True)

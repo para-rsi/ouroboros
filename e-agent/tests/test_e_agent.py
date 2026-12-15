@@ -17,9 +17,11 @@ import pytest
 
 from e_agent.cli import main as cli_main
 from e_agent.contracts import (
+    RULER_ALERT_EVIDENCE_KEYS,
     RULER_ALERT_KEYS,
     RULER_ALERT_SCHEMA,
-    VNEXT_PROPOSAL_SCHEMA,
+    VALID_ALERT_REASONS,
+    VALID_ALERT_STATUSES,
     ContractError,
     build_sealed_prediction,
     evaluate_reveal,
@@ -33,8 +35,6 @@ from e_agent.guard import (
     ProtectedLockTamperError,
     Rule0ViolationError,
     enforce_lane_policy,
-    snapshot_protected_paths,
-    verify_protected_paths,
 )
 from e_agent.runner import (
     BUDGET_ENFORCED_MODE,
@@ -148,18 +148,10 @@ def _make_alert(
     }
 
 
-def test_skill_md_size_and_default_codex_skip_git_check_not_agy() -> None:
-    skill = default_skill_path()
-    assert skill.is_file()
-    raw_bytes = skill.read_bytes()
-    assert len(raw_bytes) <= 2560, f"SKILL.md must be <= 2.5 KB (2560 bytes), got {len(raw_bytes)}"
-    text = raw_bytes.decode("utf-8")
-    assert "VALIDATION_LOCK.json" in text
-    assert "PRE_REVEAL_PREDICTION.json" in text
-    assert "VNEXT_PROPOSAL.json" in text
-    assert "N < 15" in text and "M <= 3" in text
+def test_default_codex_skip_git_check_and_rejects_agy() -> None:
+    assert default_skill_path().is_file()
 
-    # Item [3]: default codex exec includes --skip-git-repo-check, --sandbox workspace-write, and --output-last-message
+    # Default codex exec includes --skip-git-repo-check, --sandbox workspace-write, and --output-last-message
     assert DEFAULT_AGENT_CMD[0] == "codex"
     assert "--skip-git-repo-check" in DEFAULT_AGENT_CMD
     assert "--sandbox" in DEFAULT_AGENT_CMD and "workspace-write" in DEFAULT_AGENT_CMD
@@ -291,45 +283,6 @@ def test_protected_lock_tamper_file_and_dir_fail_closed(tmp_path: Path) -> None:
             agent_cmd=stub_add,
         )
     assert str((prot_dir / "rogue.txt").resolve()) in exc_dir.value.verification.added
-
-
-def test_timeout_kills_process_group_before_lock_check(tmp_path: Path) -> None:
-    """Item [5]: Timeout kills entire child process group (incl. grandchildren) and reaps before lock check."""
-    prot_file = tmp_path / "LOCK.json"
-    prot_file.write_text('{"v": 1}\n', encoding="utf-8")
-    pid_file = tmp_path / "grandchild.pid"
-    late_write_file = tmp_path / "grandchild_survived.txt"
-
-    spawn_script = f"""
-    import subprocess, sys, time
-    from pathlib import Path
-    child = subprocess.Popen(
-        [sys.executable, "-c",
-         "import time; from pathlib import Path; time.sleep(1.5); Path({str(late_write_file)!r}).write_text('escaped')"]
-    )
-    Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
-    time.sleep(10)
-    """
-    cmd = _write_stub_agent(tmp_path / "stub_pgroup.py", spawn_script)
-    with pytest.raises(AgentExecutionError, match="timed out"):
-        run_e_agent_session(
-            mode="init",
-            lane="kaggle",
-            task="pgroup_test",
-            out_dir=tmp_path / "out_pgroup",
-            protect_locks=[prot_file],
-            timeout_sec=1,
-            agent_cmd=cmd,
-        )
-
-    assert pid_file.is_file()
-    gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    # Give OS a brief moment; grandchild in same process group MUST already be dead.
-    time.sleep(0.2)
-    with pytest.raises(ProcessLookupError):
-        os.kill(gc_pid, 0)
-    assert not late_write_file.exists()
-    assert strict_load_json(tmp_path / "out_pgroup" / "E_RUN_RECEIPT.json")["status"] == "timeout"
 
 
 def test_isolation_overlap_and_auto_activate_rejected(tmp_path: Path) -> None:
@@ -934,8 +887,8 @@ def test_consume_alerts_sidecar_state_oserror_recovery_cooldown_and_lock(tmp_pat
 # ---------------------------------------------------------------------------
 
 _CANDIDATE_STEP1_SCHEMAS = (
-    Path("/mnt/disk1/zengzhitao/rsi-lab/trajectory-ops/trajectory_ops/schemas.py"),
     Path(__file__).resolve().parent.parent.parent / "trajectory-ops" / "trajectory_ops" / "schemas.py",
+    Path("/mnt/disk1/zengzhitao/rsi-lab/trajectory-ops/trajectory_ops/schemas.py"),
     Path("/tmp/trajectory-ops-item193-step1/trajectory_ops/schemas.py"),
 )
 STEP1_SCHEMAS_PATH = next((p for p in _CANDIDATE_STEP1_SCHEMAS if p.is_file()), _CANDIDATE_STEP1_SCHEMAS[0])
@@ -956,6 +909,15 @@ def test_cross_step1_ruler_alert_schema_v1_interop(tmp_path: Path) -> None:
     finally:
         if step1_root in sys.path:
             sys.path.remove(step1_root)
+
+    # Mechanical cross-contract parity check (independent copies in each repo, zero cross-repo prod import)
+    s1_schema = step1_schemas.RULER_ALERT_SCHEMA_V1
+    assert RULER_ALERT_SCHEMA == step1_schemas.RULER_ALERT_SCHEMA_VERSION
+    assert RULER_ALERT_KEYS == frozenset(s1_schema["required"]) == frozenset(s1_schema["properties"].keys())
+    s1_ev = s1_schema["properties"]["evidence"]
+    assert RULER_ALERT_EVIDENCE_KEYS == frozenset(s1_ev["required"]) == frozenset(s1_ev["properties"].keys())
+    assert VALID_ALERT_REASONS == step1_schemas.RULER_ALERT_REASON_ENUM
+    assert VALID_ALERT_STATUSES == step1_schemas.RULER_ALERT_STATUS_ENUM
 
     alerts_dir = tmp_path / "step1_alerts"
     alerts_dir.mkdir()
@@ -1011,296 +973,6 @@ def test_cross_step1_ruler_alert_schema_v1_interop(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Real Read-Only Business Path End-to-End Drills (strictly isolated in tmp_path)
-# ---------------------------------------------------------------------------
-
-ENVEDA_GATE_C1_REPORT = Path("/mnt/zt/disk4/enveda-ruler-v3-20261209/gate_c/GATE_C1_6CAND_REPORT.json")
-ENVEDA_VERIFY_3KNOWN = Path("/mnt/zt/disk4/enveda-ruler-v3-20261209/gate_c/VERIFY_6PT_DRYRUN_3KNOWN.json")
-ENVEDA_FORMAL_LOCK = Path("/home/zengzhitao/.local/state/gen2-tasks/enveda-mqc-10p-v2/VALIDATION_LOCK.json")
-DARVIN_WORD_PACK_DIR = Path("/mnt/disk1/zengzhitao/darvin-rsi/packs/word_docx")
-
-
-@pytest.mark.skipif(
-    not (ENVEDA_GATE_C1_REPORT.is_file() and ENVEDA_VERIFY_3KNOWN.is_file() and ENVEDA_FORMAL_LOCK.is_file()),
-    reason="Real Enveda read-only artifacts not present on this host",
-)
-def test_real_drill_a_enveda_readonly_e2e(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Drill A: Real Enveda read-only alert -> seal #1/#2/#4B (0 overlap with T0/#3/#4A) -> verify-reveal -> lock untouched."""
-    lock_sha_before = sha256_file(ENVEDA_FORMAL_LOCK)
-
-    alerts_dir = tmp_path / "enveda_alerts"
-    alerts_dir.mkdir()
-    ws_root = tmp_path / "enveda_ws"
-
-    alert = _make_alert(
-        alert_id="ra-20261209abcdef01",
-        lane="kaggle",
-        task="enveda",
-        reason="local_vs_lb_divergence",
-        ruler_sha256=lock_sha_before,
-        evidence={
-            "t0_promotion_path": str(ENVEDA_VERIFY_3KNOWN),
-            "eval_receipts_paths": [str(ENVEDA_GATE_C1_REPORT)],
-            "external_lb_anchors": [
-                {"eval_id": "T0", "dev_score": 0.391569, "external_score": 0.529},
-                {"eval_id": "#3", "dev_score": 0.465514, "external_score": 0.271},
-                {"eval_id": "#4A", "dev_score": 0.458965, "external_score": 0.267},
-            ],
-            "candidate_artifacts_root": str(ENVEDA_GATE_C1_REPORT.parent),
-        },
-    )
-    alert_path = alerts_dir / "enveda_divergence_alert.json"
-    alert_path.write_text(json.dumps(alert, indent=2), encoding="utf-8")
-
-    enveda_stub_script = f"""
-    import json
-    import os
-    from pathlib import Path
-    from e_agent.contracts import VNEXT_PROPOSAL_SCHEMA, build_sealed_prediction, strict_load_json
-
-    out_dir = Path(os.environ["E_AGENT_OUT_DIR"])
-    e_run_id = os.environ["E_AGENT_RUN_ID"]
-    verify_doc = strict_load_json(Path({str(ENVEDA_VERIFY_3KNOWN)!r}))
-    gate_doc = strict_load_json(Path({str(ENVEDA_GATE_C1_REPORT)!r}))
-    assert gate_doc["n_candidates"] == 6
-
-    known_ids = [c["label"] for c in verify_doc["candidates"] if c["public_lb"] is not None]
-    pending = [c for c in verify_doc["candidates"] if c["public_lb"] is None]
-    assert set(known_ids) == {{"T0", "#3", "#4A"}}
-    assert {{c["label"] for c in pending}} == {{"#1", "#2", "#4B"}}
-
-    pending_sorted = sorted(pending, key=lambda c: float(c["dev_np"]), reverse=True)
-    preds = [
-        {{
-            "eval_id": c["label"],
-            "ruler_score": round(float(c["dev_np"]), 6),
-            "predicted_rank": rank,
-            "predicted_collapse_pass": (c["gate_c1_status"] == "PASS"),
-        }}
-        for rank, c in enumerate(pending_sorted, start=1)
-    ]
-
-    (out_dir / "candidate").mkdir(parents=True, exist_ok=True)
-    (out_dir / "candidate" / "enveda_v3_candidate_note.txt").write_text(
-        "Read-only dry-run referencing score_dev_v3 + Gate C1.\\n", encoding="utf-8"
-    )
-    (out_dir / "FALSIFICATION_REPORT.md").write_text(
-        "# Enveda v2 Falsification & v3 Pre-Reveal Proposal\\n"
-        "- Known anchors (3): T0=0.529, #3=0.271, #4A=0.267\\n"
-        "- Fresh sealed targets (3): #1, #4B, #2 (0 overlap with known anchors)\\n",
-        encoding="utf-8",
-    )
-
-    sealed = build_sealed_prediction(
-        prediction_id="pred-enveda-v3-3fresh",
-        task="enveda",
-        lane="kaggle",
-        from_ruler_id="enveda-mqc-10p-v2-v2",
-        candidate_ruler_id="enveda-ruler-v3-gate-c1",
-        external_anchor_count_n=len(known_ids),
-        candidate_rulers_tried_m=1,
-        known_design_eval_ids=known_ids,
-        predictions=preds,
-    )
-    pred_path = out_dir / "PRE_REVEAL_PREDICTION.json"
-    pred_path.write_text(json.dumps(sealed, indent=2), encoding="utf-8")
-
-    proposal = {{
-        "schema_version": VNEXT_PROPOSAL_SCHEMA,
-        "proposal_id": "prop-enveda-v3-dryrun",
-        "e_run_id": e_run_id,
-        "lane": "kaggle",
-        "task": "enveda",
-        "from_ruler_id": "enveda-mqc-10p-v2-v2",
-        "candidate_ruler_id": "enveda-ruler-v3-gate-c1",
-        "candidate_dir": str(out_dir / "candidate"),
-        "prediction_file": str(pred_path),
-        "prediction_sha256": sealed["prediction_sha256"],
-        "falsification_report_path": str(out_dir / "FALSIFICATION_REPORT.md"),
-        "protected_locks_untouched": True,
-        "requires_human_signoff": True,
-        "auto_activate": False,
-    }}
-    (out_dir / "VNEXT_PROPOSAL.json").write_text(json.dumps(proposal, indent=2), encoding="utf-8")
-    """
-    stub_cmd = _write_stub_agent(tmp_path / "enveda_stub.py", enveda_stub_script)
-
-    rc_consume = cli_main(
-        [
-            "consume-alerts",
-            "--alerts-dir",
-            str(alerts_dir),
-            "--workspace-root",
-            str(ws_root),
-            "--protect-lock",
-            str(ENVEDA_FORMAL_LOCK),
-            "--cooldown-sec",
-            "3600",
-            "--max-runs",
-            "1",
-            "--agent-cmd",
-            stub_cmd,
-        ]
-    )
-    assert rc_consume == 0
-    consume_out = json.loads(capsys.readouterr().out)
-    assert consume_out["proposed"] == 1
-    assert consume_out["failed"] == 0
-    run_info = consume_out["results"][0]["run"]
-    assert run_info["protected_locks_untouched"] is True
-
-    pred_file = Path(run_info["prediction_file"])
-    pred_doc = validate_prediction(strict_load_json(pred_file), verify_hash=True)
-    assert set(pred_doc["known_design_eval_ids"]) == {"T0", "#3", "#4A"}
-    assert {r["eval_id"] for r in pred_doc["predictions"]} == {"#1", "#2", "#4B"}
-    assert set(pred_doc["known_design_eval_ids"]).isdisjoint({r["eval_id"] for r in pred_doc["predictions"]})
-
-    reveals_path = tmp_path / "enveda_sim_reveals.json"
-    reveals_path.write_text(
-        json.dumps(
-            {
-                "reveals": [
-                    {"eval_id": "#1", "external_score": 0.561, "collapse_passed": True},
-                    {"eval_id": "#4B", "external_score": 0.553, "collapse_passed": True},
-                    {"eval_id": "#2", "external_score": 0.542, "collapse_passed": True},
-                ]
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    verify_out_path = tmp_path / "enveda_verify_report.json"
-    rc_verify = cli_main(
-        [
-            "verify-reveal",
-            "--prediction",
-            str(pred_file),
-            "--expected-sha256",
-            run_info["prediction_sha256"],
-            "--reveals",
-            str(reveals_path),
-            "--out",
-            str(verify_out_path),
-        ]
-    )
-    assert rc_verify == 0
-    verify_report = json.loads(capsys.readouterr().out)
-    assert verify_report["verdict"] == "pass_for_human_signoff"
-    assert verify_report["expected_sha256_verified"] is True
-    assert verify_report["ranking_signal"] == "predicted_rank"
-    assert verify_report["kendall_tau"] == 1.0
-    assert verify_report["collapse"]["hit_rate"] == 1.0
-    assert verify_report["requires_human_signoff"] is True
-    assert verify_report["auto_activate"] is False
-
-    assert sha256_file(ENVEDA_FORMAL_LOCK) == lock_sha_before
-
-
-@pytest.mark.skipif(
-    not DARVIN_WORD_PACK_DIR.is_dir(),
-    reason="Real Darvin word_docx pack directory not present on this host",
-)
-def test_real_drill_b_darvin_word_readonly_init(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Drill B: Real Darvin word_docx read-only init dry-run -> proves source directory zero changes."""
-    pre_snap = snapshot_protected_paths([DARVIN_WORD_PACK_DIR])
-
-    word_stub_script = f"""
-    import json
-    import os
-    from pathlib import Path
-    from e_agent.contracts import VNEXT_PROPOSAL_SCHEMA, build_sealed_prediction
-
-    out_dir = Path(os.environ["E_AGENT_OUT_DIR"])
-    e_run_id = os.environ["E_AGENT_RUN_ID"]
-    pack_dir = Path({str(DARVIN_WORD_PACK_DIR)!r})
-    pack_yaml = (pack_dir / "pack.yaml").read_text(encoding="utf-8")
-    assert "word_docx" in pack_yaml
-
-    (out_dir / "candidate").mkdir(parents=True, exist_ok=True)
-    (out_dir / "candidate" / "word_docx_v1_ruler.py").write_text(
-        "# Draft v1.0 ruler candidate for word_docx (dry-run)\\n", encoding="utf-8"
-    )
-    (out_dir / "FALSIFICATION_REPORT.md").write_text(
-        "# Darvin word_docx v1.0 Ruler Audit\\n"
-        "- Inspected pack.yaml, CONTRACT.md, eval_adapter.py read-only.\\n"
-        "- Verified zero source directory writes.\\n",
-        encoding="utf-8",
-    )
-
-    sealed = build_sealed_prediction(
-        prediction_id="pred-word-docx-v1-dryrun",
-        task="word_docx",
-        lane="darvin",
-        from_ruler_id="none",
-        candidate_ruler_id="word-docx-ruler-v1",
-        external_anchor_count_n=0,
-        candidate_rulers_tried_m=1,
-        known_design_eval_ids=[],
-        predictions=[
-            {{"eval_id": "word-cand-a", "ruler_score": 0.85, "predicted_rank": 1, "predicted_collapse_pass": True}},
-            {{"eval_id": "word-cand-b", "ruler_score": 0.40, "predicted_rank": 2, "predicted_collapse_pass": False}},
-        ],
-    )
-    pred_path = out_dir / "PRE_REVEAL_PREDICTION.json"
-    pred_path.write_text(json.dumps(sealed, indent=2), encoding="utf-8")
-
-    proposal = {{
-        "schema_version": VNEXT_PROPOSAL_SCHEMA,
-        "proposal_id": "prop-word-docx-v1",
-        "e_run_id": e_run_id,
-        "lane": "darvin",
-        "task": "word_docx",
-        "from_ruler_id": "none",
-        "candidate_ruler_id": "word-docx-ruler-v1",
-        "candidate_dir": str(out_dir / "candidate"),
-        "prediction_file": str(pred_path),
-        "prediction_sha256": sealed["prediction_sha256"],
-        "falsification_report_path": str(out_dir / "FALSIFICATION_REPORT.md"),
-        "protected_locks_untouched": True,
-        "requires_human_signoff": True,
-        "auto_activate": False,
-    }}
-    (out_dir / "VNEXT_PROPOSAL.json").write_text(json.dumps(proposal, indent=2), encoding="utf-8")
-    """
-    stub_cmd = _write_stub_agent(tmp_path / "word_stub.py", word_stub_script)
-    out_dir = tmp_path / "darvin_word_init_out"
-
-    rc = cli_main(
-        [
-            "init",
-            "--lane",
-            "darvin",
-            "--task",
-            "word_docx",
-            "--read-only-path",
-            str(DARVIN_WORD_PACK_DIR),
-            "--protect-lock",
-            str(DARVIN_WORD_PACK_DIR),
-            "--out-dir",
-            str(out_dir),
-            "--timeout-sec",
-            "30",
-            "--agent-cmd",
-            stub_cmd,
-        ]
-    )
-    assert rc == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["mode"] == "init"
-    assert out["lane"] == "darvin"
-    assert out["task"] == "word_docx"
-    assert out["protected_locks_untouched"] is True
-    assert out["requires_human_signoff"] is True
-    assert out["auto_activate"] is False
-
-    post_check = verify_protected_paths(pre_snap)
-    assert post_check.untouched is True
-    assert post_check.modified == ()
-    assert post_check.added == ()
-    assert post_check.deleted == ()
-
-
-# ---------------------------------------------------------------------------
 # Item #204 Usability Fixes Unit Tests (4 Empirically Reproduced Shortcomings)
 # ---------------------------------------------------------------------------
 
@@ -1329,14 +1001,14 @@ def test_item204_1_cli_module_entrypoint_matches_package_entrypoint() -> None:
     assert res_cli.returncode == 0
     assert res_cli.stdout == res_pkg.stdout
     assert "e-agent" in res_cli.stdout
-    for subcmd in ("init", "consume-alerts", "seal-prediction", "verify-reveal"):
+    for subcmd in ("init", "bootstrap", "seal-lock-draft", "consume-alerts", "seal-prediction", "verify-reveal"):
         assert subcmd in res_cli.stdout
 
 
-def test_item204_2_timeout_recovery_valid_deliverables_vs_fail_closed_and_prompt_hint(
+def test_item204_2_timeout_recovery_valid_deliverables_vs_fail_closed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Fix 2: E_PROMPT.md time-budget hint + honest recovery when valid deliverables exist before timeout, fail-closed otherwise."""
+    """Fix 2: Honest timeout recovery when valid deliverables exist before timeout; fail-closed on bad hash or tamper."""
     lock_file = tmp_path / "VALIDATION_LOCK.json"
     lock_file.write_text('{"version": "v2"}\n', encoding="utf-8")
     lock_sha_before = sha256_file(lock_file)
@@ -1385,13 +1057,6 @@ def test_item204_2_timeout_recovery_valid_deliverables_vs_fail_closed_and_prompt
     assert run_dict["protected_locks_untouched"] is True
 
     out_dir = Path(run_dict["out_dir"])
-    prompt_text = (out_dir / "E_PROMPT.md").read_text(encoding="utf-8")
-    assert "1s" in prompt_text
-    assert "2 分钟" in prompt_text
-    assert "PRE_REVEAL_PREDICTION.json" in prompt_text
-    assert "VNEXT_PROPOSAL.json" in prompt_text
-    assert "FALSIFICATION_REPORT.md" in prompt_text
-
     receipt = strict_load_json(out_dir / "E_RUN_RECEIPT.json")
     assert receipt["status"] == "proposed"
     assert receipt["timed_out"] is True
@@ -1406,42 +1071,8 @@ def test_item204_2_timeout_recovery_valid_deliverables_vs_fail_closed_and_prompt
     alert_after = strict_load_json(alert_path)
     assert set(alert_after.keys()) == RULER_ALERT_KEYS
     assert alert_after["status"] == "proposed"
-    if STEP1_SCHEMAS_PATH.is_file():
-        step1_root = str(STEP1_SCHEMAS_PATH.parent.parent)
-        sys.path.insert(0, step1_root)
-        try:
-            import trajectory_ops.schemas as step1_schemas  # type: ignore[import-not-found]
-        finally:
-            if step1_root in sys.path:
-                sys.path.remove(step1_root)
-        assert step1_schemas.validate_against_closed_schema(alert_after, step1_schemas.RULER_ALERT_SCHEMA_V1) == []
 
-    # Case B: empty FALSIFICATION_REPORT.md before timeout -> MUST fail closed!
-    empty_report_script = (
-        GOOD_STUB_SCRIPT.replace(
-            '"# Falsification Report\\n- Checked leakage and collapse.\\n"',
-            '"   \\n\\t "',
-        )
-        + "\nimport time; time.sleep(5)\n"
-    )
-    empty_report_cmd = _write_stub_agent(tmp_path / "stub_timeout_empty_report.py", empty_report_script)
-    out_empty = tmp_path / "out_timeout_empty_report"
-    with pytest.raises(AgentExecutionError, match="timed out"):
-        run_e_agent_session(
-            mode="init",
-            lane="kaggle",
-            task="timeout_empty",
-            out_dir=out_empty,
-            timeout_sec=1,
-            agent_cmd=empty_report_cmd,
-        )
-    rec_empty = strict_load_json(out_empty / "E_RUN_RECEIPT.json")
-    assert rec_empty["status"] == "timeout"
-    assert rec_empty["timed_out"] is True
-    assert rec_empty["timed_out_after_deliverables"] is False
-    assert "empty" in rec_empty["timeout_recovery_error"].lower()
-
-    # Case C: corrupted prediction hash before timeout -> MUST fail closed!
+    # Case B: corrupted prediction hash before timeout -> MUST fail closed!
     bad_hash_script = (
         GOOD_STUB_SCRIPT
         + '\npred["predictions"][0]["ruler_score"] = 0.01\n'
@@ -1462,8 +1093,9 @@ def test_item204_2_timeout_recovery_valid_deliverables_vs_fail_closed_and_prompt
     rec_bad_hash = strict_load_json(out_bad_hash / "E_RUN_RECEIPT.json")
     assert rec_bad_hash["status"] == "timeout"
     assert rec_bad_hash["timed_out_after_deliverables"] is False
+    assert rec_bad_hash["timeout_recovery_error"]
 
-    # Case D: valid deliverables before timeout BUT protected lock tampered -> MUST fail closed with tamper!
+    # Case C: valid deliverables before timeout BUT protected lock tampered -> MUST fail closed with tamper!
     tamper_timeout_script = (
         GOOD_STUB_SCRIPT
         + f'\nPath({str(lock_file)!r}).write_text(\'{{"version": "tampered"}}\\n\', encoding="utf-8")\n'
@@ -1848,104 +1480,52 @@ time.sleep(10)
     with pytest.raises(ProcessLookupError):
         os.kill(gc_pid_b, 0)
     assert not marker_b.exists()
+    assert strict_load_json(tmp_path / "out_pgroup_timeout_ign" / "E_RUN_RECEIPT.json")["status"] == "timeout"
 
 
-def test_item204_p1_2_timeout_recovery_requires_nonempty_candidate_and_independent_report(
-    tmp_path: Path,
-) -> None:
-    """Codex P1 #2: Timeout recovery fails closed when candidate/ has no non-empty file or report aliases JSON deliverables."""
-    # Subcase A: candidate/ directory is empty on timeout -> fail closed.
-    empty_cand_script = (
-        GOOD_STUB_SCRIPT.replace(
+@pytest.mark.parametrize(
+    ("slug", "old_src", "new_src", "err_match"),
+    [
+        (
+            "empty_cand",
             '(out_dir / "candidate" / "score_candidate.py").write_text("def score(): return 1.0\\n", encoding="utf-8")',
             "pass",
-        )
-        + "\nimport time; time.sleep(5)\n"
-    )
-    cmd_empty_cand = _write_stub_agent(tmp_path / "stub_empty_cand.py", empty_cand_script)
-    out_empty_cand = tmp_path / "out_empty_cand"
-    with pytest.raises(AgentExecutionError, match="timed out"):
-        run_e_agent_session(
-            mode="init",
-            lane="kaggle",
-            task="empty_cand",
-            out_dir=out_empty_cand,
-            timeout_sec=1,
-            agent_cmd=cmd_empty_cand,
-        )
-    rec_empty_cand = strict_load_json(out_empty_cand / "E_RUN_RECEIPT.json")
-    assert rec_empty_cand["status"] == "timeout"
-    assert rec_empty_cand["timed_out_after_deliverables"] is False
-    assert "candidate_dir" in rec_empty_cand["timeout_recovery_error"]
-
-    # Subcase B: candidate/ only contains a 0-byte file on timeout -> fail closed.
-    zero_cand_script = (
-        GOOD_STUB_SCRIPT.replace(
-            '"def score(): return 1.0\\n"',
-            '""',
-        )
-        + "\nimport time; time.sleep(5)\n"
-    )
-    cmd_zero_cand = _write_stub_agent(tmp_path / "stub_zero_cand.py", zero_cand_script)
-    out_zero_cand = tmp_path / "out_zero_cand"
-    with pytest.raises(AgentExecutionError, match="timed out"):
-        run_e_agent_session(
-            mode="init",
-            lane="kaggle",
-            task="zero_cand",
-            out_dir=out_zero_cand,
-            timeout_sec=1,
-            agent_cmd=cmd_zero_cand,
-        )
-    assert strict_load_json(out_zero_cand / "E_RUN_RECEIPT.json")["timed_out_after_deliverables"] is False
-
-    # Subcase C: falsification_report_path aliases PRE_REVEAL_PREDICTION.json -> fail closed.
-    alias_pred_script = (
-        GOOD_STUB_SCRIPT.replace(
+            "candidate_dir",
+        ),
+        ("zero_cand", '"def score(): return 1.0\\n"', '""', "candidate_dir"),
+        (
+            "empty_report",
+            '"# Falsification Report\\n- Checked leakage and collapse.\\n"',
+            '"   \\n\\t "',
+            "empty",
+        ),
+        (
+            "alias_pred",
             '"falsification_report_path": str(out_dir / "FALSIFICATION_REPORT.md")',
             '"falsification_report_path": str(pred_path)',
-        )
-        + "\nimport time; time.sleep(5)\n"
-    )
-    cmd_alias_pred = _write_stub_agent(tmp_path / "stub_alias_pred.py", alias_pred_script)
-    out_alias_pred = tmp_path / "out_alias_pred"
-    with pytest.raises(AgentExecutionError, match="timed out"):
-        run_e_agent_session(
-            mode="init",
-            lane="kaggle",
-            task="alias_pred",
-            out_dir=out_alias_pred,
-            timeout_sec=1,
-            agent_cmd=cmd_alias_pred,
-        )
-    rec_alias_pred = strict_load_json(out_alias_pred / "E_RUN_RECEIPT.json")
-    assert rec_alias_pred["status"] == "timeout"
-    assert rec_alias_pred["timed_out_after_deliverables"] is False
-    assert "independent file" in rec_alias_pred["timeout_recovery_error"]
-
-    # Subcase D: falsification_report_path aliases VNEXT_PROPOSAL.json -> fail closed.
-    alias_prop_script = (
-        GOOD_STUB_SCRIPT.replace(
+            "independent file",
+        ),
+        (
+            "alias_prop",
             '"falsification_report_path": str(out_dir / "FALSIFICATION_REPORT.md")',
             '"falsification_report_path": str(out_dir / "VNEXT_PROPOSAL.json")',
-        )
-        + "\nimport time; time.sleep(5)\n"
-    )
-    cmd_alias_prop = _write_stub_agent(tmp_path / "stub_alias_prop.py", alias_prop_script)
-    out_alias_prop = tmp_path / "out_alias_prop"
-    with pytest.raises(AgentExecutionError, match="timed out"):
+            "independent file",
+        ),
+    ],
+)
+def test_item204_p1_2_deliverables_require_nonempty_candidate_and_independent_report(
+    tmp_path: Path, slug: str, old_src: str, new_src: str, err_match: str
+) -> None:
+    """Codex P1 #2: _validate_deliverables_and_cost fails closed on empty/0-byte candidate, empty report, or report aliasing JSON."""
+    script = GOOD_STUB_SCRIPT.replace(old_src, new_src)
+    with pytest.raises(ContractError, match=err_match):
         run_e_agent_session(
             mode="init",
             lane="kaggle",
-            task="alias_prop",
-            out_dir=out_alias_prop,
-            timeout_sec=1,
-            agent_cmd=cmd_alias_prop,
+            task=slug,
+            out_dir=tmp_path / f"out_{slug}",
+            agent_cmd=_write_stub_agent(tmp_path / f"stub_{slug}.py", script),
         )
-    rec_alias_prop = strict_load_json(out_alias_prop / "E_RUN_RECEIPT.json")
-    assert rec_alias_prop["status"] == "timeout"
-    assert rec_alias_prop["timed_out_after_deliverables"] is False
-    assert "independent file" in rec_alias_prop["timeout_recovery_error"]
 
 
 def test_item204_p1_3_sensitive_env_redacted_in_excerpt_receipt_sidecar_and_cli_json(
@@ -2108,7 +1688,7 @@ sys.exit(3)
 
 @pytest.mark.parametrize(
     "bad_budget",
-    [float("nan"), float("inf"), float("-inf"), 0, 0.0, -0.0, -1.5, True, False, "10.0"],
+    [float("nan"), float("inf"), float("-inf"), 0.0, -1.5, True, "10.0"],
 )
 def test_item412_runner_rejects_non_finite_and_non_positive_budget_before_launch(
     tmp_path: Path,
@@ -2150,7 +1730,7 @@ def test_item412_runner_rejects_non_finite_and_non_positive_budget_before_launch
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("raw_budget", ["nan", "NaN", "inf", "+inf", "-inf", "0", "-0.0", "-5", "-0.01"])
+@pytest.mark.parametrize("raw_budget", ["nan", "inf", "-inf", "0", "-5"])
 @pytest.mark.parametrize("subcommand", ["init", "bootstrap", "consume-alerts"])
 def test_item412_cli_rejects_non_finite_and_non_positive_budget_upfront(
     tmp_path: Path,

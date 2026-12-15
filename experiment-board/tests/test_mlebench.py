@@ -55,16 +55,18 @@ class MleBenchTests(unittest.TestCase):
             self.assertAlmostEqual(th["bronze_threshold"], 901.0)
             self.assertAlmostEqual(th["median_threshold"], 500.5)
 
-        # Cross-check against real on-disk leaf-classification leaderboard if present
-        leaf_lb = DEFAULT_MLEBENCH_SOURCE_DIR / "mlebench" / "competitions" / "leaf-classification" / "leaderboard.csv"
-        if leaf_lb.is_file():
-            th_leaf = compute_mlebench_thresholds_from_csv(leaf_lb)
-            assert th_leaf is not None
-            self.assertTrue(th_leaf["is_lower_better"])
-            self.assertAlmostEqual(th_leaf["gold_threshold"], 0.0, places=5)
-            self.assertAlmostEqual(th_leaf["silver_threshold"], 0.00791, places=5)
-            self.assertAlmostEqual(th_leaf["bronze_threshold"], 0.01526, places=5)
-            self.assertAlmostEqual(th_leaf["median_threshold"], 0.108345, places=5)
+            # 1000-team lower-is-better leaderboard (score = rank * 0.001)
+            lb_min = Path(tmp) / "lb_min.csv"
+            min_lines = ["teamId,score"] + [f"{r},{r * 0.001:.5f}" for r in range(1, 1001)]
+            lb_min.write_text("\n".join(min_lines), encoding="utf-8")
+            th_min = compute_mlebench_thresholds_from_csv(lb_min)
+            assert th_min is not None
+            self.assertTrue(th_min["is_lower_better"])
+            self.assertEqual(th_min["num_teams"], 1000)
+            self.assertAlmostEqual(th_min["gold_threshold"], 0.012, places=5)
+            self.assertAlmostEqual(th_min["silver_threshold"], 0.050, places=5)
+            self.assertAlmostEqual(th_min["bronze_threshold"], 0.100, places=5)
+            self.assertAlmostEqual(th_min["median_threshold"], 0.5005, places=5)
 
     def test_load_grade_official_and_meta_private_and_build_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

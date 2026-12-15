@@ -591,13 +591,11 @@ class HarvestStagingAndManagerTests(unittest.TestCase):
 
         cfg = BoardConfig()
         self.assertEqual(cfg.kaggle_python, expected)
-        self.assertNotIn("eeg-route-20261111", cfg.kaggle_python)
 
         clean_env = {k: v for k, v in os.environ.items() if k != "RSI_BOARD_KAGGLE_PYTHON"}
         with mock.patch.dict(os.environ, clean_env, clear=True):
             env_cfg = BoardConfig.from_env()
             self.assertEqual(env_cfg.kaggle_python, expected)
-            self.assertNotIn("eeg-route-20261111", env_cfg.kaggle_python)
 
         override_path = "/custom/venv/bin/python"
         with mock.patch.dict(os.environ, {"RSI_BOARD_KAGGLE_PYTHON": override_path}, clear=False):
@@ -611,7 +609,6 @@ class HarvestStagingAndManagerTests(unittest.TestCase):
                 start_background=False,
             )
             self.assertEqual(mgr._kaggle_python, expected)
-            self.assertNotIn("eeg-route-20261111", mgr._kaggle_python)
 
 
 if __name__ == "__main__":

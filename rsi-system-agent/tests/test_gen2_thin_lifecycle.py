@@ -25,20 +25,11 @@ from integrations.gen2_thin.service import Host, HostSocket
 from integrations.gen2_thin.trajectory import assemble_trajectory
 
 
-def _unix_http(sock_path: Path, method: str, target: str, body: dict | None = None) -> tuple[int, dict]:
-    conn = UnixHTTPConnection(sock_path, timeout=10)
-    try:
-        headers = {}
-        raw = b""
-        if body is not None:
-            raw = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-            headers["Content-Length"] = str(len(raw))
-        conn.request(method, target, body=raw if body is not None else None, headers=headers)
-        resp = conn.getresponse()
-        return resp.status, json.loads(resp.read().decode("utf-8"))
-    finally:
-        conn.close()
+from tests._gen2_test_helpers import (
+    FakeProc as _FakeProc,
+    ScriptedTurnDocker as _FakeDocker,
+    unix_http as _unix_http,
+)
 
 
 # ==============================================================================
@@ -208,87 +199,6 @@ def test_cli_finish_subcommand_parses_and_dispatches(monkeypatch, capsys):
     assert captured == {"op": "finish", "data": {"reason": "all goals met"}}
     out = json.loads(capsys.readouterr().out)
     assert out["finish_requested"] is True
-
-
-class _FakeProc:
-    def __init__(self, rc=0):
-        self._rc = rc
-
-    def poll(self):
-        return self._rc
-
-    def wait(self, timeout=None):
-        return self._rc
-
-    def terminate(self):
-        pass
-
-
-class _FakeDocker:
-    def __init__(self, run_dir: Path, session_id: str, turns: list[dict]):
-        self.run_dir = run_dir
-        self.session_id = session_id
-        self.turns = list(turns)
-        self.commands: list[list[str]] = []
-        self.image = "gen2-dev:full"
-        self.image_profile = "full"
-        self.cuda_source = Path("/usr/local/cuda-12.9")
-        self._turn_idx = 0
-
-    def worker_user(self):
-        return 1005, 1005
-
-    def resolve_python_env(self):
-        return Path("/mnt/zt/local/runtimes/ml-py311-full")
-
-    def resolve_cuda_source(self):
-        return self.cuda_source
-
-    def stage_scratch(self, run_id):
-        p = self.run_dir / "scratch"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    def active_jobs(self, container):
-        return []
-
-    def create(self, name, command, **kwargs):
-        self.commands.append(list(command))
-        return "a" * 64
-
-    def attach(self, container, log):
-        turn = self.turns[self._turn_idx]
-        self._turn_idx += 1
-        sessions_dir = self.run_dir / "work/.pi/sessions"
-        sessions_dir.mkdir(parents=True, exist_ok=True)
-        session_file = sessions_dir / f"2026-12-06T06-00-00-000Z_{self.session_id}.jsonl"
-        with session_file.open("a", encoding="utf-8") as sf:
-            sf.write(json.dumps({"type": "turn", "turn": self._turn_idx}) + "\n")
-        events = []
-        if turn.get("tool_calls", 0) > 0:
-            for i in range(turn["tool_calls"]):
-                events.append({"type": "tool_execution_start", "toolName": "bash", "args": {"command": f"echo {i}"}})
-                events.append({"type": "tool_execution_end", "toolName": "bash", "isError": False, "result": {"content": [{"type": "text", "text": "ok"}]}})
-        events.append({
-            "type": "message_end",
-            "message": {
-                "role": "assistant",
-                "stopReason": "stop",
-                "content": [{"type": "text", "text": turn.get("text", f"Milestone {self._turn_idx}")}],
-            },
-        })
-        for ev in events:
-            log.write((json.dumps(ev) + "\n").encode("utf-8"))
-        log.flush()
-        if hook := turn.get("on_run"):
-            hook()
-        return _FakeProc(rc=turn.get("rc", 0))
-
-    def stop(self, container):
-        return "not_running"
-
-    def remove(self, container):
-        pass
 
 
 def _make_runner_env(tmp_path: Path, turns: list[dict], *, remaining_sec: float = 2400.0):

@@ -9,15 +9,11 @@ import shlex
 import sys
 from typing import Any
 
-import pytest
-
 from trajectory_ops.agent_tree import load_prior_tree
 from trajectory_ops.auto_housekeeper import resolve_run_explicit_memory_policy, run_housekeeper_tick
 from trajectory_ops.cli import main as cli_main
 from trajectory_ops.common import sha256_file
 from trajectory_ops.memory_merge import (
-    MEMORY_MERGE_MANIFEST_SCHEMA,
-    materialize_merged_memory,
     merge_memory_from_paths,
     merge_memory_sources,
     verify_merged_memory_bundle,
@@ -30,19 +26,18 @@ from trajectory_ops.post_run_ledger import (
 )
 from trajectory_ops.redactor import ChainRedactionContext, redact_batch
 from trajectory_ops.session_reader import (
-    extract_per_generation_facts,
     inspect_parent_session,
     iter_parent_session_chunks,
 )
 from trajectory_ops.u_local import run_u_local
 
+from tests._helpers import u_local_payload_dir as _u_payload, write_json
 from tests.test_g1_sidecar import FakeWorkerTransport
 from tests.test_u_local_g5_g6 import _build_synthetic_kaggle_run
 
 
 def _write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_json(path, obj, ensure_ascii=False)
 
 
 def _pure_stdlib_verify_merged_memory(
@@ -494,14 +489,15 @@ def test_multi_gen_over_5000_lines_traceability_no_double_read_and_missing_gen(t
     assert urep["generation_coverage"]["generation_count"] == 3
     assert urep["generation_coverage"]["total_lines_read"] == len(lines)
     assert urep["generation_coverage"]["incomplete"] is False
-    ledger = json.loads((u_out / "GENERATION_LEDGER.json").read_text(encoding="utf-8"))
+    u_out_p = _u_payload(u_out)
+    ledger = json.loads((u_out_p / "GENERATION_LEDGER.json").read_text(encoding="utf-8"))
     assert ledger["contains_raw_conversation"] is False
     assert len(ledger["generations"]) == 3
     assert any(r["eval_id"] == t0_eid for r in ledger["generations"][0]["authoritative_eval_refs"])
     assert len(ledger["generations"][0]["redacted_failures"]) >= 1
     assert any(r["eval_id"] == best_eid for r in ledger["generations"][2]["authoritative_eval_refs"])
     assert len(ledger["generations"][2]["redacted_outcomes"]) >= 1
-    brief = (u_out / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    brief = (u_out_p / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
     assert "## 多代轨迹覆盖摘要" in brief
     assert "sid-gen0" in brief and "sid-gen2" in brief
 
@@ -522,7 +518,7 @@ def test_multi_gen_over_5000_lines_traceability_no_double_read_and_missing_gen(t
     assert urep_inc["status"] == "ok"
     assert urep_inc["generation_coverage"]["incomplete"] is True
     assert urep_inc["generation_coverage"]["missing_generations"] == [1]
-    assert "parent_session_generations_incomplete" in (u_out_inc / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    assert "parent_session_generations_incomplete" in (_u_payload(u_out_inc) / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
 
 
 def test_post_run_save_assets_unverified_guard_revocation_and_no_overwrite_on_failure(tmp_path: Path, monkeypatch) -> None:
@@ -545,7 +541,7 @@ def test_post_run_save_assets_unverified_guard_revocation_and_no_overwrite_on_fa
     assert rep_no["status"] == "ok"
     assert rep_no["save_assets_enabled"] is False
     assert rep_no["selectable_for_next_run"] is False
-    am_no = json.loads((out_no_assets / "REUSABLE_ASSETS_MANIFEST.json").read_text(encoding="utf-8"))
+    am_no = json.loads((_u_payload(out_no_assets) / "REUSABLE_ASSETS_MANIFEST.json").read_text(encoding="utf-8"))
     assert am_no["manifest_role"] == "candidate_index_only"
     assert am_no["save_assets_enabled"] is False
     assert am_no["selectable_for_next_run"] is False
@@ -594,7 +590,7 @@ def test_post_run_save_assets_unverified_guard_revocation_and_no_overwrite_on_fa
     # Frozen run files and original evidence untouched
     assert sha256_file(state_root / run_id / "RUN.json") == run_json_sha_before
     assert sha256_file(state_root / run_id / "host/SEAL.json") == seal_json_sha_before
-    assert (out_yes / "TREE_NEXT.md").is_file()
+    assert (_u_payload(out_yes) / "TREE_NEXT.md").is_file()
     # Selectable assets & merge refuse revoked publication!
     assert list_selectable_reusable_assets(out_yes)["reason"] == "assets_revoked"
     rev_merge = merge_memory_from_paths(
@@ -636,7 +632,7 @@ def test_post_run_save_assets_unverified_guard_revocation_and_no_overwrite_on_fa
     monkeypatch.setenv("TRAJECTORY_OPS_AGENT_CMD", shlex.join([sys.executable, str(good_agent), "{last_message_path}"]))
     ok_rep = run_u_local(run_id, output_dir=out_agent, state_root=state_root, expected_lane="live", tech_memory_mode="agent")
     assert ok_rep["status"] == "ok" and ok_rep["agent_tree_verification"]["ok"] is True
-    verified_old_tree = (out_agent / "TREE_NEXT.md").read_text(encoding="utf-8")
+    verified_old_tree = (_u_payload(out_agent) / "TREE_NEXT.md").read_text(encoding="utf-8")
     assert "稳定已核验旧树" in verified_old_tree
 
     # Now re-run with a failing agent -> MUST NOT overwrite verified_old_tree!
@@ -646,7 +642,7 @@ def test_post_run_save_assets_unverified_guard_revocation_and_no_overwrite_on_fa
     fail_rep = run_u_local(run_id, output_dir=out_agent, state_root=state_root, expected_lane="live", tech_memory_mode="agent")
     assert fail_rep["status"] == "degraded"
     assert fail_rep["tech_memory_summary"].get("preserved_existing_verified_tree") is True
-    assert (out_agent / "TREE_NEXT.md").read_text(encoding="utf-8") == verified_old_tree
+    assert (_u_payload(out_agent) / "TREE_NEXT.md").read_text(encoding="utf-8") == verified_old_tree
 
 
 def test_agent_multi_prior_load_and_housekeeper_explicit_policy(tmp_path: Path) -> None:
@@ -727,7 +723,7 @@ def test_agent_multi_prior_load_and_housekeeper_explicit_policy(tmp_path: Path) 
     proc = [p for p in hk_status["u_local_processed"] if p["run_id"] == run_id]
     assert len(proc) == 1
     assert proc[0]["prior_run_id"] is None  # Zero implicit backfill!
-    gen_urep = json.loads((u_local_root / run_id / "U_REPORT.json").read_text(encoding="utf-8"))
+    gen_urep = json.loads((_u_payload(u_local_root / run_id) / "U_REPORT.json").read_text(encoding="utf-8"))
     assert gen_urep["explicit_prior_mode"] is True
     assert gen_urep["save_assets_enabled"] is False
     assert (gen_urep.get("tech_memory_summary") or {}).get("prior_sources_loaded", []) == []
@@ -803,49 +799,92 @@ def test_cli_merge_memory_and_post_run_revoke(tmp_path: Path, capsys) -> None:
     assert any("source_tree_revoked:r2" in e for e in ver_after["errors"])
 
 
-def test_explicit_prior_mode_brief_only_no_tree_fallback(tmp_path: Path) -> None:
-    """P1-1 regression: explicit_prior_mode=True with a same-ruler brief-only prior dir (containing TREE_NEXT.md)
-    and no frozen_tree_path MUST return (None, None), while explicit frozen_tree_path still loads cleanly."""
+def test_f2_verify_merged_memory_generations_revocation_and_corrupt_pointer(tmp_path: Path, capsys) -> None:
+    """F2 regression: both CLI --verify-tree and expected_trees enforce owning u-local root revocation & CURRENT.json for generations/<gen_id>/TREE_NEXT.md."""
     ruler = "ruler-v1-" + ("e" * 64)
-    p_brief_and_tree = _make_fake_u_local(
-        tmp_path / "priors",
-        "gen2-enveda-same-ruler-brief-only",
-        ruler_id=ruler,
-        tree_md="# Unselected Same-Ruler Tree\n- `EXP-99` must NOT leak into brief-only post-run tree edit\n",
-    )
-    (p_brief_and_tree / "DEV_BRIEF_NEXT.md").write_text("# Selected Brief Only\n", encoding="utf-8")
-    empty_run = tmp_path / "brief_only_run"
-    empty_run.mkdir(parents=True, exist_ok=True)
-    ctx = ChainRedactionContext(lane="live", lane_salt="test-salt-123456", chain_root="chain-p1-1")
+    u1 = tmp_path / "runs" / "gen2-r1" / "u-local"
+    gen_id = "att1-0123456789abcdef"
+    gen_dir = u1 / "generations" / gen_id
+    gen_dir.mkdir(parents=True)
+    tree_p = gen_dir / "TREE_NEXT.md"
+    tree_p.write_text("# Gen1 Tree\n- `c1` verified\n", encoding="utf-8")
+    _write_json(gen_dir / "U_REPORT.json", {"run_id": "gen2-r1", "lane": "live", "task": "kaggle", "status": "ok", "semantic_ruler_id": ruler})
+    _write_json(gen_dir / "PUBLISH_META.json", {"run_id": "gen2-r1", "lane": "live", "task": "kaggle", "publish_authorized": True, "sealed": True})
+    _write_json(u1 / "CURRENT.json", {"schema": "u-local-current-v1", "generation_id": gen_id, "generation_rel": f"generations/{gen_id}"})
+    u2 = _make_fake_u_local(tmp_path / "runs", "gen2-r2", ruler_id=ruler, tree_md="# R2 Tree\n- `c2` verified\n")
 
-    # 1. Brief-only: explicit_prior_mode=True + prior_dirs=[same-ruler dir with TREE_NEXT.md] + frozen_tree_path=None -> empty!
-    tree_none, src_none = load_prior_tree(
-        run_path=empty_run,
-        task="kaggle",
-        state_root=tmp_path / "state",
-        prior_dirs=[p_brief_and_tree],
-        allowed_prior_roots=(tmp_path / "priors",),
-        context=ctx,
-        explicit_prior_mode=True,
-        frozen_tree_path=None,
+    spec = tmp_path / "sources_gen.json"
+    _write_json(
+        spec,
+        {
+            "expected_lane": "live",
+            "expected_task": "kaggle",
+            "expected_ruler_id": ruler,
+            "sources": [
+                {"source_id": "run:gen2-r1", "run_id": "gen2-r1", "parts": ["tree"], "u_local_dir": str(u1)},
+                {"source_id": "run:gen2-r2", "run_id": "gen2-r2", "parts": ["tree"], "u_local_dir": str(u2)},
+            ],
+        },
+    )
+    out = tmp_path / "merged_gen"
+    assert cli_main(["merge-memory", "--sources-json", str(spec), "--output-dir", str(out)]) == 0
+    capsys.readouterr()
+
+    exp_sources = [
+        {"source_id": "run:gen2-r1", "run_id": "gen2-r1", "parts": ["tree"]},
+        {"source_id": "run:gen2-r2", "run_id": "gen2-r2", "parts": ["tree"]},
+    ]
+    exp_trees = {
+        "run:gen2-r1": (tree_p, ruler),
+        "run:gen2-r2": (u2 / "TREE_NEXT.md", ruler),
+    }
+
+    # Before revocation: both CLI --verify-tree and direct expected_trees pass.
+    assert cli_main(["merge-memory", "--verify-tree", str(out / "TREE.md"), "--sources-json", str(spec)]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    v_ok = verify_merged_memory_bundle(
+        out / "TREE.md",
+        expected_sources=exp_sources,
+        expected_trees=exp_trees,
+        expected_lane="live",
+        expected_task="kaggle",
         expected_ruler_id=ruler,
     )
-    assert tree_none is None and src_none is None, (tree_none, src_none)
+    assert v_ok["ok"] is True
 
-    # 2. Explicit frozen_tree_path (single tree or merged TREE.md) still loads cleanly!
-    frozen_merged = tmp_path / "merged_memory" / "TREE.md"
-    frozen_merged.parent.mkdir(parents=True, exist_ok=True)
-    frozen_merged.write_text("# Frozen Merged Tree\n- `EXP-01` explicitly selected\n", encoding="utf-8")
-    tree_ok, src_ok = load_prior_tree(
-        run_path=empty_run,
-        task="kaggle",
-        state_root=tmp_path / "state",
-        prior_dirs=[p_brief_and_tree],
-        allowed_prior_roots=(tmp_path / "priors",),
-        context=ctx,
-        explicit_prior_mode=True,
-        frozen_tree_path=frozen_merged,
+    # Revoke tree at owning u-local root: BOTH entrypoints MUST fail with source_tree_revoked.
+    assert cli_main(["post-run-revoke", "--u-local-dir", str(u1), "--target", "tree", "--reason", "f2_test"]) == 0
+    capsys.readouterr()
+    assert cli_main(["merge-memory", "--verify-tree", str(out / "TREE.md"), "--sources-json", str(spec)]) == 2
+    v_cli_rev = json.loads(capsys.readouterr().out)
+    assert v_cli_rev["ok"] is False
+    assert any("source_tree_revoked:run:gen2-r1" in e for e in v_cli_rev["errors"])
+    v_exp_rev = verify_merged_memory_bundle(
+        out / "TREE.md",
+        expected_sources=exp_sources,
+        expected_trees=exp_trees,
+        expected_lane="live",
+        expected_task="kaggle",
         expected_ruler_id=ruler,
     )
-    assert src_ok == "frozen_tree_path"
-    assert tree_ok is not None and "EXP-01" in tree_ok
+    assert v_exp_rev["ok"] is False
+    assert any("source_tree_revoked:run:gen2-r1" in e for e in v_exp_rev["errors"])
+
+    # Clear revocation and corrupt CURRENT.json: BOTH entrypoints MUST fail closed (no fallback).
+    (u1 / "PUBLISH_STATE.json").unlink()
+    (u1 / "CURRENT.json").write_text("{corrupt", encoding="utf-8")
+    assert cli_main(["merge-memory", "--verify-tree", str(out / "TREE.md"), "--sources-json", str(spec)]) == 2
+    v_cli_bad = json.loads(capsys.readouterr().out)
+    assert v_cli_bad["ok"] is False
+    assert any("source_tree_invalid_generation:run:gen2-r1" in e for e in v_cli_bad["errors"])
+    v_exp_bad = verify_merged_memory_bundle(
+        out / "TREE.md",
+        expected_sources=exp_sources,
+        expected_trees=exp_trees,
+        expected_lane="live",
+        expected_task="kaggle",
+        expected_ruler_id=ruler,
+    )
+    assert v_exp_bad["ok"] is False
+    assert any("source_tree_invalid_generation:run:gen2-r1" in e for e in v_exp_bad["errors"])
+

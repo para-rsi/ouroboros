@@ -675,13 +675,12 @@ def inspect_research_receipts(
     seal_doc = seal_cmp["host_doc"] or {}
     result_doc = result_cmp["host_doc"] or {}
 
-    # Must-Fix #9: Require protected host receipts (root-only receipt is NEVER authoritative!)
-    if not host_receipts_byte_equal:
+    def _unbound_result(usage_scope: str) -> dict[str, Any]:
         return {
             "repo_kind": "rsi_research",
             "run_id": run_id,
             "status": "unbound",
-            "usage_scope": "forbidden_missing_or_mismatched_host_receipts",
+            "usage_scope": usage_scope,
             "allow_l2": False,
             "allow_seat_pair": False,
             "allow_primary_rsi_analysis": False,
@@ -692,22 +691,13 @@ def inspect_research_receipts(
             },
         }
 
+    # Must-Fix #9: Require protected host receipts (root-only receipt is NEVER authoritative!)
+    if not host_receipts_byte_equal:
+        return _unbound_result("forbidden_missing_or_mismatched_host_receipts")
+
     official_grade = seal_doc.get("official_grade") or result_doc.get("official_grade")
     if not isinstance(official_grade, dict):
-        return {
-            "repo_kind": "rsi_research",
-            "run_id": run_id,
-            "status": "unbound",
-            "usage_scope": "forbidden_missing_official_grade",
-            "allow_l2": False,
-            "allow_seat_pair": False,
-            "allow_primary_rsi_analysis": False,
-            "allow_examiner_diagnostic": False,
-            "root_host_byte_equal": {
-                "SEAL.json": seal_cmp["byte_equal"],
-                "RESULT.json": result_cmp["byte_equal"],
-            },
-        }
+        return _unbound_result("forbidden_missing_official_grade")
 
     grader_verified = official_grade.get("grader_verified") is True
     valid_submission = official_grade.get("valid_submission") is True

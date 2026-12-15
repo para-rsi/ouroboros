@@ -43,9 +43,9 @@ interface BgJob {
 const KILL_GRACE_MS = 3000;
 const TERMINAL_EVAL_STATES = new Set(["scored", "error", "timeout", "cancelled"]);
 const TERMINAL_DR_STATES = new Set(["completed", "failed", "error", "cancelled"]);
-const DIRECTOR_BRIDGE_KEY = Symbol.for("gen2.director.bridge");
+export const DIRECTOR_BRIDGE_KEY = Symbol.for("gen2.director.bridge");
 
-interface DirectorBridge {
+export interface DirectorBridge {
 	watchersSuppressed?: boolean;
 	shutdownSignaled?: boolean;
 	busyProbes?: Set<() => Record<string, unknown>>;
@@ -57,13 +57,26 @@ interface DirectorBridge {
 	drBaselineLoaded?: boolean;
 }
 
-function getDirectorBridge(): DirectorBridge | null {
+export function getDirectorBridge(): DirectorBridge | null {
 	const raw = (globalThis as Record<symbol, unknown>)[DIRECTOR_BRIDGE_KEY];
 	return raw && typeof raw === "object" ? (raw as DirectorBridge) : null;
 }
 
-function readDiskBgMeta(jobId: string): Record<string, unknown> | null {
-	const metaPath = path.join(resolveBgRoot(), jobId, "meta.json");
+export function resolveWritableDir(envVar: string, defaultDir: string, fallbackName: string): string {
+	const preferred = process.env[envVar] || defaultDir;
+	try {
+		fs.mkdirSync(preferred, { recursive: true });
+		fs.accessSync(preferred, fs.constants.W_OK);
+		return preferred;
+	} catch {
+		const fallback = path.join(os.tmpdir(), fallbackName);
+		fs.mkdirSync(fallback, { recursive: true });
+		return fallback;
+	}
+}
+
+export function readDiskJobMeta(rootDir: string, jobId: string): Record<string, unknown> | null {
+	const metaPath = path.join(rootDir, jobId, "meta.json");
 	if (!fs.existsSync(metaPath)) return null;
 	try {
 		const parsed = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
@@ -71,6 +84,74 @@ function readDiskBgMeta(jobId: string): Record<string, unknown> | null {
 	} catch {
 		return null;
 	}
+}
+
+export function formatErrorMessage(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
+}
+
+export function jsonToolResult<T>(
+	payload: T,
+	options?: { isError?: boolean; pretty?: boolean; details?: unknown },
+) {
+	const pretty = options?.pretty ?? true;
+	const result: {
+		content: Array<{ type: "text"; text: string }>;
+		details: unknown;
+		isError?: true;
+	} = {
+		content: [{ type: "text", text: JSON.stringify(payload, null, pretty ? 2 : undefined) }],
+		details: options && "details" in options ? options.details : payload,
+	};
+	if (options?.isError) {
+		result.isError = true;
+	}
+	return result;
+}
+
+export async function waitBeforeSettle(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	bridge: DirectorBridge | null,
+	shouldStop: () => boolean,
+	wakeEvents: readonly string[] = ["gen2:wakeup"],
+): Promise<void> {
+	if (shouldStop()) {
+		return;
+	}
+	await new Promise<void>((resolve) => {
+		let done = false;
+		const unsubs: Array<() => void> = [];
+		const finish = () => {
+			if (done) return;
+			done = true;
+			clearInterval(poll);
+			for (const unsub of unsubs) {
+				unsub();
+			}
+			bridge?.wakeupCallbacks?.delete(finish);
+			ctx.signal?.removeEventListener("abort", finish);
+			resolve();
+		};
+		for (const eventName of wakeEvents) {
+			const unsub = pi.events.on(eventName, () => finish());
+			if (typeof unsub === "function") {
+				unsubs.push(unsub);
+			}
+		}
+		bridge?.wakeupCallbacks?.add(finish);
+		ctx.signal?.addEventListener("abort", finish, { once: true });
+		const poll = setInterval(() => {
+			if (shouldStop()) {
+				finish();
+			}
+		}, 250);
+		poll.unref();
+	});
+}
+
+function readDiskBgMeta(jobId: string): Record<string, unknown> | null {
+	return readDiskJobMeta(resolveBgRoot(), jobId);
 }
 
 function normalizePersistedBgMeta(diskMeta: Record<string, unknown>): Record<string, unknown> {
@@ -83,16 +164,7 @@ function normalizePersistedBgMeta(diskMeta: Record<string, unknown>): Record<str
 }
 
 function resolveBgRoot(): string {
-	const preferred = process.env.GEN2_BG_JOBS_DIR || "/scratch/bg-jobs";
-	try {
-		fs.mkdirSync(preferred, { recursive: true });
-		fs.accessSync(preferred, fs.constants.W_OK);
-		return preferred;
-	} catch {
-		const fallback = path.join(os.tmpdir(), "gen2-bg-jobs");
-		fs.mkdirSync(fallback, { recursive: true });
-		return fallback;
-	}
+	return resolveWritableDir("GEN2_BG_JOBS_DIR", "/scratch/bg-jobs", "gen2-bg-jobs");
 }
 
 function getHostSockPath(): string {
@@ -113,7 +185,7 @@ function getDeliveredNotesPath(): string {
 	}
 }
 
-function writeJsonAtomic(filePath: string, data: unknown): void {
+export function writeJsonAtomic(filePath: string, data: unknown): void {
 	try {
 		fs.mkdirSync(path.dirname(filePath), { recursive: true });
 		const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
@@ -144,7 +216,7 @@ function readTailText(filePath: string, maxLines: number, maxBytes = 8192): stri
 	}
 }
 
-function killProcessGroup(pid: number | null, immediate = false): void {
+export function killProcessGroup(pid: number | null, immediate = false): void {
 	if (!pid || pid <= 0) return;
 	try {
 		process.kill(-pid, immediate ? "SIGKILL" : "SIGTERM");
@@ -188,9 +260,9 @@ function serializeBgMeta(job: BgJob): Record<string, unknown> {
 	};
 }
 
-function hostSocketCall(operation: string, data: Record<string, unknown> = {}, timeoutMs = 1500): Promise<any | null> {
+export function hostSocketCall(operation: string, data: Record<string, unknown> = {}, timeoutMs = 1500): Promise<any | null> {
 	const sockPath = getHostSockPath();
-	if (!fs.existsSync(sockPath)) {
+	if (!sockPath || !fs.existsSync(sockPath)) {
 		return Promise.resolve(null);
 	}
 	return new Promise((resolve) => {
@@ -201,6 +273,13 @@ function hostSocketCall(operation: string, data: Record<string, unknown> = {}, t
 			clearTimeout(timer);
 			sock.destroy();
 			resolve(val);
+		};
+		const finishJson = (raw: string) => {
+			try {
+				finish(JSON.parse(raw));
+			} catch {
+				finish(null);
+			}
 		};
 		const sock = net.createConnection({ path: sockPath });
 		const timer = setTimeout(() => finish(null), timeoutMs);
@@ -218,21 +297,13 @@ function hostSocketCall(operation: string, data: Record<string, unknown> = {}, t
 			buf += chunk.toString("utf-8");
 			const nl = buf.indexOf("\n");
 			if (nl !== -1) {
-				try {
-					finish(JSON.parse(buf.slice(0, nl)));
-				} catch {
-					finish(null);
-				}
+				finishJson(buf.slice(0, nl));
 			}
 		});
 		sock.on("error", () => finish(null));
 		sock.on("end", () => {
 			if (!settled && buf.trim()) {
-				try {
-					finish(JSON.parse(buf.trim()));
-				} catch {
-					finish(null);
-				}
+				finishJson(buf.trim());
 			} else {
 				finish(null);
 			}
@@ -403,6 +474,62 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const processHostEventBatch = (
+		rows: any[] | undefined,
+		options: {
+			kind: "eval" | "dr";
+			wakeupSource: "host_eval" | "host_dr";
+			terminalStates: Set<string>;
+			seen: Set<string>;
+			baselineLoaded: boolean;
+			markBaselineLoaded: () => void;
+			notifyExisting: boolean;
+			extractId: (row: any) => string;
+			extractBaselineId: (row: any) => string;
+			extractState: (row: any) => string;
+			format: (row: any) => string;
+		},
+	) => {
+		if (!Array.isArray(rows)) return;
+		if (!options.baselineLoaded) {
+			options.markBaselineLoaded();
+			if (!options.notifyExisting) {
+				for (const row of rows) {
+					const id = options.extractBaselineId(row);
+					const state = options.extractState(row);
+					if (id && options.terminalStates.has(state)) {
+						options.seen.add(id);
+					}
+				}
+			}
+		}
+		for (const row of rows) {
+			const id = options.extractId(row);
+			const state = options.extractState(row);
+			if (!id || !options.terminalStates.has(state) || options.seen.has(id)) {
+				continue;
+			}
+			if (shuttingDown || watchersPaused || bridge?.watchersSuppressed) {
+				break;
+			}
+			options.seen.add(id);
+			try {
+				pi.sendMessage(
+					{
+						customType: "host_event",
+						content: options.format(row),
+						display: true,
+						details: { kind: options.kind, ...row },
+					},
+					{ triggerTurn: true, deliverAs: "followUp" },
+				);
+				emitWakeup(options.wakeupSource, id);
+			} catch {
+				// session closing
+			}
+		}
+	};
+
 	const pollHostEvents = async () => {
 		if (shuttingDown || pollInFlight || watchersPaused || bridge?.watchersSuppressed) return;
 		pollInFlight = true;
@@ -412,86 +539,40 @@ export default function (pi: ExtensionAPI) {
 			const notifyExisting = process.env.GEN2_NOTIFY_EXISTING_ON_START === "1";
 
 			const evalRes = await hostSocketCall("eval.list", {});
-			if (evalRes && Array.isArray(evalRes.evals)) {
-				if (!evalBaselineLoaded) {
+			processHostEventBatch(evalRes?.evals, {
+				kind: "eval",
+				wakeupSource: "host_eval",
+				terminalStates: TERMINAL_EVAL_STATES,
+				seen: seenTerminalEvals,
+				baselineLoaded: evalBaselineLoaded,
+				markBaselineLoaded: () => {
 					evalBaselineLoaded = true;
 					if (bridge) bridge.evalBaselineLoaded = true;
-					if (!notifyExisting) {
-						for (const row of evalRes.evals) {
-							if (row?.id && TERMINAL_EVAL_STATES.has(String(row.state))) {
-								seenTerminalEvals.add(String(row.id));
-							}
-						}
-					}
-				}
-				for (const row of evalRes.evals) {
-					const cid = typeof row?.id === "string" ? row.id : "";
-					const state = String(row?.state ?? "");
-					if (!cid || !TERMINAL_EVAL_STATES.has(state) || seenTerminalEvals.has(cid)) {
-						continue;
-					}
-					if (shuttingDown || watchersPaused || bridge?.watchersSuppressed) {
-						break;
-					}
-					seenTerminalEvals.add(cid);
-					try {
-						pi.sendMessage(
-							{
-								customType: "host_event",
-								content: formatEvalNotification(row),
-								display: true,
-								details: { kind: "eval", ...row },
-							},
-							{ triggerTurn: true, deliverAs: "followUp" },
-						);
-						emitWakeup("host_eval", cid);
-					} catch {
-						// session closing
-					}
-				}
-			}
+				},
+				notifyExisting,
+				extractId: (row) => (typeof row?.id === "string" ? row.id : ""),
+				extractBaselineId: (row) => (row?.id ? String(row.id) : ""),
+				extractState: (row) => String(row?.state ?? ""),
+				format: formatEvalNotification,
+			});
 
 			const drRes = await hostSocketCall("dr.list", {});
-			if (drRes && Array.isArray(drRes.jobs)) {
-				if (!drBaselineLoaded) {
+			processHostEventBatch(drRes?.jobs, {
+				kind: "dr",
+				wakeupSource: "host_dr",
+				terminalStates: TERMINAL_DR_STATES,
+				seen: seenTerminalDrs,
+				baselineLoaded: drBaselineLoaded,
+				markBaselineLoaded: () => {
 					drBaselineLoaded = true;
 					if (bridge) bridge.drBaselineLoaded = true;
-					if (!notifyExisting) {
-						for (const row of drRes.jobs) {
-							const jid = String(row?.job_id ?? row?.id ?? "");
-							const st = String(row?.status ?? row?.state ?? "");
-							if (jid && TERMINAL_DR_STATES.has(st)) {
-								seenTerminalDrs.add(jid);
-							}
-						}
-					}
-				}
-				for (const row of drRes.jobs) {
-					const jid = String(row?.job_id ?? row?.id ?? "");
-					const st = String(row?.status ?? row?.state ?? "");
-					if (!jid || !TERMINAL_DR_STATES.has(st) || seenTerminalDrs.has(jid)) {
-						continue;
-					}
-					if (shuttingDown || watchersPaused || bridge?.watchersSuppressed) {
-						break;
-					}
-					seenTerminalDrs.add(jid);
-					try {
-						pi.sendMessage(
-							{
-								customType: "host_event",
-								content: formatDrNotification(row),
-								display: true,
-								details: { kind: "dr", ...row },
-							},
-							{ triggerTurn: true, deliverAs: "followUp" },
-						);
-						emitWakeup("host_dr", jid);
-					} catch {
-						// session closing
-					}
-				}
-			}
+				},
+				notifyExisting,
+				extractId: (row) => String(row?.job_id ?? row?.id ?? ""),
+				extractBaselineId: (row) => String(row?.job_id ?? row?.id ?? ""),
+				extractState: (row) => String(row?.status ?? row?.state ?? ""),
+				format: formatDrNotification,
+			});
 		} finally {
 			pollInFlight = false;
 		}
@@ -559,6 +640,20 @@ export default function (pi: ExtensionAPI) {
 	bridge?.busyProbes?.add(busyProbe);
 	bridge?.watcherControllers?.add(watcherController);
 
+	const stopRunningBgJob = (job: BgJob, immediate: boolean): boolean => {
+		if (job.timeoutTimer) {
+			clearTimeout(job.timeoutTimer);
+			job.timeoutTimer = null;
+		}
+		if (job.status !== "running") return false;
+		job.stopRequested = true;
+		killProcessGroup(job.pid, immediate);
+		job.status = "stopped";
+		job.finishedAt = Date.now() / 1000;
+		writeJsonAtomic(job.metaPath, serializeBgMeta(job));
+		return true;
+	};
+
 	const onProcessExit = () => {
 		cleanupAll(true);
 	};
@@ -570,17 +665,7 @@ export default function (pi: ExtensionAPI) {
 		bridge?.watcherControllers?.delete(watcherController);
 		stopWatchers();
 		for (const job of bgJobs.values()) {
-			if (job.timeoutTimer) {
-				clearTimeout(job.timeoutTimer);
-				job.timeoutTimer = null;
-			}
-			if (job.status === "running") {
-				job.stopRequested = true;
-				killProcessGroup(job.pid, immediate);
-				job.status = "stopped";
-				job.finishedAt = Date.now() / 1000;
-				writeJsonAtomic(job.metaPath, serializeBgMeta(job));
-			}
+			stopRunningBgJob(job, immediate);
 		}
 	};
 
@@ -610,44 +695,18 @@ export default function (pi: ExtensionAPI) {
 	process.on("exit", onProcessExit);
 
 	pi.on("agent_before_settle", async (_event, ctx: ExtensionContext) => {
-		if (
-			shuttingDown ||
-			bridge?.shutdownSignaled ||
-			finishRequested ||
-			ctx.signal?.aborted ||
-			ctx.hasPendingMessages() ||
-			!hasRunningBg()
-		) {
-			return;
-		}
-		await new Promise<void>((resolve) => {
-			let done = false;
-			const finish = () => {
-				if (done) return;
-				done = true;
-				clearInterval(poll);
-				unsubWake();
-				bridge?.wakeupCallbacks?.delete(finish);
-				ctx.signal?.removeEventListener("abort", finish);
-				resolve();
-			};
-			const unsubWake = pi.events.on("gen2:wakeup", () => finish());
-			bridge?.wakeupCallbacks?.add(finish);
-			ctx.signal?.addEventListener("abort", finish, { once: true });
-			const poll = setInterval(() => {
-				if (
-					shuttingDown ||
-					bridge?.shutdownSignaled ||
-					finishRequested ||
-					ctx.signal?.aborted ||
-					ctx.hasPendingMessages() ||
-					!hasRunningBg()
-				) {
-					finish();
-				}
-			}, 250);
-			poll.unref();
-		});
+		await waitBeforeSettle(
+			pi,
+			ctx,
+			bridge,
+			() =>
+				shuttingDown ||
+				Boolean(bridge?.shutdownSignaled) ||
+				finishRequested ||
+				Boolean(ctx.signal?.aborted) ||
+				ctx.hasPendingMessages() ||
+				!hasRunningBg(),
+		);
 	});
 
 	pi.registerTool({
@@ -683,11 +742,7 @@ export default function (pi: ExtensionAPI) {
 				});
 			} catch (err) {
 				fs.closeSync(outFd);
-				return {
-					content: [{ type: "text", text: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }) }],
-					details: { ok: false },
-					isError: true,
-				};
+				return jsonToolResult({ ok: false, error: formatErrorMessage(err) }, { isError: true, pretty: false, details: { ok: false } });
 			}
 			fs.closeSync(outFd);
 
@@ -775,18 +830,14 @@ export default function (pi: ExtensionAPI) {
 				}
 			});
 
-			const payload = {
+			return jsonToolResult({
 				ok: true,
 				job_id: job.jobId,
 				pid: job.pid,
 				status: job.status,
 				cwd: job.cwd,
 				log_path: job.logPath,
-			};
-			return {
-				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-				details: payload,
-			};
+			});
 		},
 	});
 
@@ -800,35 +851,26 @@ export default function (pi: ExtensionAPI) {
 			if (params.job_id) {
 				const job = bgJobs.get(params.job_id);
 				if (job) {
-					const payload = {
+					return jsonToolResult({
 						ok: true,
 						...serializeBgMeta(job),
 						output_tail: readTailText(job.logPath, tailLines, 8192),
-					};
-					return {
-						content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-						details: payload,
-					};
+					});
 				}
 				const diskMeta = readDiskBgMeta(params.job_id);
 				if (diskMeta) {
 					const normalized = normalizePersistedBgMeta(diskMeta);
 					const logPath = typeof diskMeta.log_path === "string" ? diskMeta.log_path : "";
-					const payload = {
+					return jsonToolResult({
 						ok: true,
 						...normalized,
 						output_tail: logPath ? readTailText(logPath, tailLines, 8192) : "",
-					};
-					return {
-						content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-						details: payload,
-					};
+					});
 				}
-				return {
-					content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown bg job_id: ${params.job_id}` }) }],
-					details: { ok: false },
-					isError: true,
-				};
+				return jsonToolResult(
+					{ ok: false, error: `Unknown bg job_id: ${params.job_id}` },
+					{ isError: true, pretty: false, details: { ok: false } },
+				);
 			}
 			const jobsList: Record<string, unknown>[] = [];
 			const seen = new Set<string>();
@@ -847,11 +889,7 @@ export default function (pi: ExtensionAPI) {
 			} catch {
 				// ignore read errors
 			}
-			const payload = { ok: true, count: jobsList.length, jobs: jobsList };
-			return {
-				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-				details: payload,
-			};
+			return jsonToolResult({ ok: true, count: jobsList.length, jobs: jobsList });
 		},
 	});
 
@@ -863,30 +901,16 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params) {
 			const job = bgJobs.get(params.job_id);
 			if (!job) {
-				return {
-					content: [{ type: "text", text: JSON.stringify({ ok: false, error: `Unknown bg job_id: ${params.job_id}` }) }],
-					details: { ok: false },
-					isError: true,
-				};
+				return jsonToolResult(
+					{ ok: false, error: `Unknown bg job_id: ${params.job_id}` },
+					{ isError: true, pretty: false, details: { ok: false } },
+				);
 			}
-			const wasRunning = job.status === "running";
-			if (job.timeoutTimer) {
-				clearTimeout(job.timeoutTimer);
-				job.timeoutTimer = null;
-			}
+			const wasRunning = stopRunningBgJob(job, false);
 			if (wasRunning) {
-				job.stopRequested = true;
-				killProcessGroup(job.pid, false);
-				job.status = "stopped";
-				job.finishedAt = Date.now() / 1000;
-				writeJsonAtomic(job.metaPath, serializeBgMeta(job));
 				emitWakeup("bg_stop", job.jobId);
 			}
-			const payload = { ok: true, job_id: job.jobId, was_running: wasRunning, status: job.status };
-			return {
-				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-				details: payload,
-			};
+			return jsonToolResult({ ok: true, job_id: job.jobId, was_running: wasRunning, status: job.status });
 		},
 	});
 }

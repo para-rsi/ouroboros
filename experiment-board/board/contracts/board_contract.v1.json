@@ -1,0 +1,419 @@
+{
+  "capabilities": {
+    "final_selection_v2": 1,
+    "lifecycle_v2": 1,
+    "live_board_precedence_v2": 1,
+    "purity_memory_v2": 1,
+    "quota_routing_v2": 1,
+    "timeouts_v2": 1
+  },
+  "contract_version": "1.1.0",
+  "final_selection": {
+    "authoritative_relpath": "host/PLATFORM_FINAL_CONFIRMATION.json",
+    "compare_account_and_refs_on_dual_confirmed": true,
+    "compat_run_root_relpath": "PLATFORM_FINAL_CONFIRMATION.json",
+    "conflict_never_cancels_alert": true,
+    "critical_hours": 6.0,
+    "legacy_private_root_hint_only_relpath": "PLATFORM_FINAL_CONFIRMATION.json",
+    "missing_deadline_kaggle_status": "unknown",
+    "preserve_existing_urgent_on_missing_deadline": [
+      "critical_6h",
+      "urgent_24h"
+    ],
+    "require_non_empty_refs": true,
+    "statuses": [
+      "confirmed",
+      "critical_6h",
+      "urgent_24h",
+      "pending_manual_confirmation",
+      "unknown",
+      "not_applicable"
+    ],
+    "urgent_hours": 24.0
+  },
+  "lifecycle": {
+    "active_phases": [
+      "init",
+      "starting",
+      "research",
+      "waiting_for_help",
+      "waiting_for_quota",
+      "waiting_for_platform",
+      "platform_followup"
+    ],
+    "authoritative_terminal_overrides_stale_live": true,
+    "crashed_with_unverified_box_keeps_gpu_lease": true,
+    "followup_stopped_box_active_no_gpu": true,
+    "heartbeat_stale_warn_sec": 300,
+    "phase_to_effective_status": {
+      "exited": "crashed",
+      "fault": "crashed",
+      "init": "running",
+      "platform_followup": "running",
+      "research": "running",
+      "sealed": "completed",
+      "sealed_with_error": "completed_with_error",
+      "starting": "running",
+      "waiting_for_help": "running",
+      "waiting_for_platform": "running",
+      "waiting_for_quota": "running"
+    },
+    "phase_to_lifecycle_state": {
+      "exited": "crashed",
+      "fault": "fault",
+      "init": "active",
+      "platform_followup": "active",
+      "research": "active",
+      "sealed": "sealed",
+      "starting": "active",
+      "waiting_for_help": "active",
+      "waiting_for_platform": "active",
+      "waiting_for_quota": "active"
+    },
+    "terminal_phases": [
+      "sealed",
+      "fault",
+      "exited",
+      "expired",
+      "stopped"
+    ],
+    "unverified_container_removal_keeps_gpu_lease": true,
+    "waiting_phases": [
+      "waiting_for_help",
+      "waiting_for_quota",
+      "waiting_for_platform"
+    ]
+  },
+  "live_board_fields": {
+    "budget": {
+      "source_rule": "live_key_presence_never_overrides_cost_summary",
+      "type": "object_or_null"
+    },
+    "dev_champion": {
+      "source_rule": "live_key_presence_wins",
+      "type": "object_or_null"
+    },
+    "eval_queue": {
+      "source_rule": "live_key_presence_empty_clears",
+      "type": "count_dict"
+    },
+    "final_selection_status": {
+      "source_rule": "recompute_final_selection",
+      "type": "derived_string"
+    },
+    "public_lb_pending": {
+      "source_rule": "board_primary",
+      "type": "mapping_candidate_to_list"
+    },
+    "public_lb_verified": {
+      "source_rule": "newer_verified_board_receipt_else_live_key_presence",
+      "type": "object_or_null"
+    },
+    "subscription_quota": {
+      "source_rule": "board_primary",
+      "type": "object_or_null"
+    },
+    "tool_errors": {
+      "source_rule": "live_key_presence_empty_clears",
+      "type": "count_dict"
+    }
+  },
+  "producer": "rsi-system-agent",
+  "producer_version": "0.1.7",
+  "purity": {
+    "carryover_mount_tokens": [
+      "carryover",
+      "pre-pause",
+      "prior",
+      "history",
+      "prev-round",
+      "archive",
+      "checkpoint",
+      "warm",
+      "resume",
+      "solution",
+      "baseline"
+    ],
+    "memory_sources_count_as_carryover": true,
+    "tags": [
+      "greenfield_pure",
+      "custom_hybrid",
+      "warm_carryover",
+      "warm_stripped_clean",
+      "resume"
+    ]
+  },
+  "quota_routing": {
+    "agy_forbidden_regex": "(?:antigravity|\\bagy\\b|agy[-_/]|[-_/]agy)",
+    "collect_empty_bucket_window_kind": true,
+    "custom_model_allowed_route_modes": {
+      "alt_worker": [],
+      "director": [
+        "rsi_only",
+        "personal_only"
+      ],
+      "subagent": [
+        "rsi_only",
+        "personal_only"
+      ],
+      "visual_judge": [
+        "rsi_only",
+        "personal_only"
+      ]
+    },
+    "missing_credits_available_value": null,
+    "model_aliases": {
+      "deepseek-v4-1-flash-261017": "deepseek-v4.1-flash-1017",
+      "phanrouter-deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-1017",
+      "phanrouter-pr-o-6.2-sol": "gpt-6.2-sol",
+      "pr-o-6.2-sol": "gpt-6.2-sol"
+    },
+    "payload_precedence": [
+      "environment_quotas_valid_buckets",
+      "total_remaining_credits",
+      "remaining_credits"
+    ],
+    "pool_model_map": {
+      "claude-fable-5-2": {
+        "personal": "claude-fable-5-2"
+      },
+      "claude-opus-5-5": {
+        "personal": "claude-opus-5-5"
+      },
+      "claude-sonnet-5-5": {
+        "personal": "claude-sonnet-5-5"
+      },
+      "deepseek-v4.1-flash-1017": {
+        "personal": "deepseek-v4.1-flash-1017",
+        "rsi_api": "phanrouter-deepseek-v4.1-flash-1017"
+      },
+      "gpt-6.2-astra": {
+        "personal": "gpt-6.2-astra",
+        "subscription": "gpt-6.2-astra"
+      },
+      "gpt-6.2-sol": {
+        "personal": "gpt-6.2-sol",
+        "rsi_api": "phanrouter-PR-O-6.2-sol",
+        "subscription": "gpt-6.2-sol"
+      },
+      "gpt-6.3-astra": {
+        "personal": "gpt-6.3-astra",
+        "subscription": "gpt-6.3-astra"
+      }
+    },
+    "probe_error_available_value": false,
+    "reserves": {
+      "default_daily_or_unknown": 8000,
+      "default_monthly": 150000,
+      "hysteresis_credits": 500,
+      "max_reserve_credits": 1050000
+    },
+    "role_compat_matrix": {
+      "alt_worker": {
+        "claude-fable-5-2": [
+          "personal_only"
+        ],
+        "claude-opus-5-5": [
+          "personal_only"
+        ]
+      },
+      "director": {
+        "deepseek-v4.1-flash-1017": [
+          "personal_then_rsi",
+          "rsi_only",
+          "personal_only"
+        ],
+        "gpt-6.2-astra": [
+          "subscription_only",
+          "personal_then_subscription",
+          "personal_only"
+        ],
+        "gpt-6.2-sol": [
+          "personal_then_rsi",
+          "personal_then_subscription",
+          "rsi_only",
+          "personal_only",
+          "subscription_only"
+        ],
+        "gpt-6.3-astra": [
+          "subscription_only"
+        ]
+      },
+      "subagent": {
+        "deepseek-v4.1-flash-1017": [
+          "personal_then_rsi",
+          "rsi_only",
+          "personal_only"
+        ],
+        "gpt-6.2-astra": [
+          "personal_then_subscription",
+          "subscription_only",
+          "personal_only"
+        ],
+        "gpt-6.2-sol": [
+          "personal_then_rsi",
+          "personal_then_subscription",
+          "rsi_only",
+          "personal_only",
+          "subscription_only"
+        ]
+      },
+      "visual_judge": {
+        "claude-sonnet-5-5": [
+          "personal_only"
+        ],
+        "deepseek-v4.1-flash-1017": [
+          "personal_then_rsi",
+          "rsi_only",
+          "personal_only"
+        ],
+        "gpt-6.2-sol": [
+          "personal_then_rsi",
+          "rsi_only",
+          "personal_only"
+        ]
+      }
+    },
+    "route_mode_pools": {
+      "personal_only": [
+        "personal"
+      ],
+      "personal_then_rsi": [
+        "personal",
+        "rsi_api"
+      ],
+      "personal_then_subscription": [
+        "personal",
+        "subscription"
+      ],
+      "rsi_only": [
+        "rsi_api"
+      ],
+      "subscription_only": [
+        "subscription"
+      ]
+    },
+    "route_modes": [
+      "personal_then_rsi",
+      "personal_then_subscription",
+      "personal_only",
+      "rsi_only",
+      "subscription_only"
+    ],
+    "valid_pools": [
+      "personal",
+      "rsi_api",
+      "subscription"
+    ],
+    "valid_roles": [
+      "director",
+      "subagent",
+      "visual_judge",
+      "alt_worker"
+    ],
+    "valid_zero_available_value": true,
+    "window_conflict_policy": "monthly_wins"
+  },
+  "schema": "rsi-board-contract/v1",
+  "skills": {
+    "default_skills_dir_by_line": {
+      "darvin": "/mnt/zt/disk4/runtimes/rsi-skills-2.0.1/skills",
+      "kaggle-live": "/mnt/zt/disk4/runtimes/rsi-skills-2.0.2/skills",
+      "rsi-research": "/mnt/zt/disk4/runtimes/rsi-skills-2.0.2/skills"
+    }
+  },
+  "timeouts": {
+    "bounds": {
+      "delivery_timeout": {
+        "max": 3600,
+        "min": 1
+      },
+      "score_timeout": {
+        "max": 14400,
+        "min": 1
+      }
+    },
+    "contract_eval_timeout_keys": [
+      "eval_timeouts",
+      "score_timeout",
+      "delivery_timeout"
+    ],
+    "excluded_contract_stage_timeout_key": "timeouts",
+    "line_defaults": {
+      "darvin": {
+        "delivery_timeout": 30,
+        "score_timeout": 60
+      },
+      "kaggle-live": {
+        "delivery_timeout": 240,
+        "score_timeout": 600
+      },
+      "rsi-research": {
+        "delivery_timeout": 240,
+        "score_timeout": 600
+      }
+    },
+    "precedence": [
+      "resume_frozen_if_omitted",
+      "explicit_per_field",
+      "task_defaults",
+      "task_compat_overrides",
+      "line_defaults"
+    ],
+    "strict_int_no_bool_no_str": true,
+    "task_overrides": {
+      "action314": {
+        "delivery_timeout": 60,
+        "score_timeout": 120
+      },
+      "asr277": {
+        "delivery_timeout": 60,
+        "score_timeout": 120
+      },
+      "enveda": {
+        "delivery_timeout": 300,
+        "score_timeout": 900
+      },
+      "enveda-casmi26-molecule-id-mass-spectra": {
+        "delivery_timeout": 300,
+        "score_timeout": 900
+      },
+      "face255": {
+        "delivery_timeout": 60,
+        "score_timeout": 120
+      },
+      "google-verifiable-quantum-circuit-compilation": {
+        "delivery_timeout": 120,
+        "score_timeout": 1200
+      },
+      "name-that-llm": {
+        "delivery_timeout": 300,
+        "score_timeout": 900
+      },
+      "ntl": {
+        "delivery_timeout": 300,
+        "score_timeout": 900
+      },
+      "obstacle270": {
+        "delivery_timeout": 30,
+        "score_timeout": 60
+      },
+      "quantum": {
+        "delivery_timeout": 120,
+        "score_timeout": 1200
+      },
+      "rogii-2-wellbore-curve-tracing": {
+        "delivery_timeout": 120,
+        "score_timeout": 300
+      },
+      "rogii2": {
+        "delivery_timeout": 120,
+        "score_timeout": 300
+      },
+      "vop294": {
+        "delivery_timeout": 60,
+        "score_timeout": 120
+      }
+    }
+  }
+}

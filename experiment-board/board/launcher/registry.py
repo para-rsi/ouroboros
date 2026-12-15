@@ -21,10 +21,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from board.tree_handoff import discover_published_trees
+from board.tree_handoff import (
+    discover_published_trees,
+    resolve_u_local_dir_state,
+    u_local_part_revoked,
+)
+from board.launcher.host import resolve_runner_capabilities
 from board.launcher.memory import (
     build_target_memory_sources,
-    probe_runner_memory_context_support,
+    normalize_trusted_direction,
     sanitize_public_memory_sources,
 )
 from board.launcher.schema import (
@@ -47,6 +52,7 @@ from board.launcher.schema import (
     _compute_gen2_artifact_hash,
     _contract_forbids_platform_submission,
     _resolve_task_timeouts,
+    _validate_timeout_value,
     _stop_semantics_for_line,
 )
 from board.launcher.store import (
@@ -78,6 +84,80 @@ _TOOL_DEFAULT_KEYS = (
 )
 
 
+def _resolve_kaggle_trusted_direction(
+    doc: Dict[str, Any],
+    task_dir: Path,
+) -> Tuple[Optional[int], str, Optional[str]]:
+    """Resolve Kaggle direction by cross-checking task contract direction against VALIDATION_LOCK.json."""
+    contract_dir = normalize_trusted_direction(doc.get("direction") if "direction" in doc else doc.get("metric_direction"))
+    lock_dir: Optional[int] = None
+    lock_candidates: List[Path] = []
+    val_root = doc.get("validation_root")
+    if isinstance(val_root, str) and val_root.strip():
+        lock_candidates.append(Path(val_root.strip()) / "VALIDATION_LOCK.json")
+    lock_candidates.append(task_dir / "VALIDATION_LOCK.json")
+    lock_candidates.append(task_dir / "validation" / "VALIDATION_LOCK.json")
+    for cand in lock_candidates:
+        ldoc = _read_json_safe(cand)
+        if isinstance(ldoc, dict):
+            raw_ld = ldoc.get("direction") if "direction" in ldoc else ldoc.get("metric_direction")
+            parsed_ld = normalize_trusted_direction(raw_ld)
+            if parsed_ld is not None:
+                lock_dir = parsed_ld
+                break
+
+    if contract_dir is not None and lock_dir is not None and contract_dir != lock_dir:
+        return (
+            None,
+            "conflict",
+            f"赛题契约 direction ({contract_dir}) 与 VALIDATION_LOCK direction ({lock_dir}) 冲突，已关闭自动择优",
+        )
+    if lock_dir is not None:
+        return lock_dir, "validation_lock", None
+    if contract_dir is not None:
+        return contract_dir, "contract", None
+    return (
+        None,
+        "unknown",
+        "赛题契约与 VALIDATION_LOCK 均缺少可信 direction 声明，已关闭自动择优，请手动选择起点",
+    )
+
+
+def _extract_valid_task_timeout_defaults(raw_doc: Any) -> Dict[str, int]:
+    """Extract per-field valid integer timeout defaults from `eval_timeouts` / top-level fields (NEW-P1-8).
+
+    Never reads KaggleBridge stage `timeouts` as local eval timeouts; validates against contract bounds.
+    """
+    out: Dict[str, int] = {}
+    if not isinstance(raw_doc, dict):
+        return out
+    t_sub = raw_doc.get("eval_timeouts") if isinstance(raw_doc.get("eval_timeouts"), dict) else {}
+    for field_name in ("score_timeout", "delivery_timeout"):
+        if field_name in t_sub:
+            val = t_sub.get(field_name)
+        elif field_name in raw_doc:
+            val = raw_doc.get(field_name)
+        else:
+            continue
+        try:
+            out[field_name] = _validate_timeout_value(field_name, val)
+        except ValueError:
+            continue
+    return out
+
+
+def _extract_frozen_timeout(lp: Any, field_name: str) -> Optional[int]:
+    """Extract a frozen integer timeout from LAUNCH_POLICY.json for catalog resumable_runs (NEW-P2-3)."""
+    if not isinstance(lp, dict):
+        return None
+    tb = lp.get("timing_budget") if isinstance(lp.get("timing_budget"), dict) else {}
+    raw = tb.get(field_name) if field_name in tb else lp.get(field_name)
+    try:
+        return _validate_timeout_value(field_name, raw)
+    except ValueError:
+        return None
+
+
 def _seed_issue(doc: Dict[str, Any]) -> Optional[str]:
     # Mirror the Host Type C lock gate when choosing the default and clean skeleton.
     if doc.get("type") == "type_c" and doc.get("validation_root") and doc.get("t0_dev_score") is not None:
@@ -92,12 +172,6 @@ def _seed_issue(doc: Dict[str, Any]) -> Optional[str]:
 def _kaggle_startpoint_submission_ban(contract: Dict[str, Any], rules_path: Path) -> Optional[str]:
     if contract.get("workspace_snapshot") is not None:
         return "快照对照仅限本地，禁止平台提交"
-    # Item #278 authorizes online submissions for new NTL runs under the Board account gate.
-    if (contract.get("competition") == "name-that-llm"
-            and contract.get("round_id") in ("ntl-oot15-v2.1", "ntl-oot15-v2-pack")
-            and contract.get("platform_submissions_disabled_reason") ==
-            "Default online_submit=false for ntl-oot15-v2; requires explicit owner approval before enabling lilac1996."):
-        return None
     return _contract_forbids_platform_submission(contract, rules_path)
 
 
@@ -431,9 +505,10 @@ class LauncherRegistryMixin:
     ) -> List[Dict[str, Any]]:
         """Discover strictly read-only published U-Local `DEV_BRIEF_NEXT.md` files (NEVER contract DEV_BRIEF.md or work/ drafts).
 
-        Strictly whitelists ONLY `<output_root>/<run_id>/u-local/DEV_BRIEF_NEXT.md` (Scheme A) and
-        `<output_root>/<run_id>/DEV_BRIEF_NEXT.md`, acquires shared `LOCK_SH` on `.u-local.publish.lock`
-        when present, and strictly matches `(run_id, competition/target)` to prevent cross-competition bleed.
+        Resolves `<output_root>/<run_id>/u-local/CURRENT.json` -> `generations/<generation_id>/DEV_BRIEF_NEXT.md`
+        (fail-closed on corrupt pointer; read-only legacy flat `u-local/DEV_BRIEF_NEXT.md` fallback ONLY when
+        `CURRENT.json` is absent). Enforces `LOCK_SH` on `.u-local.publish.lock` and uniform P0-3 revocation
+        via `PUBLISH_STATE.json`. Stops discovering legacy root `<run_id>/DEV_BRIEF_NEXT.md` rejected by Runner.
         """
         briefs: List[Dict[str, Any]] = []
         seen_run_digest: set[Tuple[str, str]] = set()
@@ -441,13 +516,12 @@ class LauncherRegistryMixin:
         comp_low = (competition or "").strip().lower()
 
         output_root = self.darvin_output_root if line == "darvin" else self.kaggle_output_root
-        candidates: List[Tuple[Path, Path, bool]] = []  # (file_path, owning_root, is_scheme_a)
+        root_res = output_root.resolve()
+        u_dirs: List[Path] = []
 
         if output_root.is_dir():
-            for p in output_root.glob("*/u-local/DEV_BRIEF_NEXT.md"):
-                candidates.append((p, output_root, True))
-            for p in output_root.glob("*/DEV_BRIEF_NEXT.md"):
-                candidates.append((p, output_root, False))
+            for p in output_root.glob("*/u-local"):
+                u_dirs.append(p)
 
         # Check discovered historical Gen 2 runs that belong to this line's output root
         for r in gen2_runs:
@@ -456,48 +530,23 @@ class LauncherRegistryMixin:
             rdir_raw = str(r.get("run_dir") or "").strip()
             if not rdir_raw:
                 continue
-            rdir = _safe_resolve_under(Path(rdir_raw), [output_root], expect="dir")
-            if rdir is not None and rdir.parent == output_root.resolve():
-                cand_a = rdir / "u-local" / "DEV_BRIEF_NEXT.md"
-                if cand_a.is_file():
-                    candidates.append((cand_a, output_root, True))
-                cand = rdir / "DEV_BRIEF_NEXT.md"
-                if cand.is_file():
-                    candidates.append((cand, output_root, False))
+            rdir = _safe_resolve_under(Path(rdir_raw), [root_res], expect="dir")
+            if rdir is not None and rdir.parent == root_res:
+                cand_u = rdir / "u-local"
+                if cand_u.is_dir() and not cand_u.is_symlink():
+                    u_dirs.append(cand_u)
 
-        valid_files: List[Tuple[Path, Path, bool]] = []
-        for cand, owner_root, is_scheme_a in candidates:
-            if cand.name != "DEV_BRIEF_NEXT.md":
+        uniq_u_dirs: Dict[str, Path] = {}
+        for u_cand in u_dirs:
+            if u_cand.is_symlink() or not u_cand.is_dir():
                 continue
-            resolved = _safe_resolve_under(cand, [owner_root], expect="file")
-            if resolved is None:
+            resolved_u = _safe_resolve_under(u_cand, [root_res], expect="dir")
+            if resolved_u is None:
                 continue
-            root_res = owner_root.resolve()
-            rel_parts = resolved.relative_to(root_res).parts
-            # Strictly whitelist published paths only: (<run_id>, "u-local", "DEV_BRIEF_NEXT.md") or (<run_id>, "DEV_BRIEF_NEXT.md")
-            # Explicitly reject any work/ drafts or staging directories!
-            if "work" in rel_parts or any(part.startswith(".") for part in rel_parts):
+            rel_u = resolved_u.relative_to(root_res).parts
+            if len(rel_u) != 2 or rel_u[1] != "u-local" or any(part.startswith(".") for part in rel_u):
                 continue
-            if len(rel_parts) == 3:
-                if rel_parts[1] != "u-local" or rel_parts[2] != "DEV_BRIEF_NEXT.md":
-                    continue
-                is_scheme_a = True
-            elif len(rel_parts) == 2:
-                if rel_parts[1] != "DEV_BRIEF_NEXT.md":
-                    continue
-                is_scheme_a = False
-            else:
-                continue
-            valid_files.append((resolved, root_res, is_scheme_a))
-
-        # Prefer Scheme A before deduplicating identical copies. Read mtimes under the publish lock.
-        uniq: Dict[str, Tuple[Path, Path, bool]] = {}
-        for fp, root, is_scheme_a in valid_files:
-            key = str(fp)
-            if key not in uniq or is_scheme_a:
-                uniq[key] = (fp, root, is_scheme_a)
-
-        ordered = sorted(uniq.values(), key=lambda item: item[2], reverse=True)
+            uniq_u_dirs[str(resolved_u)] = resolved_u
 
         def _matches_target_value(val: str) -> bool:
             s = (val or "").strip().lower()
@@ -513,22 +562,29 @@ class LauncherRegistryMixin:
                     return True
             return any(tok in s for tok in comp_tokens)
 
-        for fp, root, is_scheme_a in ordered:
-            rel_parts = fp.relative_to(root).parts
-            run_id_name = rel_parts[0]
-            run_dir_p = root / run_id_name
+        for u_local_dir in sorted(uniq_u_dirs.values(), key=lambda p: str(p)):
+            run_dir_p = u_local_dir.parent
+            run_id_name = run_dir_p.name
             lock_p = run_dir_p / ".u-local.publish.lock"
             lock_fd: Optional[int] = None
             try:
                 if lock_p.is_file() and not lock_p.is_symlink():
                     lock_fd = os.open(str(lock_p), os.O_RDONLY)
                     fcntl.flock(lock_fd, fcntl.LOCK_SH)
-                if not fp.is_file() or fp.is_symlink():
+
+                u_state = resolve_u_local_dir_state(u_local_dir, lock_already_held=True)
+                if not u_state["ok"] or u_state["payload_dir"] is None:
+                    continue
+                if u_local_part_revoked(u_state["publish_state"], "brief"):
+                    continue
+                payload_dir = Path(u_state["payload_dir"])
+                fp = _safe_resolve_under(payload_dir / "DEV_BRIEF_NEXT.md", [root_res], expect="file")
+                if fp is None or not fp.is_file() or fp.is_symlink():
                     continue
 
                 # Structured identity check first: exact (run_id, competition/target) match prevents cross-competition bleed
                 meta_matched: Optional[bool] = None
-                pub_meta_p = run_dir_p / "u-local" / "PUBLISH_META.json"
+                pub_meta_p = payload_dir / "PUBLISH_META.json"
                 if pub_meta_p.is_file() and not pub_meta_p.is_symlink():
                     pmeta = _read_json_safe(pub_meta_p) or {}
                     p_rid = str(pmeta.get("run_id") or "").strip()
@@ -542,15 +598,14 @@ class LauncherRegistryMixin:
                     if any(x.strip() for x in p_targets):
                         meta_matched = any(_matches_target_value(x) for x in p_targets)
 
-                sidecar_dir = run_dir_p / "u-local" if is_scheme_a or (run_dir_p / "u-local/U_REPORT.json").is_file() else run_dir_p
-                urep_p = sidecar_dir / "U_REPORT.json"
+                urep_p = payload_dir / "U_REPORT.json"
                 udoc = (_read_json_safe(urep_p) or {}) if not urep_p.is_symlink() else {}
                 if udoc.get("run_id") not in (None, "", run_id_name) or udoc.get("status") not in (None, "ok", "degraded"):
                     continue
                 u_comp = str(udoc.get("competition") or udoc.get("task") or "").strip()
                 if meta_matched is None and u_comp and u_comp.lower() not in ("kaggle", "darvin"):
                     meta_matched = _matches_target_value(u_comp)
-                promotion_p = sidecar_dir / "T0_PROMOTION.json"
+                promotion_p = payload_dir / "T0_PROMOTION.json"
                 promotion = (_read_json_safe(promotion_p) or {}) if not promotion_p.is_symlink() else {}
                 if promotion.get("run_id") not in (None, "", run_id_name):
                     promotion = {}
@@ -598,7 +653,7 @@ class LauncherRegistryMixin:
                 continue
             if content_digest:
                 seen_run_digest.add((run_bucket, content_digest))
-            rel = str(fp.relative_to(root))
+            rel = f"{run_id_name}/u-local/DEV_BRIEF_NEXT.md"
             bid = "u-brief:" + hashlib.sha1(rel.encode("utf-8")).hexdigest()[:10]
             size_txt = f"{st.st_size / 1024:.1f} KB" if st.st_size >= 1024 else f"{st.st_size} B"
             time_txt = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -606,10 +661,10 @@ class LauncherRegistryMixin:
                 {
                     "id": bid,
                     "label": f"{run_id_name} · {score_summary} · {size_txt} · {time_txt}",
-                    "kind": "u_local_scheme_a" if is_scheme_a else "u_local_next",
+                    "kind": "u_local_scheme_a",
                     "source_label": rel,
                     "path": fp,
-                    "owner_root": root,
+                    "owner_root": root_res,
                     "mtime": st.st_mtime,
                     "size_bytes": st.st_size,
                     "degraded": udoc.get("status") == "degraded",
@@ -621,23 +676,9 @@ class LauncherRegistryMixin:
 
     @staticmethod
     def _competition_tokens(competition: str) -> List[str]:
-        low = (competition or "").strip().lower()
-        tokens = [low]
-        if "quantum" in low:
-            tokens.extend(["quantum", "google-verifiable-quantum-circuit-compilation"])
-        if "name-that-llm" in low or "ntl" in low:
-            tokens.extend(["ntl", "name-that-llm"])
-        if "enveda" in low or "casmi" in low:
-            tokens.extend(["enveda", "casmi"])
-        if "rogii" in low or "wellbore" in low:
-            tokens.extend(["rogii2", "rogii-2-wellbore-curve-tracing"])
-        if "word_329" in low or "word329" in low:
-            tokens.extend(["word_329", "word329", "word-329"])
-        elif "word" in low:
-            tokens.extend(["word_delivery", "word-delivery", "word-docx-dev", "word-dr"])
-        if "ppt" in low or "322" in low:
-            tokens.extend(["ppt322", "ppt-322"])
-        return list(dict.fromkeys(t for t in tokens if t))
+        from board.benchmarks import competition_alias_tokens
+
+        return competition_alias_tokens(competition)
 
 
     def _discover_resumable_runs(
@@ -931,6 +972,7 @@ class LauncherRegistryMixin:
                 asset_policy = td / "asset_policy.json"
                 ro_map = doc.get("readonly") if isinstance(doc.get("readonly"), dict) else {}
                 ro_mounts = sorted(str(k) for k in ro_map.keys() if str(k).strip())
+                sp_dir, sp_dir_source, sp_dir_warn = _resolve_kaggle_trusted_direction(doc, td)
                 startpoints.append(
                     {
                         "id": f"task:{td.name}",
@@ -945,6 +987,9 @@ class LauncherRegistryMixin:
                         "t0_dev_score": t0_score,
                         "t0_entry": str(doc.get("t0_entry") or "").strip() or None,
                         "metric": str(doc.get("metric") or "").strip() or None,
+                        "direction": sp_dir,
+                        "direction_source": sp_dir_source,
+                        "direction_warning": sp_dir_warn,
                         "fixed_split": str(doc.get("fixed_split") or "").strip() or None,
                         "competition_type": str(doc.get("type") or "").strip() or None,
                         "readonly_mounts": ro_mounts,
@@ -965,12 +1010,12 @@ class LauncherRegistryMixin:
                         "gpu_count": int(gpu_doc.get("gpu_count") or 1),
                         "online_tools": online_tools,
                         "account_allowlist": list(platform.get("allowed_accounts") or ()),
-                        "test_pool": (not ban_reason and not sp_main_only and (doc.get("type") == "direct_zip" or
-                            doc.get("round_id") in ("ntl-oot15-v2.1", "ntl-oot15-v2-pack"))),
+                        "test_pool": (not ban_reason and not sp_main_only and doc.get("type") == "direct_zip"),
                         "platform_submissions_disabled": ban_reason is not None,
                         "platform_submissions_disabled_reason": ban_reason,
                         "has_valid_seed": not issues[td],
                         "snapshot": doc.get("workspace_snapshot") is not None,
+                        "eval_timeouts": _extract_valid_task_timeout_defaults(doc),
                     }
                 )
             # Clean greenfield seed entry: bind a REAL independent read-only skeleton dir + structured public data allowlist
@@ -988,9 +1033,9 @@ class LauncherRegistryMixin:
             all_ro_keys = sorted(str(k) for k in raw_ro.keys() if str(k).strip())
             stripped_carryover = [k for k in all_ro_keys if k not in set(clean_public_allowlist)]
             _clean_shared_keys = (
-                "metric", "fixed_split", "competition_type", "task_dir", "contract_path",
+                "metric", "direction", "direction_source", "direction_warning", "fixed_split", "competition_type", "task_dir", "contract_path",
                 "platform_config_path", "asset_policy_path", "rules_path", "auth_mode", "pi_api", "model", "astra63", "contract_subagent", "allowed_models",
-                "submission_deadline", "min_free_gib", "gpu_count",
+                "submission_deadline", "min_free_gib", "gpu_count", "eval_timeouts",
                 "platform_submissions_disabled", "platform_submissions_disabled_reason", "test_pool", "account_allowlist",
             )
             startpoints.append(
@@ -1035,7 +1080,11 @@ class LauncherRegistryMixin:
             default_sub_cost = float(mb.get("subagent_max_cost_usd") or 250.0)
             default_sub_prof = "rsi-lab-kaggle-provider" if "rsi-lab-kaggle-provider" in env_profiles else (next(iter(env_profiles), ""))
             comp_type = str(latest_doc.get("type") or "type_c")
-            task_timeouts = _resolve_task_timeouts(comp, "kaggle")
+            task_timeouts = _resolve_task_timeouts(
+                comp,
+                "kaggle",
+                task_defaults=_extract_valid_task_timeout_defaults(latest_doc),
+            )
             default_score_timeout = task_timeouts["score_timeout"]
             default_delivery_timeout = task_timeouts["delivery_timeout"]
             latest_ban_reason = latest_sp.get("platform_submissions_disabled_reason")
@@ -1095,7 +1144,7 @@ class LauncherRegistryMixin:
                 "min_free_gib": int(contract_min_free) if contract_min_free.is_integer() else contract_min_free,
                 "cpus": 16,
                 "memory_gib": 64,
-                "shm_gib": 32 if "enveda" not in comp.lower() else 16,
+                "shm_gib": int(_PARAM_BY_KEY["shm_gib"]["default"]),
                 "pids": 1024,
                 "auth_mode": contract_auth_mode,
                 "model": latest_sp["model"],
@@ -1155,13 +1204,16 @@ class LauncherRegistryMixin:
                                    "handoff": handoff, "config_file": cfg})
             supported_keys = [p["key"] for p in _PARAM_SCHEMA_LIST if "kaggle" in p["lines"]]
             stop_sem = _stop_semantics_for_line("kaggle")
-            kaggle_mem_caps = probe_runner_memory_context_support(kaggle_script, workdir=self.kaggle_repo_dir, line="kaggle")
+            kaggle_runner_caps = resolve_runner_capabilities(kaggle_script, workdir=self.kaggle_repo_dir, line="kaggle")
             targets[tid] = {
                 "id": tid,
                 "line": "kaggle",
                 "name": comp,
                 "slug": comp,
                 "metric": latest_doc.get("metric"),
+                "direction": latest_sp.get("direction"),
+                "direction_source": latest_sp.get("direction_source"),
+                "direction_warning": latest_sp.get("direction_warning"),
                 "competition_type": comp_type,
                 "competition_deadline_utc": latest_doc.get("submission_deadline"),
                 "test_account": None if main_only_contract else (selected_acct or (allowed_accts[0] if allowed_accts else None)),
@@ -1201,8 +1253,10 @@ class LauncherRegistryMixin:
                     "supports_host_profile": True,
                     "supports_greenfield": True,
                     "supports_resume": True,
-                    "supports_memory_v2": kaggle_mem_caps["supports_memory_v2"],
-                    "supports_context_reset": kaggle_mem_caps["supports_context_reset"],
+                    "supports_memory_v2": kaggle_runner_caps["supports_memory_v2"],
+                    "supports_context_reset": kaggle_runner_caps["supports_context_reset"],
+                    "supports_pool_routing": kaggle_runner_caps["supports_pool_routing"],
+                    "capabilities_source": kaggle_runner_caps["source"],
                     "preflight_mode": "host_profile",
                     "clean_startpoint_id": clean_sp_id,
                     "warm_startpoint_id": warm_sp_id,
@@ -1508,6 +1562,21 @@ class LauncherRegistryMixin:
                 tot_c = deliv.get("cases_total")
                 score_lbl = f"dev={float(dscore):.6f}" if isinstance(dscore, (int, float)) and not isinstance(dscore, bool) else "dev=?"
                 hard_lbl = f" · {hard_p}/{tot_c} 硬通过" if (hard_p is not None and tot_c is not None) else ""
+                # NEW-P1-10: Preserve original trusted receipt direction evidence (never let task defaults overwrite conflicts)
+                priv_judge_doc = _read_json_safe(priv_run_p.parent / "JUDGE.json") or {}
+                d_judge = priv_judge_doc.get("darvin") if isinstance(priv_judge_doc.get("darvin"), dict) else {}
+                cand_dirs: List[int] = []
+                for raw_d_src in (
+                    hdoc.get("direction") if "direction" in hdoc else hdoc.get("metric_direction"),
+                    deliv.get("direction") if "direction" in deliv else deliv.get("metric_direction"),
+                    d_judge.get("direction") if "direction" in d_judge else d_judge.get("metric_direction"),
+                    run_doc.get("direction") if isinstance(run_doc, dict) else None,
+                ):
+                    nd = normalize_trusted_direction(raw_d_src)
+                    if nd is not None and nd not in cand_dirs:
+                        cand_dirs.append(nd)
+                champ_dir_conflict = len(cand_dirs) > 1
+                champ_raw_dir = cand_dirs[0] if len(cand_dirs) == 1 else None
                 out.append(
                     {
                         "id": f"word-champ:{wr.name}:{cid[:14]}",
@@ -1524,6 +1593,9 @@ class LauncherRegistryMixin:
                         "t0_entry": cid,
                         "round_id": wr.name,
                         "has_valid_seed": True,
+                        "direction": champ_raw_dir,
+                        "raw_direction": champ_raw_dir,
+                        "direction_conflict": champ_dir_conflict,
                     }
                 )
             except Exception as exc:
@@ -1813,8 +1885,47 @@ class LauncherRegistryMixin:
                         supported.append("auth_mode")
                     supported.append("quota_limit")
                 spec_metric = str(spec.get("metric") or "case_mean_score")
+                spec_dir = normalize_trusted_direction(
+                    spec.get("direction") if "direction" in spec else spec.get("metric_direction")
+                )
+                spec_dir_source = "contract" if spec_dir is not None else "unknown"
+                spec_dir_warn = (
+                    None
+                    if spec_dir is not None
+                    else "Darvin 任务配置未声明可信 direction（仅在起点或同尺回执提供时可用），否则关闭自动择优"
+                )
                 for sp_item in startpoints:
                     sp_item.setdefault("metric", spec_metric)
+                    item_dir = normalize_trusted_direction(
+                        sp_item.get("raw_direction")
+                        if sp_item.get("raw_direction") is not None
+                        else (sp_item.get("direction") if "direction" in sp_item else sp_item.get("metric_direction"))
+                    )
+                    if item_dir is not None:
+                        sp_item["raw_direction"] = item_dir
+                    if sp_item.get("direction_conflict") is True:
+                        sp_item["direction"] = None
+                        sp_item["direction_source"] = "conflict"
+                        sp_item["direction_warning"] = "Darvin 起点回执内部 direction 声明冲突，已关闭自动择优"
+                    elif item_dir is not None and spec_dir is not None and item_dir != spec_dir:
+                        sp_item["direction"] = None
+                        sp_item["direction_source"] = "conflict"
+                        sp_item["direction_conflict"] = True
+                        sp_item["direction_warning"] = (
+                            f"Darvin 起点 direction ({item_dir}) 与任务 direction ({spec_dir}) 冲突，已关闭自动择优"
+                        )
+                    elif item_dir is not None:
+                        sp_item["direction"] = item_dir
+                        sp_item["direction_source"] = "startpoint"
+                        sp_item["direction_warning"] = None
+                    elif spec_dir is not None:
+                        sp_item["direction"] = spec_dir
+                        sp_item["direction_source"] = "contract"
+                        sp_item["direction_warning"] = None
+                    else:
+                        sp_item["direction"] = None
+                        sp_item["direction_source"] = "unknown"
+                        sp_item["direction_warning"] = spec_dir_warn
                     sp_item.setdefault("fixed_split", None)
                     sp_item.setdefault("competition_type", rk)
                     sp_item.setdefault("readonly_mounts", [])
@@ -1826,9 +1937,16 @@ class LauncherRegistryMixin:
                 gw_default = default_word_gw if gw_key == "word" else default_darvin_gw
 
                 raw_defaults = dict(spec.get("defaults") or {})
+                darvin_task_timeouts = _resolve_task_timeouts(
+                    slug,
+                    "darvin",
+                    task_defaults=_extract_valid_task_timeout_defaults(raw_defaults) or _extract_valid_task_timeout_defaults(spec),
+                )
                 defaults: Dict[str, Any] = {
                     **raw_defaults,
                     **darvin_v012_toolbox_defaults,
+                    "score_timeout": darvin_task_timeouts["score_timeout"],
+                    "delivery_timeout": darvin_task_timeouts["delivery_timeout"],
                     "startpoint_id": startpoints[0]["id"],
                     "gateway_profile": gw_default,
                     "dev_brief_id": "none",
@@ -1859,7 +1977,7 @@ class LauncherRegistryMixin:
                 if "post_run_notify" not in defaults:
                     defaults["post_run_notify"] = True
 
-                darvin_mem_caps = probe_runner_memory_context_support(
+                darvin_runner_caps = resolve_runner_capabilities(
                     script_path, workdir=workdir, line="darvin", lock_file=lock_file,
                 )
                 caps: Dict[str, Any] = {
@@ -1886,8 +2004,10 @@ class LauncherRegistryMixin:
                     "supports_greenfield": bool(spec.get("supports_greenfield", False)),
                     "supports_resume": bool(spec.get("supports_resume", rk == "darvin_ppt322_gen2")),
                     "supports_auto_u_local": True,
-                    "supports_memory_v2": darvin_mem_caps["supports_memory_v2"],
-                    "supports_context_reset": darvin_mem_caps["supports_context_reset"],
+                    "supports_memory_v2": darvin_runner_caps["supports_memory_v2"],
+                    "supports_context_reset": darvin_runner_caps["supports_context_reset"],
+                    "supports_pool_routing": darvin_runner_caps["supports_pool_routing"],
+                    "capabilities_source": darvin_runner_caps["source"],
                     "preflight_mode": "host_profile",
                     "clean_startpoint_id": None,
                     "warm_startpoint_id": startpoints[0]["id"],
@@ -1904,6 +2024,9 @@ class LauncherRegistryMixin:
                     "slug": slug,
                     "subnet_id": spec.get("subnet_id"),
                     "metric": str(spec.get("metric") or "case_mean_score"),
+                    "direction": spec_dir,
+                    "direction_source": spec_dir_source,
+                    "direction_warning": spec_dir_warn,
                     "online_submit_enabled": False,
                     "runner_kind": rk,
                     "pack": spec.get("pack"),
@@ -1999,6 +2122,9 @@ class LauncherRegistryMixin:
                     "slug": t["slug"],
                     "subnet_id": t.get("subnet_id"),
                     "metric": t.get("metric"),
+                    "direction": t.get("direction"),
+                    "direction_source": t.get("direction_source"),
+                    "direction_warning": t.get("direction_warning"),
                     "competition_type": t.get("competition_type"),
                     "competition_deadline_utc": t.get("competition_deadline_utc"),
                     "test_account": t.get("test_account"),
@@ -2028,6 +2154,9 @@ class LauncherRegistryMixin:
                             "t0_dev_score": sp.get("t0_dev_score"),
                             "t0_entry": sp.get("t0_entry"),
                             "metric": sp.get("metric"),
+                            "direction": sp.get("direction"),
+                            "direction_source": sp.get("direction_source"),
+                            "direction_warning": sp.get("direction_warning"),
                             "fixed_split": sp.get("fixed_split"),
                             "competition_type": sp.get("competition_type"),
                             "readonly_mounts": list(sp.get("readonly_mounts") or ()),
@@ -2073,6 +2202,8 @@ class LauncherRegistryMixin:
                             "worker": r.get("worker"),
                             "resume_kind": r.get("resume_kind"),
                             "label": r["label"],
+                            "score_timeout": _extract_frozen_timeout(r.get("launch_policy"), "score_timeout"),
+                            "delivery_timeout": _extract_frozen_timeout(r.get("launch_policy"), "delivery_timeout"),
                             "gpu_borrow_mode": str((r.get("launch_policy") or {}).get("gpu_borrow_mode") or "dedicated"),
                             "gpu_borrow_allow_idle_serving": bool((r.get("launch_policy") or {}).get("gpu_borrow_allow_idle_serving", False)),
                             "gpu_borrow_max_concurrent_jobs": int((r.get("launch_policy") or {}).get("gpu_borrow_max_concurrent_jobs") or 1),

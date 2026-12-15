@@ -471,14 +471,17 @@ def _call_with_transient_retry(fn):
 
 
 class KaggleProcess:
-    def __init__(self, python, research_host, accounts_file, *, outbox, selection_evidence=None,
+    def __init__(self, python, research_host, accounts_file=None, *, outbox, selection_evidence=None,
                  runner=subprocess.run, direct_zip_submit_timeout=300, csv_submit_timeout=120,
                  create_dataset_timeout=_CREATE_DATASET_TIMEOUT_SECONDS,
                  push_kernel_timeout=_PUSH_KERNEL_TIMEOUT_SECONDS,
                  default_timeout=45,
                  allowed_accounts=None,
                  locked_main_account='zhitaoz',
-                 allow_main_account_explicit_ack=False, asset_delivery=None):
+                 allow_main_account_explicit_ack=False, asset_delivery=None,
+                 api_factory=None, owner_map=None):
+        if accounts_file is None and api_factory is None:
+            raise ValueError('accounts_file or api_factory is required')
         self.python = Path(python)
         self.kaggle_delivery_src = resolve_kaggle_delivery_src(research_host)
         self.research_host = (
@@ -486,7 +489,8 @@ class KaggleProcess:
             if research_host is not None and str(research_host).strip()
             else self.kaggle_delivery_src
         )
-        self.accounts_file, self.outbox = Path(accounts_file), Path(outbox)
+        self.accounts_file = Path(accounts_file) if accounts_file is not None else None
+        self.outbox = Path(outbox)
         self.selection_evidence, self.runner = selection_evidence, runner
         self.direct_zip_submit_timeout = float(direct_zip_submit_timeout)
         self.csv_submit_timeout = float(csv_submit_timeout)
@@ -501,6 +505,12 @@ class KaggleProcess:
         self.locked_main_account = str(locked_main_account or 'zhitaoz').strip().lower()
         self.allow_main_account_explicit_ack = bool(allow_main_account_explicit_ack)
         self.asset_delivery = asset_delivery
+        self.api_factory = api_factory
+        self.owner_map = {
+            str(k).strip().lower(): str(v).strip().lower()
+            for k, v in (owner_map or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
 
     @staticmethod
     def _cap_timeout(base, row, *keys):
@@ -551,13 +561,33 @@ class KaggleProcess:
         return resolved_owner
 
     def _lookup_account_profile(self, account):
+        low = str(account or '').strip().lower()
+        if self.accounts_file is None:
+            if low in self.owner_map:
+                return {'owner': self.owner_map[low]}
+            raise KeyError(account)
         profiles = read_object(private_file(self.accounts_file), 'GPU16 Kaggle account profiles')['accounts']
-        if account in profiles:
-            return profiles[account]
-        low = str(account).strip().lower()
-        for k, v in profiles.items():
-            if str(k).strip().lower() == low:
-                return v
+        if isinstance(profiles, dict):
+            if account in profiles:
+                return profiles[account]
+            for k, v in profiles.items():
+                if str(k).strip().lower() == low:
+                    return v
+            for v in profiles.values():
+                if isinstance(v, dict) and any(
+                    str(v.get(key) or '').strip().lower() == low
+                    for key in ('owner', 'username', 'kaggle_username', 'account')
+                ):
+                    return v
+        elif isinstance(profiles, list):
+            for entry in profiles:
+                if not isinstance(entry, dict):
+                    continue
+                if any(
+                    str(entry.get(key) or '').strip().lower() == low
+                    for key in ('name', 'owner', 'username', 'kaggle_username', 'account')
+                ):
+                    return entry
         raise KeyError(account)
 
     def resolved_owner(self, account):
@@ -598,8 +628,50 @@ class KaggleProcess:
         if result.get('status') != 'ready':
             raise PlatformRejected('kaggle_sdk_or_research_host_unavailable')
 
+    @staticmethod
+    def _handle_reply(reply, *, returncode=0):
+        if not isinstance(reply, dict):
+            raise ValueError
+        if reply.get('rejection') in ('kaggle_account_identity_mismatch', 'external_source_inaccessible',
+                                      'type_c_bundle_rejected', 'platform_kernel_version_changed',
+                                      'kaggle_sdk_or_research_host_unavailable',
+                                      'main_account_requires_explicit_ack'):
+            public_detail = _validate_public_detail(reply.get('public_detail'))
+            raise PlatformRejected(reply['rejection'], public_detail=public_detail)
+        if reply.get('unavailable'):
+            raise PlatformUnavailable(
+                str(reply['unavailable']),
+                precheck_only=bool(reply.get('precheck_only')),
+            )
+        if returncode:
+            raise ValueError
+        return reply
+
     def _invoke(self, operation, row, *, authenticated):
         gpu16_only()
+        if self.api_factory is not None and operation != 'sdk_preflight':
+            payload_row = {k: v for k, v in row.items() if not str(k).startswith('_')} if isinstance(row, dict) else row
+            if authenticated:
+                resolved_owner = self.resolved_owner(row['account'])
+                if isinstance(payload_row, dict):
+                    payload_row = {
+                        **payload_row,
+                        'expected_owner': resolved_owner,
+                        'locked_main_account': str(getattr(self, 'locked_main_account', 'zhitaoz') or 'zhitaoz').strip().lower(),
+                        'allow_main_account_explicit_ack': bool(getattr(self, 'allow_main_account_explicit_ack', False)),
+                    }
+                api = self.api_factory(row['account'])
+                try:
+                    reply = _sdk(operation, payload_row, api=api)
+                except Exception as exc:
+                    if _is_transient_platform_error(exc) or _exc_http_status(exc) is not None:
+                        raise PlatformUnavailable(_unavailable_detail(f'kaggle_{operation}_unavailable', exc)) from None
+                    raise
+            elif operation == 'stage':
+                reply = _stage_manual(payload_row) if payload_row.get('manual_stage') else _stage(payload_row)
+            else:
+                raise PlatformRejected('kaggle_sdk_or_research_host_unavailable')
+            return self._handle_reply(reply)
         with tempfile.TemporaryDirectory(prefix='gen2-kaggle-') as home:
             env = download_environment(inherited={'HOME': home, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
             env['KAGGLE_CONFIG_DIR'] = home
@@ -638,22 +710,7 @@ class KaggleProcess:
                     raise PlatformUnavailable('kaggle_subprocess_unavailable') from None
             try:
                 reply = json.loads(result.stdout)
-                if not isinstance(reply, dict):
-                    raise ValueError
-                if reply.get('rejection') in ('kaggle_account_identity_mismatch', 'external_source_inaccessible',
-                                              'type_c_bundle_rejected', 'platform_kernel_version_changed',
-                                              'kaggle_sdk_or_research_host_unavailable',
-                                              'main_account_requires_explicit_ack'):
-                    public_detail = _validate_public_detail(reply.get('public_detail'))
-                    raise PlatformRejected(reply['rejection'], public_detail=public_detail)
-                if reply.get('unavailable'):
-                    raise PlatformUnavailable(
-                        str(reply['unavailable']),
-                        precheck_only=bool(reply.get('precheck_only')),
-                    )
-                if result.returncode:
-                    raise ValueError
-                return reply
+                return self._handle_reply(reply, returncode=result.returncode)
             except (ValueError, AttributeError) as error:
                 if isinstance(error, PlatformRejected):
                     raise
@@ -686,6 +743,13 @@ class KaggleProcess:
         return dict(confirmed_refs=sorted(refs), confirmed_at=at, evidence=evidence)
 
     def stage(self, row, binding):
+        if binding is None:
+            owner = self.resolved_owner(row['account'])
+            return self._invoke(
+                'stage',
+                {**row, 'owner': owner, 'outbox': str(self.outbox), 'manual_stage': True},
+                authenticated=False,
+            )
         task, config = binding.task, binding.task.type_c
         for key in ('smoke_entrypoint', 'smoke_sample'):
             if config[key] not in dict(binding.lock.files):
@@ -924,6 +988,69 @@ def _stage(payload):
                 'dataset_ref': dataset_ref, 'dataset_dir': str(upload) if upload else None}
 
 
+def _stage_manual(payload):
+    """Stage a manual Harvest Type C bundle into the private outbox without requiring a Gen2 validation lock."""
+    _ensure_builtin_rsi_ml_on_syspath()
+    from rsi_ml.mid_delivery import _check_kernel_source_size, _stage_dataset_and_kernel
+
+    source = Path(payload['artifact_path'])
+    try:
+        source_meta, _ = _read_bundle_metadata(source)
+    except ValueError:
+        return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_missing_metadata'}
+    if source_meta is None:
+        return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_missing_metadata'}
+    if source_meta.get('is_private') is not True:
+        return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_not_private'}
+
+    staging = Path(payload['outbox']) / payload['id']
+    owner = str(payload.get('owner') or payload['account']).strip().lower()
+    item = dict(
+        key=payload['id'],
+        run_item_id=payload['id'],
+        bundle_dir=str(source),
+        bundle_fingerprint=payload['artifact_sha'],
+    )
+    settings = dict(
+        competition=payload['competition'],
+        prefix=str(payload.get('prefix') or 'hv'),
+        max_kernel_source_bytes=int(payload.get('max_kernel_source_bytes', 950_000) or 0),
+    )
+    staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with ExitStack() as cleanup:
+        cleanup.callback(shutil.rmtree, staging, ignore_errors=True)
+        try:
+            upload, kernel, dataset_ref, kernel_ref = _stage_dataset_and_kernel(item, settings, staging, owner)
+            meta = read_object(kernel / 'kernel-metadata.json', 'staged Type C metadata')
+            if meta.get('is_private') is not True:
+                return {'rejection': 'type_c_bundle_rejected', 'public_detail': 'type_c_not_private'}
+            _check_kernel_source_size(kernel, settings)
+            artifact_items(kernel)
+            if upload:
+                artifact_items(upload)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, json.JSONDecodeError, SyntaxError) as exc:
+            return {
+                'rejection': 'type_c_bundle_rejected',
+                'public_detail': _map_validator_error_to_public_code(f'{type(exc).__name__}: {exc}'),
+            }
+        sources = {
+            kind: [
+                str(ref).strip() for ref in (meta.get(kind) or [])
+                if isinstance(ref, str) and ref.strip()
+                and not (kind == 'dataset_sources' and dataset_ref and ref.strip().lower() == dataset_ref.lower())
+            ]
+            for kind in ('dataset_sources', 'model_sources', 'kernel_sources')
+        }
+        cleanup.pop_all()
+        return {
+            'kernel_ref': kernel_ref,
+            'kernel_dir': str(kernel),
+            'sources': sources,
+            'dataset_ref': dataset_ref,
+            'dataset_dir': str(upload) if upload else None,
+        }
+
+
 def _submissions(api, competition, *, incomplete=None):
     page_size = 50
     token = None
@@ -940,7 +1067,10 @@ def _submissions(api, competition, *, incomplete=None):
                     incomplete.append('page_number_unsupported')
                 return
         else:
-            page = api.competition_submissions(competition, page_token=None, page_size=page_size)
+            try:
+                page = api.competition_submissions(competition, page_token=None, page_size=page_size)
+            except TypeError:
+                page = api.competition_submissions(competition, page_size=page_size)
         if page is None:
             if incomplete is not None:
                 incomplete.append('none_page')
@@ -995,9 +1125,172 @@ def _state(value):
     return 'pending'
 
 
-def _sdk(operation, row):
+def _default_field(obj, *names, default=None):
+    for name in names:
+        val = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        if val is not None:
+            return val
+    return default
+
+
+def _verify_api_owner(api, expected_owner: str | None) -> str | None:
+    want = str(expected_owner or '').strip().lower()
+    if not want:
+        return None
+    get_cfg = getattr(api, 'get_config_value', None)
+    raw = get_cfg(getattr(api, 'CONFIG_NAME_USER', 'username')) if callable(get_cfg) else None
+    actual = str(raw).strip().lower() if raw is not None else ''
+    return None if actual and actual == want else 'kaggle_account_identity_mismatch'
+
+
+def _iter_owned_submissions(api, competition: str, *, field, expected_owner: str | None = None, incomplete=None):
+    want_owner = str(expected_owner or '').strip().lower()
+    want_comp = str(competition or '').strip().lower()
+    for submission in _submissions(api, competition, incomplete=incomplete):
+        sub_comp = str(field(submission, 'competition', 'competition_ref', default='') or '').strip().lower()
+        if sub_comp and want_comp and sub_comp != want_comp:
+            continue
+        sub_owner = str(field(submission, 'kaggle_owner', 'account', 'owner', 'submitted_by', 'submittedBy', default='') or '').strip().lower()
+        if sub_owner and want_owner and sub_owner != want_owner:
+            continue
+        yield submission
+
+
+def reconcile_submission_detail(api, competition: str, message: str, *, field=None, expected_owner: str | None = None) -> dict:
+    """Read-only submission reconcile by exact (account, competition, message); never fabricates absent/unconsumed."""
+    if _verify_api_owner(api, expected_owner) is not None:
+        return {'ref': None, 'status': 'mismatch', 'reason': 'kaggle_account_identity_mismatch'}
+    if not isinstance(message, str) or not message:
+        return {'ref': None, 'status': 'unknown', 'reason': 'missing_submission_message'}
+    get_field = field or _default_field
+
+    def _scan():
+        incomplete = []
+        for sub in _iter_owned_submissions(api, competition, field=get_field, expected_owner=expected_owner, incomplete=incomplete):
+            if get_field(sub, 'description', 'message') == message:
+                ref = get_field(sub, 'ref') or None
+                return {'ref': ref} if ref else {'ref': None, 'status': 'pending', 'reason': 'matched_submission_without_ref'}
+        if incomplete:
+            return {'ref': None, 'status': 'unknown', 'reason': f'submission_list_incomplete:{incomplete[0]}'}
+        return {'ref': None, 'status': 'unknown', 'reason': 'kaggle_sdk_cannot_prove_absent_or_unconsumed_quota'}
+
+    return _call_with_transient_retry(_scan)
+
+
+def poll_submission_score(api, competition: str, ref: str, *, field=None, expected_owner: str | None = None) -> dict:
+    """Read-only score lookup for one submission ref filtered by (account, competition)."""
+    if _verify_api_owner(api, expected_owner) is not None:
+        return {'status': 'mismatch', 'reason': 'kaggle_account_identity_mismatch'}
+    get_field = field or _default_field
+    want_ref = str(ref or '')
+
+    def _scan():
+        for sub in _iter_owned_submissions(api, competition, field=get_field, expected_owner=expected_owner):
+            if str(get_field(sub, 'ref', default='')) != want_ref:
+                continue
+            raw_st = str(get_field(sub, 'status', default='') or '')
+            err_desc = str(get_field(sub, 'error_description', 'errorDescription', default='') or '').strip()
+            state = _state(raw_st)
+            raw_score = get_field(sub, 'public_score', 'publicScore')
+            try:
+                score = float(raw_score)
+            except (TypeError, ValueError):
+                score = None
+            scored = state == 'ready' and score is not None and isfinite(score)
+            status = 'scored' if scored else ('failed' if (state in ('failed', 'ready') or err_desc) else 'pending')
+            return {'ref': want_ref, 'status': status, 'public_score': score if scored else None, 'raw_status': raw_st, 'error_description': err_desc}
+        return {}
+
+    return _call_with_transient_retry(_scan)
+
+
+def submit_submission_once(
+    api, *, competition: str, message: str, is_type_c: bool, artifact_path: str = '',
+    kernel_ref: str | None = None, kernel_version: int | None = None, filename: str = 'submission.csv',
+    verify_private=None, field=None, expected_owner: str | None = None,
+) -> dict:
+    """Execute one Kaggle submission call and reconcile once if ref missing; pre_create_failed only on SDK upload proof."""
+    if _verify_api_owner(api, expected_owner) is not None:
+        return {'rejection': 'kaggle_account_identity_mismatch'}
+    get_field = field or _default_field
+    if is_type_c:
+        if callable(verify_private):
+            verify_private(api, kernel_ref, kernel_version)
+        result = api.competition_submit_code(
+            file_name=filename, message=message, competition=competition,
+            kernel=kernel_ref, kernel_version=kernel_version, quiet=True,
+        )
+    else:
+        result = api.competition_submit(file_name=artifact_path, message=message, competition=competition, quiet=True)
+    ref = get_field(result, 'ref')
+    if not ref:
+        upload_failed_msg = getattr(api, 'COMPETITION_SUBMIT_UPLOAD_FAILED_MESSAGE', 'Could not submit to competition')
+        msg = str(get_field(result, 'message', default='') or '')
+        if msg and msg == upload_failed_msg:
+            return {'status': 'failed_pre_create', 'pre_create_failed': True, 'reason': 'kaggle_upload_failed_before_create', 'detail': msg}
+        ref = reconcile_submission_detail(api, competition, message, field=get_field, expected_owner=expected_owner).get('ref')
+    return {'ref': ref}
+
+
+def reconcile_kernel_push_status(
+    api, *, kernel_ref: str, expected_owner: str | None = None, kernel_id: int | None = None,
+    expected_version: int | None = None, field=None, get_metadata=None,
+) -> dict:
+    """Read-only reconciliation for one kernel push by exact (owner, kernel_ref[, kernel_id])."""
+    if _verify_api_owner(api, expected_owner) is not None:
+        return {'status': 'mismatch', 'version': 0, 'reason': 'kaggle_account_identity_mismatch'}
+    ref = str(kernel_ref or '').strip()
+    owner, _, slug = ref.partition('/')
+    if not owner or not slug:
+        return {'status': 'unknown', 'version': 0, 'reason': 'invalid_kernel_ref'}
+    if expected_owner and owner.strip().lower() != str(expected_owner).strip().lower():
+        return {'status': 'mismatch', 'version': 0, 'reason': 'kernel_owner_mismatch'}
+    get_field = field or _default_field
+
+    def _from_entry(entry) -> dict:
+        ret_ref = str(get_field(entry, 'ref', 'slug', default='') or '').strip()
+        if ret_ref and ret_ref.lower() != ref.lower():
+            return {'status': 'mismatch', 'version': 0, 'reason': 'kernel_ref_mismatch'}
+        kid = _extract_positive_int(entry, 'id', 'kernel_id', 'kernelId')
+        if kernel_id and kid and kid != kernel_id:
+            return {'status': 'mismatch', 'version': 0, 'reason': 'kernel_id_mismatch'}
+        ver = _extract_kernel_version(entry, get_field)
+        if ver > 0:
+            if expected_version is not None and ver != expected_version:
+                return {'status': 'mismatch', 'version': ver, 'reason': 'platform_kernel_version_changed'}
+            return {'status': 'found', 'version': ver, **({'kernel_id': kid} if kid else {})}
+        return {'status': 'unversioned', 'version': 0, 'exists': True, 'reason': 'kernel_draft_no_version', **({'kernel_id': kid} if kid else {})}
+
+    def _err_unknown(exc: Exception, tag: str) -> dict:
+        if _is_transient_platform_error(exc):
+            return {'status': 'unknown', 'version': 0, 'unavailable': _unavailable_detail('kaggle_transport_unavailable', exc), 'reason': 'kaggle_transport_unavailable'}
+        return {'status': 'unknown', 'version': 0, 'reason': _unavailable_detail(tag, exc)}
+
+    metadata, get_code = None, None
+    if callable(get_metadata):
+        try:
+            metadata = _call_with_transient_retry(lambda: get_metadata(api, ref))
+        except Exception as exc:
+            get_code = _exc_http_status(exc)
+            if _is_transient_platform_error(exc) or get_code not in (403, 404):
+                return _err_unknown(exc, 'kaggle_kernel_metadata_error')
+    if metadata is not None:
+        return _from_entry(metadata)
+    try:
+        outcome, entry = _probe_owner_kernel_via_list(api, ref, get_field, bound_id=kernel_id)
+    except Exception as list_exc:
+        return _err_unknown(list_exc, 'kaggle_kernel_list_error')
+    if outcome == 'found' and entry is not None:
+        return _from_entry(entry)
+    if outcome in ('ambiguous', 'unsupported') or get_code == 403:
+        return {'status': 'unknown', 'version': 0, 'reason': f'kaggle_kernel_probe_{outcome}'}
+    return {'status': 'absent', 'version': 0, 'exists': False, 'reason': 'kernel_not_found'}
+
+
+def _sdk(operation, row, *, api=None):
     _ensure_builtin_rsi_ml_on_syspath()
-    from kaggle import api
+    if api is None:
+        from kaggle import api
     from rsi_ml.mid_quota import _field, resolve_mid_quota
     from rsi_ml.mid_publisher import _fetch_owner_kernel_metadata, _verify_owner_kernel_private
 
@@ -1030,25 +1323,7 @@ def _sdk(operation, row):
     competition = row['competition']
 
     def reconcile_detail():
-        def _scan():
-            incomplete = []
-            for submission in _submissions(api, competition, incomplete=incomplete):
-                if _field(submission, 'description', 'message') == row['message']:
-                    ref = _field(submission, 'ref') or None
-                    if ref:
-                        return {'ref': ref}
-                    return {'ref': None, 'status': 'pending', 'reason': 'matched_submission_without_ref'}
-            if incomplete:
-                return {'ref': None, 'status': 'unknown', 'reason': f'submission_list_incomplete:{incomplete[0]}'}
-            # Kaggle's submission-list SDK cannot prove non-effect or unconsumed daily quota;
-            # never fabricate status='absent' or quota_consumed=False from an empty/unmatched list.
-            return {
-                'ref': None,
-                'status': 'unknown',
-                'reason': 'kaggle_sdk_cannot_prove_absent_or_unconsumed_quota',
-            }
-
-        return _call_with_transient_retry(_scan)
+        return reconcile_submission_detail(api, competition, row['message'], field=_field, expected_owner=expected_owner)
 
     def reconcile():
         return reconcile_detail().get('ref')
@@ -1059,15 +1334,16 @@ def _sdk(operation, row):
                 lambda: resolve_mid_quota(
                     competition,
                     api=api,
-                    settings=dict(enabled=True, reserve_final=row['reserve_final'], is_kernels_only=row['type'] == 'type_c'),
+                    settings=dict(enabled=True, reserve_final=row['reserve_final'], is_kernels_only=row['type'] == 'type_c',
+                                  claim_messages=row.get('claim_messages')),
                 )
             )
         except Exception as exc:
-            if _is_transient_transport_error(exc):
-                return {'unavailable': f'kaggle_transport_unavailable:{type(exc).__name__}'}
+            if _is_transient_platform_error(exc):
+                return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', exc)}
             raise
         return {key: result[key] for key in ('competition', 'source', 'status', 'remaining_today', 'used_today',
-                'daily_limit', 'max_mid', 'is_kernels_only', 'submissions_disabled') if key in result}
+                'daily_limit', 'max_mid', 'is_kernels_only', 'submissions_disabled', 'counted_messages', 'claim_days') if key in result}
     if operation == 'create_dataset':
         return _create_dataset_once(api, row, _field)
     if operation == 'dataset_status':
@@ -1153,31 +1429,32 @@ def _sdk(operation, row):
         try:
             return reconcile_detail()
         except Exception as exc:
-            if _is_transient_transport_error(exc):
-                return {'unavailable': f'kaggle_transport_unavailable:{type(exc).__name__}'}
+            if _is_transient_platform_error(exc):
+                return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', exc)}
             raise
     if operation == 'submit':
-        if row['type'] == 'type_c':
-            _verify_owner_kernel_private(api, row['kernel_ref'], row['kernel_version'])
-            result = api.competition_submit_code(file_name=row['filename'], message=row['message'], competition=competition,
-                                                 kernel=row['kernel_ref'], kernel_version=row['kernel_version'], quiet=True)
-        else:
-            result = api.competition_submit(file_name=row['artifact_path'], message=row['message'],
-                                            competition=competition, quiet=True)
-        ref = _field(result, 'ref')
-        if not ref:
-            upload_failed_msg = getattr(api, 'COMPETITION_SUBMIT_UPLOAD_FAILED_MESSAGE',
-                                        'Could not submit to competition')
-            msg = str(_field(result, 'message', default='') or '')
-            if msg and msg == upload_failed_msg:
-                return {
-                    'status': 'failed_pre_create',
-                    'pre_create_failed': True,
-                    'reason': 'kaggle_upload_failed_before_create',
-                    'detail': msg,
-                }
-            ref = reconcile()
-        return {'ref': ref}
+        return submit_submission_once(
+            api,
+            competition=competition,
+            message=row['message'],
+            is_type_c=row['type'] == 'type_c',
+            artifact_path=row.get('artifact_path', ''),
+            kernel_ref=row.get('kernel_ref'),
+            kernel_version=row.get('kernel_version'),
+            filename=row.get('filename', 'submission.csv'),
+            verify_private=_verify_owner_kernel_private,
+            field=_field,
+            expected_owner=expected_owner,
+        )
+
+    if operation == 'score':
+        try:
+            res = poll_submission_score(api, competition, row['ref'], field=_field, expected_owner=expected_owner)
+            return {k: res[k] for k in ('ref', 'status', 'public_score') if k in res}
+        except Exception as exc:
+            if _is_transient_platform_error(exc):
+                return {'unavailable': _unavailable_detail('kaggle_transport_unavailable', exc)}
+            raise
 
     def _scan_submissions():
         successes, selected = [], []
@@ -1191,9 +1468,6 @@ def _sdk(operation, row):
             except (TypeError, ValueError):
                 score = None
             scored = state == 'ready' and score is not None and isfinite(score)
-            if operation == 'score' and ref == row['ref']:
-                return dict(ref=ref, status='scored' if scored else 'failed' if state in ('failed', 'ready') else 'pending',
-                            public_score=score if scored else None)
             if operation == 'selection' and scored:
                 successes.append(ref)
                 flag = _field(submission, 'isSelectedForFinalScoring', 'is_selected_for_final_scoring')
@@ -1742,7 +2016,10 @@ def sdk_main():
                 response = {'status': 'ready'} if all(find_spec(name) for name in ('kaggle', 'kagglesdk', 'rsi_ml')) else {
                     'rejection': 'kaggle_sdk_or_research_host_unavailable'}
             else:
-                response = _stage(payload) if operation == 'stage' else _sdk(operation, payload)
+                response = (
+                    (_stage_manual(payload) if payload.get('manual_stage') else _stage(payload))
+                    if operation == 'stage' else _sdk(operation, payload)
+                )
         print(json.dumps(response, allow_nan=False))
         return 0
     except Exception:

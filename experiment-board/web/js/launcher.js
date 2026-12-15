@@ -1,5 +1,14 @@
 import { experimentLink } from "./experiments.js?v=20261213-336-337";
-import { escapeHtml, fmtDuration, fmtRelativeAgo, fmtScore, shortComp } from "./format.js?v=20261213-336-337";
+import {
+  defaultQuotaReserve,
+  escapeHtml,
+  extractGen2Scores,
+  fmtDuration,
+  fmtRelativeAgo,
+  fmtScore,
+  getGen2LifecycleInfo,
+  shortComp,
+} from "./format.js?v=20261213-336-337";
 
 const VIEWS_STORAGE_KEY = "rsi-board-launcher-views-v2";
 
@@ -225,6 +234,22 @@ function getSelectedResumableRun(st, target) {
   return resRuns.find((r) => r && r.run_id === rid) || null;
 }
 
+function getResumableRunTimeout(resRun, key) {
+  if (!resRun || (key !== "score_timeout" && key !== "delivery_timeout")) return null;
+  const lp = resRun.launch_policy && typeof resRun.launch_policy === "object" ? resRun.launch_policy : null;
+  const candidates = [
+    Object.prototype.hasOwnProperty.call(resRun, key) ? resRun[key] : undefined,
+    lp ? lp[key] : undefined,
+    lp && lp.timing_budget && typeof lp.timing_budget === "object" ? lp.timing_budget[key] : undefined,
+    resRun.effective_timeouts && typeof resRun.effective_timeouts === "object" ? resRun.effective_timeouts[key] : undefined,
+    resRun.timeouts && typeof resRun.timeouts === "object" ? resRun.timeouts[key] : undefined,
+  ];
+  for (const v of candidates) {
+    if (typeof v === "number" && Number.isFinite(v) && Number.isInteger(v) && v > 0) return v;
+  }
+  return null;
+}
+
 function syncResumeGpuBorrowValues(st, target) {
   const resRun = getSelectedResumableRun(st, target);
   if (!resRun) return;
@@ -233,6 +258,14 @@ function syncResumeGpuBorrowValues(st, target) {
     st.unlockedInDefault.delete(k);
     if (Object.prototype.hasOwnProperty.call(resRun, k) && resRun[k] !== undefined && resRun[k] !== null) {
       st.values[k] = resRun[k];
+    }
+  }
+  for (const k of ["score_timeout", "delivery_timeout"]) {
+    delete st.overrides[k];
+    st.unlockedInDefault.delete(k);
+    const frozenVal = getResumableRunTimeout(resRun, k);
+    if (frozenVal !== null) {
+      st.values[k] = frozenVal;
     }
   }
 }
@@ -484,6 +517,167 @@ function syncPreflightVisibility(st, target) {
   st.preflight.hidden_active_params = list.filter((p) => p.is_hidden);
 }
 
+const AGY_FORBIDDEN_RE = /(?:antigravity|\bagy\b|agy[-_]|[-_]agy)/i;
+const FALLBACK_MODEL_ALIASES = {
+  "pr-o-6.2-sol": "gpt-6.2-sol",
+  "phanrouter-pr-o-6.2-sol": "gpt-6.2-sol",
+};
+
+export function isAgyForbiddenIdentifier(value) {
+  if (!value) return false;
+  return AGY_FORBIDDEN_RE.test(String(value).trim());
+}
+
+export function resolveAllowedRouteModes(prCat, role, rawModel) {
+  const modelText = String(rawModel || "").trim();
+  if (!modelText || isAgyForbiddenIdentifier(modelText)) return [];
+  const roleKey = String(role || "").trim().toLowerCase();
+  if (!roleKey) return [];
+  const aliases = (prCat && prCat.model_aliases) || {};
+  const lower = modelText.toLowerCase();
+  const canon = aliases[lower] || FALLBACK_MODEL_ALIASES[lower] || modelText;
+  if (isAgyForbiddenIdentifier(canon)) return [];
+  const hasRoleCompat = Boolean(prCat && prCat.role_compat && typeof prCat.role_compat === "object");
+  const roleTable = hasRoleCompat ? prCat.role_compat[roleKey] : null;
+  if (hasRoleCompat && !roleTable) return [];
+  if (roleTable && Object.prototype.hasOwnProperty.call(roleTable, canon)) {
+    const modes = roleTable[canon];
+    return Array.isArray(modes) ? modes.slice() : [];
+  }
+  // Known model explicitly excluded from this role must NOT fall through into custom single-pool modes.
+  const knownModels = prCat && prCat.pool_model_map;
+  if (knownModels && typeof knownModels === "object" && Object.prototype.hasOwnProperty.call(knownModels, canon)) {
+    return [];
+  }
+  if (roleKey === "alt_worker") return [];
+  const rawCustom = prCat && prCat.custom_single_pool_modes;
+  if (rawCustom && typeof rawCustom === "object" && !Array.isArray(rawCustom)) {
+    const roleCustom = rawCustom[roleKey];
+    if (Array.isArray(roleCustom)) return roleCustom.slice();
+    return [];
+  }
+  if (Array.isArray(rawCustom) && rawCustom.length) {
+    return rawCustom.slice();
+  }
+  return ["rsi_only", "personal_only"];
+}
+
+export function validatePositiveIntTimeout(val, param = null) {
+  if (typeof val === "boolean" || val === null || val === undefined || val === "") {
+    return { ok: false, value: null, message: "时限必须为正整数（拒绝空值或布尔值）" };
+  }
+  if (typeof val !== "number" || !Number.isFinite(val) || !Number.isInteger(val)) {
+    return { ok: false, value: null, message: `时限必须为整数，当前值 ${String(val)} 非法` };
+  }
+  if (val <= 0) {
+    return { ok: false, value: null, message: `时限必须 > 0，当前值 ${val} 非法` };
+  }
+  const minVal = param && typeof param.min === "number" ? param.min : 1;
+  const maxVal = param && typeof param.max === "number" ? param.max : null;
+  if (val < minVal) {
+    return { ok: false, value: null, message: `时限不可低于下限 ${minVal}s（当前 ${val}s）` };
+  }
+  if (maxVal !== null && val > maxVal) {
+    return { ok: false, value: null, message: `时限不可超过上限 ${maxVal}s（当前 ${val}s）` };
+  }
+  return { ok: true, value: val, message: "" };
+}
+
+export function normalizeExplicitDirection(raw) {
+  if (raw === 1 || raw === -1) return raw;
+  if (typeof raw === "boolean" || raw === null || raw === undefined) return null;
+  if (typeof raw === "number") return null;
+  const s = String(raw).trim().toLowerCase();
+  if (s === "1" || s === "+1" || s === "max" || s === "maximize" || s === "higher" || s === "higher_is_better") {
+    return 1;
+  }
+  if (s === "-1" || s === "min" || s === "minimize" || s === "lower" || s === "lower_is_better") {
+    return -1;
+  }
+  return null;
+}
+
+export function resolveTrustedDirection(target, sp, selectedSources = []) {
+  const conflict = (warning) => ({ direction: null, status: "conflict", source: "conflict", warning });
+  const hasConflictFlag = (o) =>
+    Boolean(
+      o &&
+        (String(o.direction_source || "").trim().toLowerCase() === "conflict" ||
+          String(o.direction_status || "").trim().toLowerCase() === "conflict")
+    );
+  const spSrc = String((sp && sp.direction_source) || "").trim().toLowerCase();
+  const tgSrc = String((target && target.direction_source) || "").trim().toLowerCase();
+  if (hasConflictFlag(sp) || hasConflictFlag(target)) {
+    return conflict(
+      (sp && sp.direction_warning) ||
+        (target && target.direction_warning) ||
+        "任务与校验锁指标方向冲突，已关闭自动择优并回退手动指定起点。"
+    );
+  }
+
+  const spDir = normalizeExplicitDirection(sp && sp.direction);
+  const tgDir = normalizeExplicitDirection(target && target.direction);
+  if (spDir !== null && tgDir !== null && spDir !== tgDir) {
+    return conflict("起点与任务声明的指标方向冲突，已关闭自动择优并回退手动指定起点。");
+  }
+
+  let trustedDir = spDir !== null ? spDir : tgDir;
+  let trustedSource = spDir !== null ? spSrc || "startpoint" : tgDir !== null ? tgSrc || "contract" : "unknown";
+
+  const baseMetric = String((sp && sp.metric) || (target && target.metric) || "").trim().toLowerCase();
+  const srcById = new Map(((target && target.memory_sources) || []).map((s) => [s.source_id, s]));
+  const receiptDirs = new Set();
+  for (const entry of Array.isArray(selectedSources) ? selectedSources : []) {
+    if (!entry || !(entry.parts || []).includes("delivery")) continue;
+    const src = srcById.get(entry.source_id);
+    if (!src) continue;
+    const d = (src.part_details && src.part_details.delivery) || {};
+    if (!d.verified) continue;
+    if (baseMetric && d.metric && String(d.metric).trim().toLowerCase() !== baseMetric) continue;
+    if (hasConflictFlag(d)) {
+      return conflict(d.direction_warning || "历史交付回执方向冲突，已关闭自动择优并回退手动指定起点。");
+    }
+    const rDir = normalizeExplicitDirection(d.direction);
+    if (rDir !== null) receiptDirs.add(rDir);
+  }
+
+  if (receiptDirs.size > 1) {
+    return conflict("多条历史交付回执的指标方向互相矛盾，已关闭自动择优并回退手动指定起点。");
+  }
+  if (receiptDirs.size === 1) {
+    const onlyReceiptDir = Array.from(receiptDirs)[0];
+    if (trustedDir !== null && onlyReceiptDir !== trustedDir) {
+      return conflict("历史交付回执方向与任务/起点方向冲突，已关闭自动择优并回退手动指定起点。");
+    }
+    if (trustedDir === null && target && target.line === "darvin") {
+      trustedDir = onlyReceiptDir;
+      trustedSource = "receipt";
+    }
+  }
+
+  if (trustedDir === null) {
+    return {
+      direction: null,
+      status: "unknown",
+      source: "unknown",
+      warning:
+        (sp && sp.direction_warning) ||
+        (target && target.direction_warning) ||
+        "缺少可信显式指标方向（direction），已关闭自动择优并回退手动指定起点（禁止按指标名猜测）。",
+    };
+  }
+
+  return { direction: trustedDir, status: "trusted", source: trustedSource, warning: null };
+}
+
+function resolveEffectiveDeliveryMode(target, sp, selectedSources, rawMode) {
+  const mode = String(rawMode || "manual");
+  if (mode !== "best_selected") return { mode, dirInfo: null, forcedManual: false };
+  const dirInfo = resolveTrustedDirection(target, sp, selectedSources);
+  if (dirInfo.direction === null) return { mode: "manual", dirInfo, forcedManual: true };
+  return { mode: "best_selected", dirInfo, forcedManual: false };
+}
+
 function getParamOptions(st, param, target) {
   if (!target) return param.options || [];
   const caps = target.capabilities || {};
@@ -577,13 +771,17 @@ function getParamOptions(st, param, target) {
       };
       rawModel = presetModelMap[jpId] || "gpt-6.2-sol";
     }
-    if (prCat && prCat.role_compat && prCat.role_compat[role]) {
-      const aliases = prCat.model_aliases || {};
-      const canon = aliases[rawModel.toLowerCase()] || rawModel;
-      const allowed = prCat.role_compat[role][canon];
+    if (isAgyForbiddenIdentifier(rawModel)) {
+      return [{ value: "", label: "已拒绝：禁止 AGY 模型路由", disabled: true }];
+    }
+    if (prCat && prCat.role_compat) {
+      const allowed = resolveAllowedRouteModes(prCat, role, rawModel);
       const labels = prCat.route_mode_labels || {};
-      if (Array.isArray(allowed) && allowed.length) {
+      if (allowed.length) {
         return allowed.map((m) => ({ value: m, label: labels[m] || m }));
+      }
+      if (rawModel) {
+        return [];
       }
     }
     return param.options || [];
@@ -634,7 +832,7 @@ const PURITY_BADGE_MAP = {
   },
 };
 
-function computeLivePurityTag(st, target) {
+export function computeLivePurityTag(st, target) {
   if (!target) return "warm_carryover";
   const mode = getEffectiveStartMode(st, target);
   if (mode === "resume") return "resume";
@@ -646,7 +844,13 @@ function computeLivePurityTag(st, target) {
   const briefId = String(getEffectiveValue(st, target, { key: "dev_brief_id", default: "none" }) || "none");
   const hasBrief = briefId !== "none" && briefId !== "";
   const memSources = getEffectiveValue(st, target, { key: "memory_sources", type: "json", default: [] });
-  const hasMem = Array.isArray(memSources) && memSources.length > 0;
+  const hasMem =
+    Array.isArray(memSources) &&
+    memSources.some((x) => {
+      if (!x) return false;
+      if (typeof x === "string") return Boolean(x.trim());
+      return Boolean(x.source_id && (!Array.isArray(x.parts) || x.parts.length > 0));
+    });
   const isolate = Boolean(getEffectiveValue(st, target, { key: "isolate_cache", type: "boolean", default: false }));
   const hasHistSp = Boolean(sp && spKind !== "clean_skeleton");
   if (mode === "greenfield") {
@@ -891,6 +1095,25 @@ function getDefaultValue(st, target, param) {
       if (param.key === "search_profile") return "none";
     }
   }
+  if (param.key === "score_timeout" || param.key === "delivery_timeout") {
+    const resRun = getSelectedResumableRun(st, target);
+    const frozenTimeout = getResumableRunTimeout(resRun, param.key);
+    const candidates = [
+      frozenTimeout,
+      sp && sp.timeouts && Object.prototype.hasOwnProperty.call(sp.timeouts, param.key) ? sp.timeouts[param.key] : undefined,
+      target && target.effective_timeouts && Object.prototype.hasOwnProperty.call(target.effective_timeouts, param.key)
+        ? target.effective_timeouts[param.key]
+        : undefined,
+      target && target.timeouts && Object.prototype.hasOwnProperty.call(target.timeouts, param.key) ? target.timeouts[param.key] : undefined,
+      target && target.defaults && Object.prototype.hasOwnProperty.call(target.defaults, param.key) ? target.defaults[param.key] : undefined,
+    ];
+    for (const c of candidates) {
+      if (c !== undefined && c !== null) {
+        return c;
+      }
+    }
+    return param.default;
+  }
   return target && target.defaults && Object.prototype.hasOwnProperty.call(target.defaults, param.key)
     ? target.defaults[param.key]
     : param.default;
@@ -1040,17 +1263,21 @@ function getEffectiveValue(st, target, param) {
     return 1;
   }
   const resRun = getSelectedResumableRun(st, target);
-  if (
-    resRun &&
-    (param.key === "gpu_borrow_mode" ||
-      param.key === "gpu_borrow_allow_idle_serving" ||
-      param.key === "gpu_borrow_max_concurrent_jobs") &&
-    !Object.prototype.hasOwnProperty.call(st.overrides, param.key) &&
-    Object.prototype.hasOwnProperty.call(resRun, param.key) &&
-    resRun[param.key] !== undefined &&
-    resRun[param.key] !== null
-  ) {
-    return resRun[param.key];
+  if (resRun && !Object.prototype.hasOwnProperty.call(st.overrides, param.key)) {
+    if (
+      (param.key === "gpu_borrow_mode" ||
+        param.key === "gpu_borrow_allow_idle_serving" ||
+        param.key === "gpu_borrow_max_concurrent_jobs") &&
+      Object.prototype.hasOwnProperty.call(resRun, param.key) &&
+      resRun[param.key] !== undefined &&
+      resRun[param.key] !== null
+    ) {
+      return resRun[param.key];
+    }
+    if (param.key === "score_timeout" || param.key === "delivery_timeout") {
+      const frozenTimeout = getResumableRunTimeout(resRun, param.key);
+      if (frozenTimeout !== null) return frozenTimeout;
+    }
   }
   const defVal = getDefaultValue(st, target, param);
   if (st.mode === "manual") {
@@ -1245,6 +1472,20 @@ export function buildPreflightPayload(st) {
       }
       cleanValues[k] = paramByKey.has(k)
         ? getEffectiveValue(st, target, paramByKey.get(k)) : v;
+    }
+  }
+  // Fail-closed direction guard (Item #426 #8): if best_selected is requested but direction is unknown/conflict, force manual!
+  if (supSet.has("memory_delivery_mode")) {
+    const reqDelivMode =
+      cleanOverrides.memory_delivery_mode ??
+      (st.mode === "manual" ? cleanValues.memory_delivery_mode : undefined) ??
+      getEffectiveValue(st, target, { key: "memory_delivery_mode", default: "manual" });
+    if (
+      resolveEffectiveDeliveryMode(target, getSelectedStartpoint(st, target), getSelectedMemorySources(st, target), reqDelivMode)
+        .forcedManual
+    ) {
+      cleanOverrides.memory_delivery_mode = "manual";
+      if (st.mode === "manual") cleanValues.memory_delivery_mode = "manual";
     }
   }
   return {
@@ -1742,6 +1983,10 @@ function renderParamField(st, target, param) {
         ? getBorrowMinFreeFloor(st, target)
         : param.min;
     const minFreeCheck = param.key === "min_free_gib" ? validateGpuBorrowMinFree(st, target) : null;
+    const timeoutCheck =
+      param.key === "score_timeout" || param.key === "delivery_timeout"
+        ? validatePositiveIntTimeout(eff, param)
+        : null;
     controlHtml = `
       <div class="ln-num-wrap">
         <input class="ln-input mono" type="number" data-ln-input="${escapeHtml(param.key)}" data-ln-type="number"
@@ -1751,7 +1996,8 @@ function renderParamField(st, target, param) {
           ${param.step !== undefined ? `step="${escapeHtml(String(target.line === "darvin" && param.key === "quota_limit" ? 1 : param.step))}"` : ""} />
         ${param.unit ? `<span class="ln-unit mono">${escapeHtml(param.unit)}</span>` : ""}
       </div>
-      ${minFreeCheck && !minFreeCheck.ok ? `<div class="ln-field-risk mono">${escapeHtml(minFreeCheck.message)}</div>` : ""}`;
+      ${minFreeCheck && !minFreeCheck.ok ? `<div class="ln-field-risk mono">${escapeHtml(minFreeCheck.message)}</div>` : ""}
+      ${timeoutCheck && !timeoutCheck.ok ? `<div class="ln-field-risk mono">${escapeHtml(timeoutCheck.message)}</div>` : ""}`;
   } else {
     const ph =
       param.key === "gpu_indices"
@@ -1897,27 +2143,51 @@ function setMemorySourcesExplicit(st, target, nextSources) {
   }
 }
 
-function computeLiveDeliveryPreview(st, target, sp, selectedSources) {
+export function computeLiveDeliveryPreview(st, target, sp, selectedSources) {
   const dMode = String(getEffectiveValue(st, target, { key: "memory_delivery_mode", default: "manual" }) || "manual");
   const spScore = sp && typeof sp.t0_dev_score === "number" ? sp.t0_dev_score : null;
-  const baseMetric = String((sp && sp.metric) || target.metric || "").toLowerCase();
-  const lowerBetter = ["rmse", "mae", "mse", "loss", "error", "brier"].some((tok) => baseMetric.includes(tok));
-  const dir = lowerBetter ? -1 : 1;
+  const baseMetric = String((sp && sp.metric) || (target && target.metric) || "").toLowerCase();
+  const dirInfo = resolveTrustedDirection(target, sp, selectedSources);
+  const mk = (overrides) => ({
+    mode: "best_selected",
+    effectiveMode: "best_selected",
+    requestedMode: dMode,
+    direction: dirInfo.direction,
+    directionStatus: dirInfo.status,
+    directionWarning: null,
+    winnerLabel: (sp && sp.label) || "当前所选起点",
+    devScore: spScore,
+    lbScore: null,
+    fallback: true,
+    forcedManual: false,
+    reason: "",
+    skipped: [],
+    ...overrides,
+  });
   if (dMode !== "best_selected") {
-    return {
+    return mk({
       mode: "manual",
-      winnerLabel: (sp && sp.label) || "当前所选起点",
-      devScore: spScore,
-      lbScore: null,
-      fallback: true,
+      effectiveMode: "manual",
+      directionWarning: dirInfo.warning,
       reason: "手动起点模式，直接沿用上方所选初始代码与规则包。",
-      skipped: [],
-    };
+    });
   }
-  const srcById = new Map((target.memory_sources || []).map((s) => [s.source_id, s]));
+  if (dirInfo.direction === null) {
+    return mk({
+      mode: "manual",
+      effectiveMode: "manual",
+      requestedMode: "best_selected",
+      direction: null,
+      directionWarning: dirInfo.warning,
+      forcedManual: true,
+      reason: dirInfo.warning,
+    });
+  }
+  const dir = dirInfo.direction;
+  const srcById = new Map(((target && target.memory_sources) || []).map((s) => [s.source_id, s]));
   const eligible = [];
   const skipped = [];
-  selectedSources.forEach((entry, idx) => {
+  (Array.isArray(selectedSources) ? selectedSources : []).forEach((entry, idx) => {
     if (!(entry.parts || []).includes("delivery")) return;
     const src = srcById.get(entry.source_id);
     if (!src) return;
@@ -1930,47 +2200,39 @@ function computeLiveDeliveryPreview(st, target, sp, selectedSources) {
       skipped.push(`${src.source_id}（指标口径不同）`);
       return;
     }
-    if (typeof d.dev_score !== "number") {
+    if (typeof d.dev_score !== "number" || !Number.isFinite(d.dev_score)) {
       skipped.push(`${src.source_id}（缺少实测 DEV 数字分）`);
       return;
     }
     eligible.push({ rank: d.dev_score * dir, idx, src, d });
   });
   if (!eligible.length) {
-    return {
-      mode: "best_selected",
-      winnerLabel: (sp && sp.label) || "当前所选起点",
-      devScore: spScore,
-      lbScore: null,
-      fallback: true,
+    return mk({
+      requestedMode: "best_selected",
       reason: skipped.length
         ? `无合格同尺已验证交付（跳过：${skipped.slice(0, 3).join("；")}），保留当前有效起点。`
         : "尚未勾选包含已验证交付的历史来源，保留当前有效起点。",
       skipped,
-    };
+    });
   }
   eligible.sort((a, b) => (b.rank !== a.rank ? b.rank - a.rank : a.idx - b.idx));
   const best = eligible[0];
   if (spScore !== null && best.rank <= spScore * dir) {
-    return {
-      mode: "best_selected",
-      winnerLabel: (sp && sp.label) || "当前所选起点",
-      devScore: spScore,
-      lbScore: null,
-      fallback: true,
+    return mk({
+      requestedMode: "best_selected",
       reason: `当前起点保底 T0 (${fmtScore(spScore)}) 不低于所选来源最优 (${best.src.source_id} · ${fmtScore(best.d.dev_score)})，保留原起点。`,
       skipped,
-    };
+    });
   }
-  return {
-    mode: "best_selected",
+  return mk({
+    requestedMode: "best_selected",
     winnerLabel: `${best.src.source_id}${best.d.candidate_id ? ` · ${best.d.candidate_id.slice(0, 14)}` : ""}`,
     devScore: best.d.dev_score,
     lbScore: typeof best.d.public_lb_score === "number" ? best.d.public_lb_score : null,
     fallback: false,
-    reason: `按同尺实测 DEV 选中 ${best.src.source_id}（DEV ${fmtScore(best.d.dev_score)}${typeof best.d.public_lb_score === "number" ? ` · Public LB ${fmtScore(best.d.public_lb_score)}` : ""}），Host 预检将做最终验封。`,
+    reason: `按可信方向(${dir === -1 ? "越小越好" : "越大越好"})与同尺实测 DEV 选中 ${best.src.source_id}（DEV ${fmtScore(best.d.dev_score)}${typeof best.d.public_lb_score === "number" ? ` · Public LB ${fmtScore(best.d.public_lb_score)}` : ""}），Host 预检将做最终验封。`,
     skipped,
-  };
+  });
 }
 
 function fmtContextStateLabel(state) {
@@ -2018,9 +2280,11 @@ export function applyMemoryPreset(st, target, presetName) {
     }
     st.memPartGlobals = { delivery: true, brief: true, tree: true, materials: true, skills: true };
     setMemorySourcesExplicit(st, target, expanded);
+    const inheritDirInfo = resolveTrustedDirection(target, sp, expanded);
+    const inheritDelivMode = inheritDirInfo.direction !== null ? "best_selected" : "manual";
     if (sup.has("memory_delivery_mode")) {
-      st.overrides.memory_delivery_mode = "best_selected";
-      st.values.memory_delivery_mode = "best_selected";
+      st.overrides.memory_delivery_mode = inheritDelivMode;
+      st.values.memory_delivery_mode = inheritDelivMode;
       st.unlockedInDefault.add("memory_delivery_mode");
     }
     if (sup.has("isolate_cache")) {
@@ -2229,15 +2493,20 @@ function renderMemorySourcesZone(st, target, curMode, sp) {
           <span><strong>交付起点模式：</strong></span>
           <div class="ln-mem-preset-btns">
             <label class="ln-check-wrap">
-              <input type="radio" name="ln-delivery-mode" data-ln-input="memory_delivery_mode" data-ln-type="select" value="manual" ${dMode === "manual" ? "checked" : ""} ${memDisabled ? "disabled" : ""} />
+              <input type="radio" name="ln-delivery-mode" data-ln-input="memory_delivery_mode" data-ln-type="select" value="manual" ${delivPreview.effectiveMode === "manual" ? "checked" : ""} ${memDisabled ? "disabled" : ""} />
               <span>手动指定起点</span>
             </label>
-            <label class="ln-check-wrap">
-              <input type="radio" name="ln-delivery-mode" data-ln-input="memory_delivery_mode" data-ln-type="select" value="best_selected" ${dMode === "best_selected" ? "checked" : ""} ${memDisabled ? "disabled" : ""} />
-              <span>自动匹配所选来源同尺已验证冠军</span>
+            <label class="ln-check-wrap" title="${escapeHtml(delivPreview.directionWarning || "按可信显式方向自动匹配所选来源同尺已验证冠军")}">
+              <input type="radio" name="ln-delivery-mode" data-ln-input="memory_delivery_mode" data-ln-type="select" value="best_selected" ${delivPreview.effectiveMode === "best_selected" ? "checked" : ""} ${memDisabled || delivPreview.direction === null ? "disabled" : ""} />
+              <span>自动匹配所选来源同尺已验证冠军${delivPreview.direction === null ? "（缺可信方向，已回退手选）" : ""}</span>
             </label>
           </div>
         </div>
+        ${
+          delivPreview.directionWarning
+            ? `<div class="ln-warn-banner mono" style="margin:4px 0 0;">${escapeHtml(delivPreview.directionWarning)}</div>`
+            : ""
+        }
         <div class="ln-sp-mem-hint">
           当前匹配：<strong>${escapeHtml(delivPreview.winnerLabel)}</strong>
           ${delivPreview.devScore !== null ? ` · DEV <strong>${escapeHtml(fmtScore(delivPreview.devScore))}</strong>` : ""}
@@ -2575,7 +2844,10 @@ function renderStartpointPreview(st, target, curMode, sp) {
   }
   const dModePv = String(getEffectiveValue(st, target, { key: "memory_delivery_mode", default: "manual" }) || "manual");
   if (dModePv === "best_selected") {
-    memParts.push(`<span>交付：<strong>自动匹配同尺已验证冠军</strong></span>`);
+    const { forcedManual } = resolveEffectiveDeliveryMode(target, sp, selMem, dModePv);
+    memParts.push(
+      `<span>交付：<strong>${forcedManual ? "已回退手动指定起点（缺可信方向）" : "自动匹配同尺已验证冠军"}</strong></span>`
+    );
   }
   if (sup.has("isolate_cache")) {
     memParts.push(`<span>历史目录隔离：<strong>${isoOn ? "已开启" : "关闭"}</strong></span>`);
@@ -2938,34 +3210,79 @@ function renderPreflightSection(st) {
     !st.starting &&
     authUnlocked;
 
+  const effectivePurityTag = pf.effective_purity_tag || pf.purity_tag;
+  const hostPurityTag = pf.host_purity_tag || null;
+  const purityDowngradeWarning =
+    pf.purity_downgrade_warning ||
+    (hostPurityTag && effectivePurityTag && hostPurityTag !== effectivePurityTag
+      ? `旧版 Host 返回 ${hostPurityTag}，但存在显式历史记忆来源，有效纯净度降级为 ${effectivePurityTag}。`
+      : "");
+
+  const effTimeouts = pf.effective_timeouts && typeof pf.effective_timeouts === "object" ? pf.effective_timeouts : null;
+  const readTimeout = (key) => {
+    const p = resolvedParams.find((x) => x && x.key === key) || null;
+    const v = effTimeouts && typeof effTimeouts[key] === "number" ? effTimeouts[key] : p && typeof p.value === "number" ? p.value : null;
+    return { val: v, overridden: Boolean(p && p.source === "override") };
+  };
+  const scTmo = readTimeout("score_timeout");
+  const dlTmo = readTimeout("delivery_timeout");
+  const effScoreTimeout = scTmo.val;
+  const effDeliveryTimeout = dlTmo.val;
+  const timeoutSource = effTimeouts && effTimeouts.source ? String(effTimeouts.source) : "";
+  const timeoutOverridden = scTmo.overridden || dlTmo.overridden;
+  const contractWarnings = Array.isArray(pf.contract_warnings) ? pf.contract_warnings.filter(Boolean) : [];
+
   return `
     <section id="ln-preflight-section" class="plate ln-pf-box ${failCnt > 0 ? "is-fail" : warnCnt > 0 ? "is-warn" : "is-pass"}">
       <div class="ln-panel-head">
         <div>
           <h3 class="ln-panel-title">
             发车体检与确认卡
-            ${renderPurityBadge(pf.purity_tag)}
+            ${renderPurityBadge(effectivePurityTag)}
+            ${hostPurityTag && hostPurityTag !== effectivePurityTag ? `<span class="ln-badge is-warn mono" title="保留旧版 Host 原报纯净度以便审计">Host 原报 ${escapeHtml(hostPurityTag)}</span>` : ""}
             <span class="ln-badge is-def mono">${escapeHtml(pf.preflight_mode === "host_profile" ? "Host --preflight-only" : "Wrapper 契约校验")}</span>
           </h3>
           <div class="ln-sub mono">${failCnt ? "预检未通过，以下配置未获准。 " : "Host 预检权限 · "}${pf.resolved_policy ? escapeHtml(grants) : "Host 未返回有效权限，请检查阻断项"}</div>
           <div class="ln-sub mono">拟加载材料 · ${escapeHtml(mountedFiles.map(m => m.container_path).join(" · ") || "无")}</div>
           ${
+            effScoreTimeout !== null || effDeliveryTimeout !== null
+              ? `<div class="ln-sub mono">
+                  有效时限 · 打分 <strong>${effScoreTimeout !== null ? `${escapeHtml(String(effScoreTimeout))}s` : "—"}</strong> · 交付 <strong>${effDeliveryTimeout !== null ? `${escapeHtml(String(effDeliveryTimeout))}s` : "—"}</strong>${timeoutSource ? ` · 来源 ${escapeHtml(timeoutSource)}` : ""}${timeoutOverridden ? ` · <span class="ln-badge is-override">已手动覆盖</span>` : ""}
+                </div>`
+              : ""
+          }
+          ${
             pf.pool_routing_summary && Array.isArray(pf.pool_routing_summary.roles) && pf.pool_routing_summary.roles.length
-              ? `<div class="ln-pool-preview mono">
-                  <strong>通道池分流预览</strong> · 个人池留底 ${escapeHtml(String(pf.pool_routing_summary.personal_reserve_credits ?? 8000))} 分（${escapeHtml(String(pf.pool_routing_summary.quota_cache_ttl_sec ?? 60))}s 缓存）<br/>
-                  ${pf.pool_routing_summary.roles
+              ? (() => {
+                  const prs = pf.pool_routing_summary;
+                  const prsRes =
+                    typeof prs.personal_reserve_credits === "number" && Number.isFinite(prs.personal_reserve_credits)
+                      ? prs.personal_reserve_credits
+                      : defaultQuotaReserve(prs.window_kind);
+                  const qState = String(prs.quota_state || "").trim().toLowerCase();
+                  const qWarn =
+                    qState === "unknown" || prs.quota_available === null
+                      ? ` · <span class="ln-badge is-warn">配额未知（不视为可用）</span>`
+                      : qState === "error" || prs.quota_available === false
+                        ? ` · <span class="ln-badge is-crit">配额探测失败</span>`
+                        : "";
+                  return `<div class="ln-pool-preview mono">
+                  <strong>通道池分流预览</strong> · 个人池留底 ${escapeHtml(String(prsRes))} 分（${escapeHtml(String(prs.quota_cache_ttl_sec ?? 60))}s 缓存）${qWarn}<br/>
+                  ${prs.roles
                     .map((r) => {
                       const legsTxt = (r.legs || []).map((l) => `${l.pool}:${l.upstream_model}`).join(" → ");
                       return `${escapeHtml(r.role_label || r.role)}：<code>${escapeHtml(r.route_mode)}</code> [${escapeHtml(legsTxt)}]`;
                     })
                     .join(" &nbsp;|&nbsp; ")}
-                </div>`
+                </div>`;
+                })()
               : ""
           }
           ${
             pf.memory_summary
               ? `<div class="ln-sub mono">
-                  记忆决议 · 来源 ${escapeHtml(String((pf.memory_summary.sources || []).length))} 项 · 交付 ${escapeHtml((pf.memory_summary.delivery && pf.memory_summary.delivery.reason) || "-")}
+                  记忆决议 · 来源 ${escapeHtml(String((pf.memory_summary.sources || []).length))} 项 · 模式 <strong>${escapeHtml(String(pf.memory_summary.delivery_mode || (pf.memory_summary.delivery && pf.memory_summary.delivery.mode) || "manual"))}</strong> · 交付 ${escapeHtml((pf.memory_summary.delivery_resolution && pf.memory_summary.delivery_resolution.reason) || (pf.memory_summary.delivery && pf.memory_summary.delivery.reason) || "-")}
+                  ${pf.memory_summary.direction_warning ? ` · <span class="ln-badge is-warn">${escapeHtml(pf.memory_summary.direction_warning)}</span>` : ""}
                   ${pf.memory_summary.merged_tree && pf.memory_summary.merged_tree.enabled ? ` · 合并树 ${escapeHtml(String(pf.memory_summary.merged_tree.source_count))} 源 (${escapeHtml(String(pf.memory_summary.merged_tree.mode || "single"))}${pf.memory_summary.merged_tree.volume_count ? `, ${pf.memory_summary.merged_tree.volume_count}分卷` : ""})` : ""}
                 </div>`
               : ""
@@ -2990,6 +3307,21 @@ function renderPreflightSection(st) {
           <span class="ln-badge ${failCnt > 0 ? "is-crit" : "is-def"}">FAIL ${escapeHtml(String(failCnt))}</span>
         </div>
       </div>
+
+      ${
+        purityDowngradeWarning
+          ? `<div class="ln-warn-banner mono">
+              <strong>纯净度有效降级警告：</strong>${escapeHtml(purityDowngradeWarning)}
+            </div>`
+          : ""
+      }
+      ${
+        contractWarnings.length
+          ? `<div class="ln-warn-banner mono">
+              <strong>契约版本校验提示：</strong>${escapeHtml(contractWarnings.join("；"))}
+            </div>`
+          : ""
+      }
 
       ${
         pf.tree_writeback_auto_downgraded
@@ -3163,11 +3495,17 @@ function renderConsoleSection(st, nowEpoch) {
                   ${runs
                     .slice(0, 18)
                     .map((r) => {
-                      const isLive = r.effective_status === "running";
+                      const lc = getGen2LifecycleInfo(r);
+                      const isLive = lc.isActive;
+                      const { devScore: devScoreVal, lbScore: lbScoreVal } = extractGen2Scores(r);
                       return `
                         <div class="ln-run-item ${isLive ? "is-live" : ""}">
                           <div class="ln-run-top">
-                            <span class="g2-phase mono ${isLive ? "is-live" : r.effective_status === "crashed" ? "is-crit" : ""}">${isLive ? '<i class="live-mini-dot"></i>' : ""}${escapeHtml(r.phase)}</span>
+                            <span class="g2-phase mono ${lc.phaseTone}">${isLive ? '<i class="live-mini-dot"></i>' : ""}${escapeHtml(r.phase)}</span>
+                            ${lc.isWaiting ? `<span class="ln-badge is-warn mono">${escapeHtml(lc.waitingLabel)}</span>` : ""}
+                            ${lc.isFollowup && lc.isBoxStopped && !lc.holdsGpuLease ? `<span class="ln-badge is-def mono">已停箱·不占卡</span>` : ""}
+                            ${isLive && lc.heartbeatStale ? `<span class="ln-badge is-warn mono">心跳延迟</span>` : ""}
+                            ${lc.isCrashed && lc.holdsGpuLease ? `<span class="ln-badge is-crit mono">仍占卡(待确认)</span>` : ""}
                             <strong class="mono">${escapeHtml(r.run_id)}</strong>
                             ${experimentLink(r, r.line)}
                             <span class="ln-badge is-def mono">${escapeHtml(r.line || "")}</span>
@@ -3175,7 +3513,8 @@ function renderConsoleSection(st, nowEpoch) {
                             ${r.context_status ? `<span class="ln-badge ${r.context_status.state === "pending" || r.context_status.state === "switching" ? "is-warn" : "is-def"} mono" title="state=${escapeHtml(r.context_status.state || "idle")}">第 ${escapeHtml(String(r.context_status.generation || 0))} 代 · ${escapeHtml(fmtContextStateLabel(r.context_status.state || "idle"))}${r.context_status.tokens != null ? ` · ${escapeHtml(String(r.context_status.tokens))} tok` : ""}</span>` : ""}
                             ${r.context_status && r.context_status.blocked_reason ? `<span class="ln-badge is-warn mono" title="换代等待原因">阻塞:${escapeHtml(r.context_status.blocked_reason)}</span>` : ""}
                             ${r.worker ? `<span class="mono t-dim">${escapeHtml(r.worker)}</span>` : ""}
-                            ${typeof r.dev_score === "number" ? `<span class="mono">DEV ${escapeHtml(fmtScore(r.dev_score))}</span>` : ""}
+                            ${typeof devScoreVal === "number" && Number.isFinite(devScoreVal) ? `<span class="mono">DEV ${escapeHtml(fmtScore(devScoreVal))}</span>` : ""}
+                            ${lbScoreVal !== null ? `<span class="mono">LB ${escapeHtml(fmtScore(lbScoreVal))}</span>` : ""}
                             ${isLive && typeof r.remaining_sec === "number" ? `<span class="mono t-dim">剩 ${escapeHtml(fmtDuration(r.remaining_sec))}</span>` : ""}
                           </div>
                           ${isLive && r.telemetry_note ? `<div class="ln-sub mono t-dim" style="margin-top:2px;">遥测提示：${escapeHtml(r.telemetry_note)}</div>` : ""}
@@ -4024,7 +4363,8 @@ function bindDelegatedLauncherEvents(container) {
           }) || "none"
         );
         const selMem = getSelectedMemorySources(st, target);
-        const memDMode = String(getEffectiveValue(st, target, { key: "memory_delivery_mode", default: "manual" }) || "manual");
+        const rawMemDMode = getEffectiveValue(st, target, { key: "memory_delivery_mode", default: "manual" });
+        const memDMode = resolveEffectiveDeliveryMode(target, getSelectedStartpoint(st, target), selMem, rawMemDMode).mode;
         const bundlePayload = {
           target_id: target.id,
           startpoint_id: startpointId,

@@ -75,16 +75,15 @@ def _load_known_anchor_ids(
     return sorted(set(ids))
 
 
-def _cmd_init(args: argparse.Namespace) -> int:
+def _run_session_command(args: argparse.Namespace, *, mode: str, **extra: Any) -> int:
     res = run_e_agent_session(
-        mode="init",
+        mode=mode,
         lane=args.lane,
         task=args.task,
         out_dir=Path(args.out_dir),
         read_only_paths=args.read_only_path or (),
         protect_locks=args.protect_lock or (),
         workspace_root=Path(args.workspace_root) if args.workspace_root else None,
-        from_ruler_id=args.from_ruler_id,
         e_run_id=args.run_id,
         timeout_sec=args.timeout_sec,
         max_budget_usd=args.max_budget_usd,
@@ -92,32 +91,23 @@ def _cmd_init(args: argparse.Namespace) -> int:
         env_file=args.env_file,
         allow_isolated_research_arm=args.allow_isolated_research_arm,
         research_arm_declaration=args.research_arm_declaration,
+        **extra,
     )
     _print_json(res.to_dict())
     return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    return _run_session_command(args, mode="init", from_ruler_id=args.from_ruler_id)
 
 
 def _cmd_bootstrap(args: argparse.Namespace) -> int:
-    res = run_e_agent_session(
+    return _run_session_command(
+        args,
         mode="bootstrap",
-        lane=args.lane,
-        task=args.task,
-        out_dir=Path(args.out_dir),
         spec_paths=args.spec_path or (),
-        read_only_paths=args.read_only_path or (),
-        protect_locks=args.protect_lock or (),
-        workspace_root=Path(args.workspace_root) if args.workspace_root else None,
         ruler_id=args.ruler_id,
-        e_run_id=args.run_id,
-        timeout_sec=args.timeout_sec,
-        max_budget_usd=args.max_budget_usd,
-        agent_cmd=args.agent_cmd,
-        env_file=args.env_file,
-        allow_isolated_research_arm=args.allow_isolated_research_arm,
-        research_arm_declaration=args.research_arm_declaration,
     )
-    _print_json(res.to_dict())
-    return 0
 
 
 def _cmd_seal_lock_draft(args: argparse.Namespace) -> int:
@@ -336,6 +326,67 @@ def _cmd_verify_reveal(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_research_arm_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
+    subparser.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
+
+
+def _add_session_common_args(
+    subparser: argparse.ArgumentParser,
+    *,
+    include_spec_path: bool = False,
+    read_only_help: str = "Read-only input path (repeatable).",
+    mode_specific_arg: tuple[str, str, str | None] | None = None,
+) -> None:
+    subparser.add_argument("--lane", required=True, help="Target lane: kaggle or darvin (research blocked by Rule 0).")
+    subparser.add_argument("--task", required=True, help="Task or competition slug.")
+    if include_spec_path:
+        subparser.add_argument(
+            "--spec-path",
+            action="append",
+            default=[],
+            help="Read-only competition spec/protocol/sample/contract path (repeatable).",
+        )
+    subparser.add_argument("--read-only-path", action="append", default=[], help=read_only_help)
+    subparser.add_argument(
+        "--protect-lock",
+        action="append",
+        default=[],
+        help="Formal lock file or directory protected by pre/post SHA256 snapshot (repeatable).",
+    )
+    subparser.add_argument(
+        "--out-dir",
+        required=True,
+        help="Fresh (empty or nonexistent) isolated writable output directory for this E Agent run.",
+    )
+    subparser.add_argument("--workspace-root", default=None, help="Optional confining workspace root for --out-dir.")
+    if mode_specific_arg is not None:
+        flag, help_text, default_val = mode_specific_arg
+        subparser.add_argument(flag, default=default_val, help=help_text)
+    subparser.add_argument("--run-id", default=None, help="Optional explicit e_run_id bound to this run.")
+    subparser.add_argument("--timeout-sec", type=int, default=DEFAULT_TIMEOUT_SEC, help="Hard timeout in seconds.")
+    subparser.add_argument(
+        "--max-budget-usd",
+        type=_parse_max_budget_usd,
+        default=DEFAULT_MAX_BUDGET_USD,
+        help="Budget cap USD.",
+    )
+    subparser.add_argument(
+        "--agent-cmd",
+        default=None,
+        help=(
+            "Override CLI agent runner command "
+            "(default: codex exec --skip-git-repo-check --sandbox workspace-write --output-last-message {last_message_path} -)."
+        ),
+    )
+    subparser.add_argument(
+        "--env-file",
+        default=None,
+        help="Optional KEY=VALUE env file loaded into the agent subprocess only (defaults to ~/.codex/.env for codex).",
+    )
+    _add_research_arm_args(subparser)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="e-agent",
@@ -345,40 +396,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 1) init
     p_init = sub.add_parser("init", help="Launch a single-session E Agent to build a v1.0 ruler for a new task.")
-    p_init.add_argument("--lane", required=True, help="Target lane: kaggle or darvin (research blocked by Rule 0).")
-    p_init.add_argument("--task", required=True, help="Task or competition slug.")
-    p_init.add_argument("--read-only-path", action="append", default=[], help="Read-only input path (repeatable).")
-    p_init.add_argument(
-        "--protect-lock",
-        action="append",
-        default=[],
-        help="Formal lock file or directory protected by pre/post SHA256 snapshot (repeatable).",
+    _add_session_common_args(
+        p_init,
+        mode_specific_arg=("--from-ruler-id", "Baseline ruler ID (default: none).", "none"),
     )
-    p_init.add_argument(
-        "--out-dir",
-        required=True,
-        help="Fresh (empty or nonexistent) isolated writable output directory for this E Agent run.",
-    )
-    p_init.add_argument("--workspace-root", default=None, help="Optional confining workspace root for --out-dir.")
-    p_init.add_argument("--from-ruler-id", default="none", help="Baseline ruler ID (default: none).")
-    p_init.add_argument("--run-id", default=None, help="Optional explicit e_run_id bound to this run.")
-    p_init.add_argument("--timeout-sec", type=int, default=DEFAULT_TIMEOUT_SEC, help="Hard timeout in seconds.")
-    p_init.add_argument("--max-budget-usd", type=_parse_max_budget_usd, default=DEFAULT_MAX_BUDGET_USD, help="Budget cap USD.")
-    p_init.add_argument(
-        "--agent-cmd",
-        default=None,
-        help=(
-            "Override CLI agent runner command "
-            "(default: codex exec --skip-git-repo-check --sandbox workspace-write --output-last-message {last_message_path} -)."
-        ),
-    )
-    p_init.add_argument(
-        "--env-file",
-        default=None,
-        help="Optional KEY=VALUE env file loaded into the agent subprocess only (defaults to ~/.codex/.env for codex).",
-    )
-    p_init.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
-    p_init.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
     p_init.set_defaults(func=_cmd_init)
 
     # 1b) bootstrap (cold-start new-leaderboard ruler creation with zero historical anchors)
@@ -386,46 +407,12 @@ def build_parser() -> argparse.ArgumentParser:
         "bootstrap",
         help="Launch a cold-start E Agent to build & smoke-verify a v1 ruler for a new task (0 historical anchors).",
     )
-    p_boot.add_argument("--lane", required=True, help="Target lane: kaggle or darvin (research blocked by Rule 0).")
-    p_boot.add_argument("--task", required=True, help="Task or competition slug.")
-    p_boot.add_argument(
-        "--spec-path",
-        action="append",
-        default=[],
-        help="Read-only competition spec/protocol/sample/contract path (repeatable).",
+    _add_session_common_args(
+        p_boot,
+        include_spec_path=True,
+        read_only_help="Additional read-only path (repeatable).",
+        mode_specific_arg=("--ruler-id", "Optional explicit candidate ruler ID to enforce.", None),
     )
-    p_boot.add_argument("--read-only-path", action="append", default=[], help="Additional read-only path (repeatable).")
-    p_boot.add_argument(
-        "--protect-lock",
-        action="append",
-        default=[],
-        help="Formal lock file or directory protected by pre/post SHA256 snapshot (repeatable).",
-    )
-    p_boot.add_argument(
-        "--out-dir",
-        required=True,
-        help="Fresh (empty or nonexistent) isolated writable output directory for this E Agent run.",
-    )
-    p_boot.add_argument("--workspace-root", default=None, help="Optional confining workspace root for --out-dir.")
-    p_boot.add_argument("--ruler-id", default=None, help="Optional explicit candidate ruler ID to enforce.")
-    p_boot.add_argument("--run-id", default=None, help="Optional explicit e_run_id bound to this run.")
-    p_boot.add_argument("--timeout-sec", type=int, default=DEFAULT_TIMEOUT_SEC, help="Hard timeout in seconds.")
-    p_boot.add_argument("--max-budget-usd", type=_parse_max_budget_usd, default=DEFAULT_MAX_BUDGET_USD, help="Budget cap USD.")
-    p_boot.add_argument(
-        "--agent-cmd",
-        default=None,
-        help=(
-            "Override CLI agent runner command "
-            "(default: codex exec --skip-git-repo-check --sandbox workspace-write --output-last-message {last_message_path} -)."
-        ),
-    )
-    p_boot.add_argument(
-        "--env-file",
-        default=None,
-        help="Optional KEY=VALUE env file loaded into the agent subprocess only (defaults to ~/.codex/.env for codex).",
-    )
-    p_boot.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
-    p_boot.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
     p_boot.set_defaults(func=_cmd_bootstrap)
 
     # 3b) seal-lock-draft (mechanical SHA256 manifest builder for candidate/ files)
@@ -439,8 +426,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lock_draft.add_argument("--lane", default=None, help="Lane: kaggle or darvin (defaults to E_AGENT_LANE).")
     p_lock_draft.add_argument("--task", default=None, help="Task slug (defaults to E_AGENT_TASK).")
     p_lock_draft.add_argument("--ruler-id", default=None, help="Candidate ruler ID (defaults to E_AGENT_RULER_ID or <task>-v1).")
-    p_lock_draft.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
-    p_lock_draft.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
+    _add_research_arm_args(p_lock_draft)
     p_lock_draft.set_defaults(func=_cmd_seal_lock_draft)
 
     # 2) consume-alerts
@@ -473,8 +459,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow retrying previously failed retryable alerts recorded in sidecar state after cooldown.",
     )
-    p_consume.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
-    p_consume.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
+    _add_research_arm_args(p_consume)
     p_consume.set_defaults(func=_cmd_consume_alerts)
 
     # 3) seal-prediction
@@ -501,8 +486,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow sealing with overfit_risk_flag=true when N<15 and M>3 (permanently flagged for human override).",
     )
-    p_seal.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
-    p_seal.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
+    _add_research_arm_args(p_seal)
     p_seal.set_defaults(func=_cmd_seal_prediction)
 
     # 4) verify-reveal
@@ -538,8 +522,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--min-concordance", type=float, default=0.75, help="Minimum pairwise concordance rate.")
     p_verify.add_argument("--min-collapse-hit-rate", type=float, default=0.8, help="Minimum collapse hit rate.")
     p_verify.add_argument("--out", default=None, help="Optional output path for verification report JSON.")
-    p_verify.add_argument("--allow-isolated-research-arm", action="store_true", help=argparse.SUPPRESS)
-    p_verify.add_argument("--research-arm-declaration", default=None, help=argparse.SUPPRESS)
+    _add_research_arm_args(p_verify)
     p_verify.set_defaults(func=_cmd_verify_reveal)
 
     return parser

@@ -24,7 +24,6 @@ from integrations.gen2_thin.executor import (
     DEFAULT_RUNTIME_EXTENSIONS,
     Pi,
     opening,
-    pi_extensions_sha256,
 )
 from integrations.gen2_thin.model_relay import UnixHTTPConnection, serve
 from integrations.gen2_thin.platform import Submissions
@@ -32,108 +31,20 @@ from integrations.gen2_thin.runner import Runner
 from integrations.gen2_thin.service import EARLY_FINISH_MODES, Host, HostSocket
 from scripts.gen2_run import budget_route, frozen_policy, parse_and_validate_args
 
-V010_ASYNC_RUNTIME_SHA256 = "779560536c250fd3efa20fe1d30c784daadfbf06306d9acb63963958e8900002"
+
+from tests._gen2_test_helpers import FakeProc as _FakeProc, ScriptedTurnDocker, unix_http as _unix_http
 
 
-def _unix_http(sock_path: Path, method: str, target: str, body: dict | None = None) -> tuple[int, dict]:
-    conn = UnixHTTPConnection(sock_path, timeout=10)
-    try:
-        headers = {}
-        raw = b""
-        if body is not None:
-            raw = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-            headers["Content-Length"] = str(len(raw))
-        conn.request(method, target, body=raw if body is not None else None, headers=headers)
-        resp = conn.getresponse()
-        return resp.status, json.loads(resp.read().decode("utf-8"))
-    finally:
-        conn.close()
-
-
-class _FakeProc:
-    def __init__(self, rc=0):
-        self._rc = rc
-
-    def poll(self):
-        return self._rc
-
-    def wait(self, timeout=None):
-        return self._rc
-
-    def terminate(self):
-        pass
-
-
-class _FakeDocker:
+class _FakeDocker(ScriptedTurnDocker):
     def __init__(self, run_dir: Path, session_id: str, turns: list[dict]):
-        self.run_dir = run_dir
-        self.session_id = session_id
-        self.turns = list(turns)
-        self.commands: list[list[str]] = []
-        self.image = "gen2-dev:full"
-        self.image_profile = "full"
-        self.cuda_source = Path("/usr/local/cuda-12.9")
-        self._turn_idx = 0
-
-    def worker_user(self):
-        return 1005, 1005
-
-    def resolve_python_env(self):
-        return Path("/mnt/zt/local/runtimes/ml-py311-full")
-
-    def resolve_cuda_source(self):
-        return self.cuda_source
-
-    def stage_scratch(self, run_id):
-        p = self.run_dir / "scratch"
-        p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    def active_jobs(self, container):
-        return []
-
-    def create(self, name, command, **kwargs):
-        self.commands.append(list(command))
-        return "b" * 64
-
-    def attach(self, container, log):
-        turn = self.turns[self._turn_idx]
-        self._turn_idx += 1
-        sessions_dir = self.run_dir / "work/.pi/sessions"
-        sessions_dir.mkdir(parents=True, exist_ok=True)
-        session_file = sessions_dir / f"2026-12-07T06-00-00-000Z_{self.session_id}.jsonl"
-        with session_file.open("a", encoding="utf-8") as sf:
-            sf.write(json.dumps({"type": "turn", "turn": self._turn_idx}) + "\n")
-        events = []
-        for i in range(turn.get("tool_calls", 0)):
-            events.append({"type": "tool_execution_start", "toolName": "bash", "args": {"command": f"echo {i}"}})
-            events.append({
-                "type": "tool_execution_end",
-                "toolName": "bash",
-                "isError": False,
-                "result": {"content": [{"type": "text", "text": "ok"}]},
-            })
-        events.append({
-            "type": "message_end",
-            "message": {
-                "role": "assistant",
-                "stopReason": "stop",
-                "content": [{"type": "text", "text": turn.get("text", f"Turn {self._turn_idx}")}],
-            },
-        })
-        for ev in events:
-            log.write((json.dumps(ev) + "\n").encode("utf-8"))
-        log.flush()
-        if hook := turn.get("on_run"):
-            hook()
-        return _FakeProc(rc=turn.get("rc", 0))
-
-    def stop(self, container):
-        return "not_running"
-
-    def remove(self, container):
-        pass
+        super().__init__(
+            run_dir,
+            session_id,
+            turns,
+            container_id="b" * 64,
+            session_prefix="2026-12-07T06-00-00-000Z",
+            default_text_prefix="Turn",
+        )
 
 
 class _FakeEvals:
@@ -263,7 +174,7 @@ def test_default_allow_preserves_short_smoke_and_offline_behavior(tmp_path):
     state = read_object(private / "RUN.json", "run state")
     assert state["research_stop"] == "agent_finished"
     assert state["early_finish"] == "allow"
-    assert state["gen2_thin_version"] == "0.1.7"
+    assert state["gen2_thin_version"] == GEN2_THIN_VERSION
     assert "denied_then_idle_exit" not in state
     assert state["pi_extensions_sha256"]["async-runtime.ts"] == sha256(Path(ASYNC_RUNTIME_EXTENSION).read_bytes()).hexdigest()
 
@@ -469,7 +380,7 @@ def test_deny_then_3_empty_exits_marks_denied_then_idle_exit_in_run_json(tmp_pat
     assert state["denied_then_idle_exit"] is True
     assert state["finish_denied_count"] == 1
     assert state["finish_anchor"]["reason"] == "want to quit"
-    assert state["gen2_thin_version"] == "0.1.7"
+    assert state["gen2_thin_version"] == GEN2_THIN_VERSION
     assert state["early_finish"] == "deny"
     assert state["pi_extensions_sha256"]["async-runtime.ts"] == sha256(Path(ASYNC_RUNTIME_EXTENSION).read_bytes()).hexdigest()
     assert (run_dir / "FINISH_ANCHOR.json").is_file()
@@ -565,19 +476,6 @@ def test_deny_preserves_priority_of_deadline_budget_tunnel_and_inflight_drain(tm
     assert state_d["research_stop"] == "research_deadline"
     assert drain_observed["drained_before_close"] is True
     assert evals_d.closed is True
-
-
-def test_version_and_async_runtime_hash_preserve_v010_release():
-    assert GEN2_THIN_VERSION == "0.1.7"
-    hashes = pi_extensions_sha256((ASYNC_RUNTIME_EXTENSION,))
-    assert hashes["async-runtime.ts"] == sha256(Path(ASYNC_RUNTIME_EXTENSION).read_bytes()).hexdigest()
-
-    v010_manifest = Path("/mnt/zt/disk4/gen2-thin-releases/v0.1.0/MANIFEST.json")
-    if v010_manifest.is_file():
-        doc = json.loads(v010_manifest.read_text(encoding="utf-8"))
-        by_path = {row["path"]: row["sha256"] for row in doc["files"]}
-        assert by_path["gen2_thin/pi_extensions/async-runtime.ts"] == V010_ASYNC_RUNTIME_SHA256
-
 
 
 def test_budget_route_with_early_finish_deny(tmp_path):

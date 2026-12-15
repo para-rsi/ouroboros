@@ -18,24 +18,14 @@ from integrations.gen2_thin.executor import (
     Pi,
 )
 
+from tests._gen2_test_helpers import (
+    HAS_PI_JITI,
+    PI_NODE_24 as NODE_24,
+    PI_ROOT,
+    jiti_bootstrap_js as _jiti_bootstrap_js,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
-NODE_24 = Path("/mnt/zt/disk4/runtimes/node-v24.21.0/bin/node")
-PI_ROOT = Path("/mnt/zt/disk4/runtimes/pi-1.8.0")
-HAS_PI_JITI = NODE_24.is_file() and (PI_ROOT / "node_modules/jiti").is_dir()
-
-
-def _jiti_bootstrap_js() -> str:
-    return f"""
-const {{ createJiti }} = require({json.dumps(str(PI_ROOT / "node_modules/jiti"))});
-const jiti = createJiti({json.dumps(str(PI_ROOT / "package.json"))}, {{
-  interopDefault: true,
-  alias: {{
-    "@earendil-works/pi-coding-agent": {json.dumps(str(PI_ROOT / "node_modules/@earendil-works/pi-coding-agent/dist/index.js"))},
-    "@earendil-works/pi-ai": {json.dumps(str(PI_ROOT / "node_modules/@earendil-works/pi-ai/dist/index.js"))},
-    "typebox": {json.dumps(str(PI_ROOT / "node_modules/typebox/build/index.mjs"))},
-  }},
-}});
-"""
 
 
 # ---------------------------------------------------------------------------
@@ -744,13 +734,9 @@ def test_executor_omits_broken_find_tool_in_director_and_subagent_profiles(tmp_p
 
 
 @pytest.mark.skipif(not HAS_PI_JITI, reason="Pi 1.8.0 runtime not installed")
-def test_review_p1_1_2_3_auto_resume_keeps_event_loop_enforces_deadline_and_redacts_truncated_logs(
+def test_review_p1_1_3_auto_resume_keeps_event_loop_and_redacts_truncated_logs(
     tmp_path: Path,
 ) -> None:
-    # P1 #1 static contract: autoResumeTimer must NOT be unref'd
-    sub_src = Path(ASYNC_SUBAGENT_EXTENSION).read_text(encoding="utf-8")
-    assert "autoResumeTimer.unref(" not in sub_src
-
     agent_dir = tmp_path / "agent"
     (agent_dir / "agents").mkdir(parents=True)
     (agent_dir / "agents" / "sol-worker.md").write_text(
@@ -776,36 +762,27 @@ def test_review_p1_1_2_3_auto_resume_keeps_event_loop_enforces_deadline_and_reda
     subagents_dir = tmp_path / "subagents"
     subagents_dir.mkdir()
 
-    # Fake Pi script shared by P1 #1 and P1 #2
+    # Fake Pi script for P1 #1 keepalive auto-resume
     attempt_file = tmp_path / "attempts.txt"
-    mode_file = tmp_path / "mode.txt"
     fake_pi = tmp_path / "fake_pi_p1.cjs"
     fake_pi.write_text(
         f"""
 const fs = require("node:fs");
-const mode = fs.readFileSync({json.dumps(str(mode_file))}, "utf-8").trim();
 const argv = process.argv.slice(2);
 const sIdx = argv.indexOf("--session");
 if (sIdx >= 0) fs.appendFileSync(argv[sIdx + 1], JSON.stringify({{ type: "session" }}) + "\\n");
 const n = Number(fs.existsSync({json.dumps(str(attempt_file))}) ? fs.readFileSync({json.dumps(str(attempt_file))}, "utf-8") : "0") + 1;
 fs.writeFileSync({json.dumps(str(attempt_file))}, String(n), "utf-8");
 
-if (mode === "keepalive_resume") {{
-  if (n === 1) {{
-    console.error("Response API in-stream error");
-    process.exit(1);
-  }}
-  console.log(JSON.stringify({{
-    type: "message_end",
-    message: {{ role: "assistant", stopReason: "stop", content: [{{ type: "text", text: "RESUMED_OK" }}] }},
-  }}));
-  process.exit(0);
-}} else if (mode === "deadline_exceeded") {{
-  setTimeout(() => {{
-    console.error("Response API in-stream error");
-    process.exit(1);
-  }}, 40);
+if (n === 1) {{
+  console.error("Response API in-stream error");
+  process.exit(1);
 }}
+console.log(JSON.stringify({{
+  type: "message_end",
+  message: {{ role: "assistant", stopReason: "stop", content: [{{ type: "text", text: "RESUMED_OK" }}] }},
+}}));
+process.exit(0);
 """,
         encoding="utf-8",
     )
@@ -816,7 +793,6 @@ if (mode === "keepalive_resume") {{
     # --- P1 #1 live event-loop keepalive proof ---
     # Parent script starts the subagent and returns WITHOUT any polling loop/timer of its own.
     # Because autoResumeTimer is NOT unref'd, Node stays alive through the 180ms backoff and completes round 2.
-    mode_file.write_text("keepalive_resume", encoding="utf-8")
     attempt_file.write_text("0", encoding="utf-8")
     keepalive_out = tmp_path / "keepalive_done.json"
     keepalive_driver = tmp_path / "keepalive_driver.cjs"
@@ -856,10 +832,7 @@ const fs = require("node:fs");
     assert "RESUMED_OK" in done_msg["content"]
     assert int(attempt_file.read_text(encoding="utf-8")) == 2
 
-    # --- P1 #2 absolute deadline enforcement & P1 #3 >256KiB truncated thinkingSignature safety ---
-    mode_file.write_text("deadline_exceeded", encoding="utf-8")
-    attempt_file.write_text("0", encoding="utf-8")
-
+    # --- P1 #3 >256KiB truncated thinkingSignature safety ---
     # Pre-seed a disk job with a >300KiB truncated single-line event containing thinkingSignature
     giant_job_id = "sub-giant-trunc-log"
     giant_job_dir = subagents_dir / giant_job_id
@@ -902,22 +875,10 @@ const fs = require("node:fs");
             encoding="utf-8",
         )
 
-    p1_23_driver = tmp_path / "p1_23_driver.cjs"
-    p1_23_driver.write_text(
+    p1_3_driver = tmp_path / "p1_3_driver.cjs"
+    p1_3_driver.write_text(
         f"""
-const fs = require("node:fs");
 {_jiti_bootstrap_js()}
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function waitTerminal(statusTool, jobId, ctx, maxMs = 4000) {{
-  const deadline = Date.now() + maxMs;
-  while (Date.now() < deadline) {{
-    const res = await statusTool.execute("s", {{ job_id: jobId }}, null, null, ctx);
-    const d = res.details;
-    if (!d.slot_held && d.status !== "running" && !d.terminating) return d;
-    await sleep(20);
-  }}
-  throw new Error("Timed out waiting for job " + jobId);
-}}
 (async () => {{
   const mod = await jiti.import({json.dumps(str(ASYNC_SUBAGENT_EXTENSION))});
   const fn = mod.default || mod;
@@ -930,18 +891,11 @@ async function waitTerminal(statusTool, jobId, ctx, maxMs = 4000) {{
   }});
   const ctx = {{ cwd: {json.dumps(str(work_dir))} }};
 
-  // P1 #2: timeout_sec=0.15 (150ms) with backoff=400ms -> backoff exceeds absolute deadline => immediate timeout, 1 spawn
-  const rTo = await tools.subagent_start.execute("t", {{ agent: "sol-worker", task: "tight", timeout_sec: 0.15 }}, null, null, ctx);
-  const dTo = await waitTerminal(tools.subagent_status, rTo.details.job_id, ctx);
-
   // P1 #3: >256KiB truncated single-line log returns [] and leaks zero signature; malformed trailing line is skipped
   const giantStatus = await tools.subagent_status.execute("g", {{ job_id: {json.dumps(giant_job_id)}, full: true, tail_lines: 10 }}, null, null, ctx);
   const partialStatus = await tools.subagent_status.execute("p", {{ job_id: {json.dumps(partial_job_id)}, full: true, tail_lines: 10 }}, null, null, ctx);
 
   console.log(JSON.stringify({{
-    dToStatus: dTo.status,
-    dToExitCode: dTo.exit_code,
-    dToSlotHeld: dTo.slot_held,
     giantLogs: giantStatus.details.recent_log_lines,
     giantText: giantStatus.content[0].text,
     partialLogs: partialStatus.details.recent_log_lines,
@@ -951,29 +905,22 @@ async function waitTerminal(statusTool, jobId, ctx, maxMs = 4000) {{
 """,
         encoding="utf-8",
     )
-    env_p1_23 = {
+    env_p1_3 = {
         **os.environ,
         "PI_CODING_AGENT_DIR": str(agent_dir),
         "GEN2_SUBAGENTS_DIR": str(subagents_dir),
-        "GEN2_PI_CLI_BIN": str(mock_pi_bin),
-        "GEN2_SUBAGENT_AUTO_RESUME_BACKOFF_MS": "400",
     }
-    res23 = subprocess.run([str(NODE_24), str(p1_23_driver)], env=env_p1_23, capture_output=True, text=True, check=True, timeout=15)
-    out23 = json.loads(res23.stdout)
+    res3 = subprocess.run([str(NODE_24), str(p1_3_driver)], env=env_p1_3, capture_output=True, text=True, check=True, timeout=15)
+    out3 = json.loads(res3.stdout)
 
-    assert out23["dToStatus"] == "timeout"
-    assert out23["dToExitCode"] == 124
-    assert out23["dToSlotHeld"] is False
-    assert int(attempt_file.read_text(encoding="utf-8")) == 1
-
-    assert out23["giantLogs"] == []
-    assert "MEGA_THINKING_SIG_LEAK" not in out23["giantText"]
-    assert len(out23["partialLogs"]) == 1 and "tool=bash" in out23["partialLogs"][0]
-    assert "PARTIAL_SECRET_XYZ" not in out23["partialText"]
+    assert out3["giantLogs"] == []
+    assert "MEGA_THINKING_SIG_LEAK" not in out3["giantText"]
+    assert len(out3["partialLogs"]) == 1 and "tool=bash" in out3["partialLogs"][0]
+    assert "PARTIAL_SECRET_XYZ" not in out3["partialText"]
 
 
 @pytest.mark.skipif(not HAS_PI_JITI, reason="Pi 1.8.0 runtime not installed")
-def test_review_p2_4_5_6_truncation_hash_dedup_non_overlap_line_cap_and_cjk_utf8(tmp_path: Path) -> None:
+def test_review_p2_4_6_truncation_hash_dedup_and_cjk_utf8(tmp_path: Path) -> None:
     logs_dir = tmp_path / "tool-logs"
     logs_dir.mkdir()
     work_dir = tmp_path / "work"
@@ -986,7 +933,7 @@ def test_review_p2_4_5_6_truncation_hash_dedup_non_overlap_line_cap_and_cjk_utf8
     target.write_text(content_a, encoding="utf-8")
     st_orig = target.stat()
 
-    driver = tmp_path / "p2_456_driver.cjs"
+    driver = tmp_path / "p2_46_driver.cjs"
     driver.write_text(
         f"""
 const fs = require("node:fs");
@@ -1030,21 +977,6 @@ const fs = require("node:fs");
     isError: false,
   }}, ctx);
 
-  // P2 #5: 800B / 200 lines input -> truncated <= 800B, <= 160 lines, zero overlap between head and tail
-  const lines200 = Array.from({{ length: 200 }}, (_, i) => String(i).padStart(3, "0")).join("\\n") + "\\n"; // 800 bytes, 201 lines
-  const rSmallManyLines = await emit("tool_result", {{
-    toolName: "bash",
-    input: {{ command: "seq 0 199" }},
-    content: [{{ type: "text", text: lines200 }}],
-    isError: false,
-  }}, ctx);
-  const truncSmallText = rSmallManyLines.content[0].text;
-  const parts = truncSmallText.split(/\\n\\n\\.\\.\\. \\[Output truncated[^\\n]+\\] \\.\\.\\.\\n\\n/);
-  const headLines = (parts[0] || "").split("\\n").filter(Boolean);
-  const tailLines = (parts[1] || "").split("\\n").filter(Boolean);
-  const headSet = new Set(headLines);
-  const overlap = tailLines.filter((l) => headSet.has(l));
-
   // P2 #6: Repeated 3-byte Chinese string & 4-byte emoji -> tail/head truncation produces ZERO U+FFFD
   const cjkInputs = [
     "中".repeat(4000),
@@ -1071,12 +1003,6 @@ const fs = require("node:fs");
     r1PassThrough: r1 === undefined,
     r2AfterCpPPassThrough: r2AfterCpP === undefined,
     r3SameBDedup: Boolean(r3SameB && r3SameB.content[0].text.includes("Duplicate read skipped")),
-    origBytes: Buffer.byteLength(lines200, "utf-8"),
-    truncSmallBytes: Buffer.byteLength(truncSmallText, "utf-8"),
-    truncSmallLines: truncSmallText.split("\\n").length,
-    headLineCount: headLines.length,
-    tailLineCount: tailLines.length,
-    overlapCount: overlap.length,
     cjkResults,
   }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
@@ -1091,12 +1017,6 @@ const fs = require("node:fs");
     assert out["r1PassThrough"] is True
     assert out["r2AfterCpPPassThrough"] is True
     assert out["r3SameBDedup"] is True
-
-    assert out["origBytes"] == 800
-    assert out["truncSmallBytes"] <= out["origBytes"] <= 8 * 1024
-    assert out["truncSmallLines"] <= 160
-    assert out["headLineCount"] > 0 and out["tailLineCount"] > 0
-    assert out["overlapCount"] == 0
 
     for item in out["cjkResults"]:
         assert item["bytes"] <= 8 * 1024

@@ -14,17 +14,14 @@ import tarfile
 import tempfile
 import time
 
+from ._contracts import digest
+
 
 def _utc_iso(ts: float | None = None) -> str:
     return datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+_file_sha256 = digest
 
 
 def _git_info(repo_root: Path) -> tuple[str | None, bool]:

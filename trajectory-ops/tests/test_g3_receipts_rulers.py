@@ -1,28 +1,19 @@
-"""G3 tests: 3-repo authoritative receipt adapters & dual-key fail-closed semantic ruler backtracker
-(including Codex Must-Fix #8, #9, #10 regressions + real GPU16 read-only historical regression).
-"""
+"""G3 tests: 3-repo authoritative receipt adapters & dual-key fail-closed semantic ruler backtracker."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 from pathlib import Path
-from typing import Any
 
-import pytest
-
-from trajectory_ops import rulers
-from trajectory_ops.common import DEFAULT_STATE_ROOT, sha256_bytes, sha256_file
+from trajectory_ops.common import sha256_bytes, sha256_file
 from trajectory_ops.receipts import (
+    _extract_session_event_refs,
     inspect_darvin_receipts,
     inspect_kaggle_receipts,
     inspect_research_receipts,
     recompute_host_artifact_hash,
 )
 from trajectory_ops.rulers import (
-    PINNED_AUDITED_DARVIN_SCRIPTS_V1,
     RULER_SCHEMA_VERSION,
-    audit_judge_script_excludes_field,
     backtrack_run_eval_rulers,
     build_same_ruler_pairs,
     canonical_judge_digest,
@@ -30,29 +21,7 @@ from trajectory_ops.rulers import (
     recompute_eval_id,
 )
 
-SEALED_KAGGLE_RUNS = (
-    "gen2-ntl-r6b-20261207-1218",
-    "gen2-quantum-r12-20261206-1841",
-    "gen2-quantum-r12b-20261206-1951",
-    "gen2-quantum-r13-20261207-0048",
-    "gen2-quantum-r14-20261207-0331",
-    "gen2-quantum-r15b-20261207-1218",
-)
-PPT_PRIOR_SEGMENTS = (
-    "darvin-ppt322-gen2-v011-20261207-r1",
-    "darvin-ppt322-gen2-v011-20261207-r1-resume1",
-    "darvin-ppt322-gen2-v011-20261207-r1-resume2",
-)
-DARVIN_OBSTACLE_RUN = "darvin-obstacle270-gen2-smoke-20261207-r1"
-RESEARCH_INSULTS_R2 = "rsi-research-insults-gen2-smoke-20261207-r2"
-AUDITED_DARVIN_SNAPSHOT = Path(
-    "/mnt/zt/disk4/archives/darvin-rsi-20261207-snapshots/darvin-rsi-ppt322-gen2-20261207"
-)
-
-
-def _write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+from tests._helpers import write_json as _write_json
 
 
 # ---------------------------------------------------------------------------
@@ -308,97 +277,87 @@ def test_g3_mustfix10_fail_closed_pinned_audit_kaggle_tuple_and_clean_pairs(tmp_
     assert bt_k["rows"][0]["classification"] == "wrong_ruler_rejected"
     assert bt_k["rows"][0]["join_allowed"] is False
 
-
-# ---------------------------------------------------------------------------
-# Real GPU16 Historical Read-Only Regression Tests (0 touches on active runs)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(not (DEFAULT_STATE_ROOT / DARVIN_OBSTACLE_RUN).is_dir(), reason="GPU16 historical state absent")
-def test_g3_real_judge_scripts_pinned_sha_and_static_ast_audit() -> None:
-    ppt_judge = AUDITED_DARVIN_SNAPSHOT / "ppt322_host_eval.py"
-    obs_judge = AUDITED_DARVIN_SNAPSHOT / "obstacle270.py"
-    res_ppt = audit_judge_script_excludes_field(ppt_judge, "public_receipts_dir", pinned_sha256s=PINNED_AUDITED_DARVIN_SCRIPTS_V1)
-    res_obs = audit_judge_script_excludes_field(obs_judge, "public_receipts_dir", pinned_sha256s=PINNED_AUDITED_DARVIN_SCRIPTS_V1)
-    assert res_ppt["verified_unread"] is True and res_ppt["sha_pinned_ok"] is True and res_ppt["hits"] == []
-    assert res_obs["verified_unread"] is True and res_obs["sha_pinned_ok"] is True and res_obs["hits"] == []
-
-
-@pytest.mark.skipif(not (DEFAULT_STATE_ROOT / DARVIN_OBSTACLE_RUN).is_dir(), reason="GPU16 historical state absent")
-def test_g3_real_ppt_obstacle_research_and_kaggle_clean_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Real read-only regression: 52/52 eval_id verified, 0 unscored in pairs, 0 self-pairs, 0 bug joins."""
-    legacy_ppt_judge = Path("/mnt/disk1/zengzhitao/darvin-rsi-ppt322-gen2-20261207/ppt322_host_eval.py")
-
-    def audit_with_archived_ppt_judge(
-        judge_script_path: Path, field_name: str, *, pinned_sha256s: frozenset[str] | None = None
-    ) -> dict[str, Any]:
-        # Keep the original JUDGE.json path in the receipt digest and relocate only the audited bytes.
-        audit_path = judge_script_path
-        if audit_path == legacy_ppt_judge:
-            audit_path = AUDITED_DARVIN_SNAPSHOT / "ppt322_host_eval.py"
-        return audit_judge_script_excludes_field(audit_path, field_name, pinned_sha256s=pinned_sha256s)
-
-    resolve_kaggle_tuple = rulers.resolve_kaggle_authoritative_ruler_tuple
-    legacy_ntl_root = DEFAULT_STATE_ROOT.parent / "gen2-tasks/ntl-r6b"
-    archived_ntl_root = legacy_ntl_root.parent / "_archived" / legacy_ntl_root.name
-
-    def resolve_with_archived_ntl_split(judge_doc: dict[str, Any]) -> tuple[Any, Any, Any] | None:
-        kaggle = judge_doc.get("kaggle")
-        if (
-            isinstance(kaggle, dict)
-            and kaggle.get("validation_root") == str(legacy_ntl_root)
-            and kaggle.get("fixed_split") == "fixed_split.json"
-        ):
-            return resolve_kaggle_tuple(
-                {**judge_doc, "kaggle": {**kaggle, "validation_root": str(archived_ntl_root)}}
-            )
-        return resolve_kaggle_tuple(judge_doc)
-
-    monkeypatch.setattr(rulers, "audit_judge_script_excludes_field", audit_with_archived_ppt_judge)
-    monkeypatch.setattr(rulers, "resolve_kaggle_authoritative_ruler_tuple", resolve_with_archived_ntl_split)
-    ppt_r1 = backtrack_run_eval_rulers(PPT_PRIOR_SEGMENTS[0])
-    ppt_res1 = backtrack_run_eval_rulers(PPT_PRIOR_SEGMENTS[1])
-    ppt_res2 = backtrack_run_eval_rulers(PPT_PRIOR_SEGMENTS[2])
-    obs = backtrack_run_eval_rulers(DARVIN_OBSTACLE_RUN)
-    res_r2 = backtrack_run_eval_rulers(RESEARCH_INSULTS_R2)
-    kag_bts = [backtrack_run_eval_rulers(rid) for rid in SEALED_KAGGLE_RUNS]
-
-    # PPT 3 segs: 13 rows total (3 scored same e-e12def39 + 7 queued + 3 running), 8 inherited backtracked to r1, identical ruler_id
-    assert sum(b["summary"]["total_eval_rows"] for b in (ppt_r1, ppt_res1, ppt_res2)) == 13
-    assert sum(b["summary"]["verified_count"] for b in (ppt_r1, ppt_res1, ppt_res2)) == 13
-    assert sum(b["summary"]["unscored_filtered_count"] for b in (ppt_r1, ppt_res1, ppt_res2)) == 10
-    assert ppt_res1["summary"]["inherited_from_prior_count"] == 4
-    assert ppt_res2["summary"]["inherited_from_prior_count"] == 4
-    assert ppt_r1["current_ruler_id"] == ppt_res1["current_ruler_id"] == ppt_res2["current_ruler_id"]
-
-    # Combined pair builder across all 11 historical runs (52 rows)
-    all_bts = [ppt_r1, ppt_res1, ppt_res2, obs, res_r2, *kag_bts]
-    all_rows = [r for b in all_bts for r in b["rows"]]
-    assert len(all_rows) == 52
-    assert sum(b["summary"]["verified_count"] for b in all_bts) == 52
-
-    jp = build_same_ruler_pairs(all_rows)
+    # 6) Pair builder rejects self-pairs (duplicate eval_id across runs) and unscored rows (0 bug joins)!
+    ruler_id = ra["ruler_id"]
+    base_row = {
+        "ruler_id": ruler_id,
+        "ruler_schema_version": RULER_SCHEMA_VERSION,
+        "ruler_key_source": "semantic_ruler_id",
+        "source_judge_digest": "jdig-1",
+        "lane": "live",
+        "delivery_passed": True,
+        "allow_seat_pair": True,
+        "eval_id_verified": True,
+    }
+    pair_rows = [
+        {**base_row, "run_id": "r1", "eval_id": "e-same", "artifact_sha": "1" * 64, "join_allowed": True, "state": "scored", "dev_score": 0.7},
+        {**base_row, "run_id": "r2", "eval_id": "e-same", "artifact_sha": "1" * 64, "join_allowed": True, "state": "scored", "dev_score": 0.7},
+        {**base_row, "run_id": "r1", "eval_id": "e-queued", "artifact_sha": "2" * 64, "join_allowed": False, "state": "queued", "dev_score": None},
+        {**base_row, "run_id": "r2", "eval_id": "e-other", "artifact_sha": "3" * 64, "join_allowed": True, "state": "scored", "dev_score": 0.9},
+    ]
+    jp = build_same_ruler_pairs(pair_rows)
     assert jp["bug_field_join_count"] == 0
-    # Zero self-pairs and zero unscored rows!
-    for p in jp["pairs"]:
-        assert p["eval_id_a"] != p["eval_id_b"]
-        assert p["used_legacy_eval_fields"] is False
-    # Specifically verify PPT's 3 duplicate scored e-e12def39 rows produced 0 self-pairs!
-    assert jp["self_pair_rejected_count"] == 3
-    assert not any(p["run_id_a"].startswith("darvin-ppt322") for p in jp["pairs"])
+    assert jp["self_pair_rejected_count"] == 1
+    assert jp["unscored_rejected_count"] >= 1
+    assert jp["pair_count"] == 2
+    assert all(p["eval_id_a"] != p["eval_id_b"] and p["used_legacy_eval_fields"] is False for p in jp["pairs"])
 
-    # Real disk bundle verification on all 6 sealed Kaggle runs
-    for rid in SEALED_KAGGLE_RUNS:
-        rec = inspect_kaggle_receipts(rid)
-        assert rec["authoritative_ok"] is True, f"{rid} failed authoritative_ok"
-        assert rec["seats_verified_count"] == rec["seats_total_count"] and rec["seats_total_count"] >= 1
-        assert rec["submissions_verified_count"] == rec["submissions_total_count"]
-        if rid == "gen2-quantum-r14-20261207-0331":
-            div_fields = {d["field"] for d in rec["trajectory_receipt"]["divergences"]}
-            assert {"refs", "seats", "dev_score"}.issubset(div_fields)
 
-    # Darvin Obstacle & Research insults-r2 authoritative checks
-    obs_rec = inspect_darvin_receipts(DARVIN_OBSTACLE_RUN)
-    assert obs_rec["local_authority_ok"] is True and obs_rec["online_score_verified"] is False
-    res_rec = inspect_research_receipts(RESEARCH_INSULTS_R2)
-    assert res_rec["status"] == "verified_matched" and res_rec["allow_l2"] is True and res_rec["allow_seat_pair"] is True
+def test_g3_darvin_multi_session_composite_event_key(tmp_path: Path) -> None:
+    """_extract_session_event_refs indexes by (session_id, event_id), preventing multi-session collisions."""
+    state_root = tmp_path / "state"
+    r1_dir = tmp_path / "runs/darvin-multi-r1"
+    r2_dir = tmp_path / "runs/darvin-multi-r2"
+
+    for rdir in (r1_dir, r2_dir):
+        sdir = rdir / "work/.pi/sessions"
+        sdir.mkdir(parents=True)
+        (sdir / "01_a.jsonl").write_text(
+            '{"type":"session","id":"sess-A"}\n{"type":"message","id":"ev-1","body":"from-session-A"}\n',
+            encoding="utf-8",
+        )
+        (sdir / "02_b.jsonl").write_text(
+            '{"type":"session","id":"sess-B"}\n{"type":"message","id":"ev-1","body":"from-session-B"}\n',
+            encoding="utf-8",
+        )
+
+    _, digests, refs = _extract_session_event_refs("darvin-multi-r1", r1_dir)
+    assert ("sess-A", "ev-1") in digests and ("sess-B", "ev-1") in digests
+    assert digests[("sess-A", "ev-1")] != digests[("sess-B", "ev-1")]
+    assert len(refs) == 2
+
+    result_doc = {"schema": "darvin-result-v1", "seal": {"refs": [], "dev_score": 0.5}}
+    _write_json(r1_dir / "RUN_MANIFEST.json", {"run_id": "darvin-multi-r1"})
+    _write_json(r2_dir / "RUN_MANIFEST.json", {"run_id": "darvin-multi-r2", "resumed_from": {"prior_run_id": "darvin-multi-r1"}})
+    _write_json(state_root / "darvin-multi-r1/RUN.json", {"run_id": "darvin-multi-r1", "run_path": str(r1_dir)})
+    _write_json(
+        state_root / "darvin-multi-r2/RUN.json",
+        {"run_id": "darvin-multi-r2", "run_path": str(r2_dir), "box_stopped": True, "writer_exited_at": 1796600900.0},
+    )
+    _write_json(state_root / "darvin-multi-r2/JUDGE.json", {"task": "darvin", "darvin": {"subnet_id": 1, "competition": "demo"}})
+    _write_json(r2_dir / "RESULT.json", result_doc)
+    _write_json(state_root / "darvin-multi-r2/host/RESULT.json", result_doc)
+
+    rep = inspect_darvin_receipts("darvin-multi-r2", state_root=state_root)
+    assert rep["local_authority_ok"] is True
+    assert rep["session_chain_summary"]["content_conflict_count"] == 0
+    assert rep["session_chain_summary"]["side_branch_count"] == 0
+
+
+def test_g3_kaggle_ruler_id_normalizes_enable_platform_none_to_missing() -> None:
+    base_judge = {
+        "task": "kaggle",
+        "kaggle": {
+            "competition": "quantum-demo",
+            "type": "direct_zip",
+            "metric": "cost",
+            "direct_zip": {"fold": "all", "seed": 42},
+        },
+    }
+    r_base = compute_semantic_ruler(base_judge)
+    r_none = compute_semantic_ruler({"task": "kaggle", "kaggle": {**base_judge["kaggle"], "enable_platform": None}})
+    r_false = compute_semantic_ruler({"task": "kaggle", "kaggle": {**base_judge["kaggle"], "enable_platform": False}})
+    r_true = compute_semantic_ruler({"task": "kaggle", "kaggle": {**base_judge["kaggle"], "enable_platform": True}})
+    assert r_base["ruler_id"] == r_none["ruler_id"]
+    assert r_false["ruler_id"] != r_base["ruler_id"]
+    assert r_true["ruler_id"] != r_false["ruler_id"]

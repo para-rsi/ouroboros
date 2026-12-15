@@ -1,4 +1,5 @@
 """Read-only merged memory verification shared by the live launchers."""
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +11,12 @@ from ._host import read_object
 def _require(condition, reason):
     if not condition:
         raise ValueError("memory: " + reason)
+
+
+def _u_local_root_for_tree(src: Path) -> Path:
+    if src.parent.parent.name == "generations" and src.parent.parent.parent.name == "u-local":
+        return src.parent.parent.parent
+    return src.parent
 
 
 def verify_merged_memory(tree_path, sources, trees, *, task):
@@ -36,13 +43,26 @@ def verify_merged_memory(tree_path, sources, trees, *, task):
         if key in trees:
             src, ruler = trees[key]
             src = Path(src)
-            rev = src.with_name("PUBLISH_STATE.json")
-            if rev.exists():
-                flags = read_object(rev, "source publication")
-                _require(not flags.get("revoked") and not flags.get("tree_revoked"), "withdrawn tree")
-            _require(src.resolve(strict=True) == src and row["tree_path"] == str(src) and digest(src) == row["tree_sha256"]
-                     and ruler and ruler == row["semantic_ruler_id"] == expected_ruler,
-                     "source drift or ruler mismatch")
+            u_root = _u_local_root_for_tree(src)
+            lock_p = u_root.parent / f".{u_root.name}.publish.lock"
+            fh = lock_p.open("rb") if (lock_p.is_file() and not lock_p.is_symlink()) else None
+            try:
+                if fh is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+                rev = u_root / "PUBLISH_STATE.json"
+                if rev.exists() or rev.is_symlink():
+                    _require(not rev.is_symlink(), "invalid source publication")
+                    flags = read_object(rev, "source publication")
+                    _require(not flags.get("revoked") and not flags.get("tree_revoked"), "withdrawn tree")
+                _require(src.resolve(strict=True) == src and row["tree_path"] == str(src) and digest(src) == row["tree_sha256"]
+                         and ruler and ruler == row["semantic_ruler_id"] == expected_ruler,
+                         "source drift or ruler mismatch")
+            finally:
+                if fh is not None:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        fh.close()
         else:
             _require(not row.get("tree_path"), "unselected tree")
     _require(doc["mode"] != "merged_chunked" or doc["volumes"], "no volumes")

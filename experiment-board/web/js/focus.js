@@ -1,9 +1,12 @@
 import {
+  aggregateCompetitionActivity,
   escapeHtml,
   fmtCompactScore,
   fmtScoreLatency,
+  getCompetitionActivity,
   getRankPctInfo,
   isScoreStrictlyBetter,
+  parseDeadlineRemainingSec,
   shortComp,
 } from "./format.js?v=20261213-336-337";
 
@@ -27,13 +30,8 @@ function isFiniteNum(v) {
 
 export function parseDeadlineDaysLeft(deadline, ended, nowEpoch) {
   if (ended) return 0;
-  if (!deadline) return null;
-  const raw = String(deadline).trim();
-  const iso = raw.includes("T") ? raw : raw.replace(" ", "T");
-  const ms = Date.parse(iso.endsWith("Z") || /[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
-  if (!Number.isFinite(ms)) return null;
-  const nowMs = isFiniteNum(nowEpoch) ? nowEpoch * 1000 : Date.now();
-  return (ms - nowMs) / 86400000;
+  const remSec = parseDeadlineRemainingSec(deadline, nowEpoch);
+  return remSec === null ? null : remSec / 86400;
 }
 
 export function formatShortDays(daysLeft, ended) {
@@ -118,7 +116,6 @@ export function saveFocusState(state) {
 export function buildUnifiedPool(data, nowEpoch) {
   const standings = Array.isArray(data && data.standings) ? data.standings : [];
   const curatedGroups = Array.isArray(data && data.curated_groups) ? data.curated_groups : [];
-  const runs = Array.isArray(data && data.runs) ? data.runs : [];
   const hq = (data && data.harvest_queue) || {};
   const confirmedList = (Array.isArray(hq.confirmed) ? hq.confirmed : []).filter(
     (x) => x && x.source !== "mid_public" && !x.already_on_any_account
@@ -127,12 +124,7 @@ export function buildUnifiedPool(data, nowEpoch) {
 
   const confirmedSet = new Set(confirmedList.map((x) => x && x.competition).filter(Boolean));
   const pendingSet = new Set(pendingList.map((x) => x && x.competition).filter(Boolean));
-  const activeRunSet = new Set(
-    runs
-      .filter((r) => r && (r.effective_status === "running" || r.effective_status === "closeout" || r.effective_status === "crashed"))
-      .map((r) => r.competition)
-      .filter(Boolean)
-  );
+  const compAgg = aggregateCompetitionActivity(data);
 
   const bySlug = new Map();
   const order = [];
@@ -205,8 +197,9 @@ export function buildUnifiedPool(data, nowEpoch) {
     const beatOs = isScoreStrictlyBetter(s.my_public, s.open_source_best, dir);
     const hasHarvestConfirmed = confirmedSet.has(slug);
     const hasHarvestPending = pendingSet.has(slug);
-    const isActiveRun = activeRunSet.has(slug) || (s.active_count || 0) > 0;
-    const rankInfo = getRankPctInfo(s.rank, s.total_teams);
+    const activity = getCompetitionActivity(s, compAgg);
+    const isActiveRun = activity.running > 0;
+    const rankInfo = getRankPctInfo(s.rank, s.total_teams, typeof s.medal_tier === "string" ? s.medal_tier : undefined);
 
     const sources = [];
     const sourceLabels = [];
@@ -236,6 +229,10 @@ export function buildUnifiedPool(data, nowEpoch) {
       hasHarvestConfirmed,
       hasHarvestPending,
       isActiveRun,
+      runningCount: activity.running,
+      crashedCount: activity.crashed,
+      totalRuns: activity.total,
+      latestActivityEpoch: activity.latestEpoch,
       rankInfo,
       sources,
       sourceLabels,

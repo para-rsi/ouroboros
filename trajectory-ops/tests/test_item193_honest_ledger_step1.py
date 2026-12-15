@@ -25,13 +25,9 @@ from trajectory_ops.schemas import (
 )
 from trajectory_ops.u_local import run_u_local
 
+from tests._helpers import u_local_payload_dir as _u_payload, write_json as _write_json
 from tests.test_g1_sidecar import FakeWorkerTransport
 from tests.test_u_local_g5_g6 import _build_synthetic_kaggle_run
-
-
-def _write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def test_schemas_ruler_alert_v1_and_unverified_hypothesis_contracts() -> None:
@@ -172,8 +168,9 @@ def test_ulocal_honest_brief_and_tree_on_divergence_and_inconclusive_noise_band(
     assert rep_div["tree_g5_verification"]["strategy_hit_count"] == 0
     assert isinstance(rep_div.get("external_receipt_digest"), str) and len(rep_div["external_receipt_digest"]) == 64
 
-    brief_div = (out_div / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
-    tree_div = (out_div / "TREE_NEXT.md").read_text(encoding="utf-8")
+    out_div_p = _u_payload(out_div)
+    brief_div = (out_div_p / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    tree_div = (out_div_p / "TREE_NEXT.md").read_text(encoding="utf-8")
     assert "Verified Evaluation Lineage" not in brief_div
     assert "## 已验证评测谱系" not in brief_div
     assert "## 未校准本地评测记录（存在内外榜分歧）" in brief_div
@@ -203,13 +200,53 @@ def test_ulocal_honest_brief_and_tree_on_divergence_and_inconclusive_noise_band(
     assert rep_inc["g5_verification"]["ok"] is True
     assert rep_inc["tree_g5_verification"]["ok"] is True
 
-    brief_inc = (out_inc / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
-    tree_inc = (out_inc / "TREE_NEXT.md").read_text(encoding="utf-8")
+    out_inc_p = _u_payload(out_inc)
+    brief_inc = (out_inc_p / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    tree_inc = (out_inc_p / "TREE_NEXT.md").read_text(encoding="utf-8")
     assert "inconclusive" in brief_inc
     assert "## 已验证评测谱系" not in brief_inc
     assert "winner_id:" not in brief_inc
     assert "inconclusive" in tree_inc
     assert "rank=" not in tree_inc
+
+
+def _attach_scratch(
+    sr: Path,
+    scratch_root: Path,
+    run_ids: tuple[str, ...],
+    note_text: str = "# Notes\n\n## M1\n- Added clean baseline feature.\n",
+) -> None:
+    for rid_s in run_ids:
+        sdir = scratch_root / f"gen2-{rid_s}"
+        sdir.mkdir(parents=True, exist_ok=True)
+        rj_p = sr / rid_s / "RUN.json"
+        rj_d = json.loads(rj_p.read_text())
+        rj_d["scratch"] = str(sdir)
+        _write_json(rj_p, rj_d)
+        rp_s = Path(rj_d["run_path"])
+        (rp_s / "trajectory").mkdir(parents=True, exist_ok=True)
+        (rp_s / "trajectory/NOTES.md").write_text(note_text, encoding="utf-8")
+
+
+def _hk_tick(
+    sr: Path,
+    lake: Path,
+    scratch_root: Path,
+    tx: FakeWorkerTransport,
+    **overrides: Any,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "lane": "live",
+        "state_root": sr,
+        "live_lake_root": lake,
+        "transport": tx,
+        "worker_hosts": ("gpu16",),
+        "allowed_scratch_roots": (scratch_root,),
+        "process_inspector": lambda: [],
+        "host_scratch_in_use_checker": lambda _h, _s, _r: False,
+    }
+    kwargs.update(overrides)
+    return run_housekeeper_tick(**kwargs)
 
 
 def test_housekeeper_late_receipt_reprojection_active_round_safety_and_ruler_alerts(tmp_path: Path) -> None:
@@ -227,55 +264,25 @@ def test_housekeeper_late_receipt_reprojection_active_round_safety_and_ruler_ale
         d["closeout"] = fc_init
         _write_json(p, d)
 
-    # Set scratch paths on both sealed runs so sidecar discover_runs marks them verified_exited
     scratch_root = tmp_path / "scratch"
-    for rid_s in ("gen2-synth-kag-r0", r_curr):
-        sdir = scratch_root / f"gen2-{rid_s}"
-        sdir.mkdir(parents=True, exist_ok=True)
-        rj_p = sr / rid_s / "RUN.json"
-        rj_d = json.loads(rj_p.read_text())
-        rj_d["scratch"] = str(sdir)
-        _write_json(rj_p, rj_d)
-        rp_s = Path(rj_d["run_path"])
-        (rp_s / "trajectory").mkdir(parents=True, exist_ok=True)
-        (rp_s / "trajectory/NOTES.md").write_text("# Notes\n\n## M1\n- Added clean baseline feature.\n", encoding="utf-8")
+    _attach_scratch(sr, scratch_root, ("gen2-synth-kag-r0", r_curr))
 
     lake = tmp_path / "lake"
     tx = FakeWorkerTransport(running_by_host={"gpu16": set()})
 
     # Tick 1: Initial U-Local completes (no LB yet -> pending_calibration, 0 alerts)
-    st1 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
-    assert st1["status"] == "ok"
-    assert st1["u_local_processed_count"] == 2  # r0 + r_curr
-    assert st1["ruler_alerts_emitted_count"] == 0
+    st1 = _hk_tick(sr, lake, scratch_root, tx)
+    assert st1["status"] == "ok" and st1["u_local_processed_count"] == 2 and st1["ruler_alerts_emitted_count"] == 0
 
     # Tick 2: Unchanged receipts -> strictly idempotent (0 U-Local runs)
-    st2 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
-    assert st2["status"] == "ok"
-    assert st2["u_local_processed_count"] == 0
+    st2 = _hk_tick(sr, lake, scratch_root, tx)
+    assert st2["status"] == "ok" and st2["u_local_processed_count"] == 0
 
     # Now a LATE public LB receipt arrives showing regression (0.84 vs prior T0 0.90)!
     u_dir_curr = lake / "stage_b/u_local" / r_curr
-    orig_brief_bytes = (u_dir_curr / "DEV_BRIEF_NEXT.md").read_bytes()
-    orig_t0p_bytes = (u_dir_curr / "T0_PROMOTION.json").read_bytes()
+    gen1_dir = _u_payload(u_dir_curr)
+    orig_brief_bytes = (gen1_dir / "DEV_BRIEF_NEXT.md").read_bytes()
+    orig_t0p_bytes = (gen1_dir / "T0_PROMOTION.json").read_bytes()
 
     fc_late = json.loads((sr / r_curr / "host/FINAL_CLOSEOUT.json").read_text())
     fc_late["submissions"][0]["phase"] = "scored"
@@ -309,90 +316,50 @@ def test_housekeeper_late_receipt_reprojection_active_round_safety_and_ruler_ale
         {"task": "kaggle", "kaggle": {"competition": "synth-comp-alpha", "readonly": {"prior_u": str(u_dir_curr)}}},
     )
 
-    # Tick 3 (active round running): MUST NOT overwrite `u_dir_curr` in place; writes isolated re-projection + emits ruler_alert.json!
-    st3 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
-    assert st3["status"] == "ok"
-    assert st3["u_local_reprojected_count"] == 1
-    assert st3["u_local_processed"][0]["isolated_reprojection"] is True
-    assert (u_dir_curr / "DEV_BRIEF_NEXT.md").read_bytes() == orig_brief_bytes  # Active round snapshot untouched!
-    assert (u_dir_curr / "T0_PROMOTION.json").read_bytes() == orig_t0p_bytes
+    # Tick 3 (active round holding gen1_dir): writes NEW immutable generation + flips CURRENT.json without mutating gen1_dir!
+    st3 = _hk_tick(sr, lake, scratch_root, tx)
+    assert st3["status"] == "ok" and st3["u_local_reprojected_count"] == 1
+    assert not (lake / "stage_b/u_local/_reprojections").exists()
+    assert (gen1_dir / "DEV_BRIEF_NEXT.md").read_bytes() == orig_brief_bytes  # Old generation stays 100% immutable!
+    assert (gen1_dir / "T0_PROMOTION.json").read_bytes() == orig_t0p_bytes
 
-    reproj_rev = st3["u_local_processed"][0]["reprojection_rev"]
-    iso_dir = lake / "stage_b/u_local/_reprojections" / r_curr / reproj_rev
-    assert (iso_dir / "T0_PROMOTION.json").is_file()
-    iso_t0p = json.loads((iso_dir / "T0_PROMOTION.json").read_text())
-    assert iso_t0p["local_vs_lb_divergence"] is True
+    gen2_dir = _u_payload(u_dir_curr)
+    assert gen2_dir != gen1_dir
+    assert (gen2_dir / "T0_PROMOTION.json").is_file()
+    assert json.loads((gen2_dir / "T0_PROMOTION.json").read_text())["local_vs_lb_divergence"] is True
 
     # Verify ruler_alert.json contract, permissions (0700 / 0600), and evidence anchors
     assert st3["ruler_alerts_emitted_count"] == 1
     alerts_dir = lake / "alerts"
     assert stat.S_IMODE(alerts_dir.stat().st_mode) == 0o700
     alert_files = list(alerts_dir.glob("ra-*.json"))
-    assert len(alert_files) == 1
-    assert stat.S_IMODE(alert_files[0].stat().st_mode) == 0o600
+    assert len(alert_files) == 1 and stat.S_IMODE(alert_files[0].stat().st_mode) == 0o600
     alert_doc = json.loads(alert_files[0].read_text(encoding="utf-8"))
     assert validate_ruler_alert(alert_doc) == []
-    assert alert_doc["schema_version"] == "ruler-alert-v1"
-    assert alert_doc["lane"] == "kaggle"
-    assert alert_doc["task"] == "synth-comp-alpha"
-    assert alert_doc["run_id"] == r_curr
-    assert alert_doc["reason"] == "local_vs_lb_divergence"
-    assert alert_doc["status"] == "open"
+    assert alert_doc["schema_version"] == "ruler-alert-v1" and alert_doc["lane"] == "kaggle"
+    assert alert_doc["task"] == "synth-comp-alpha" and alert_doc["run_id"] == r_curr
+    assert alert_doc["reason"] == "local_vs_lb_divergence" and alert_doc["status"] == "open"
     assert len(alert_doc["evidence"]["external_lb_anchors"]) == 2
     assert alert_doc["evidence"]["t0_promotion_path"] is not None
 
     # Tick 4 (still active): idempotent — 0 re-projections, 0 duplicate alert rewrites!
     orig_alert_bytes = alert_files[0].read_bytes()
-    st4 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
-    assert st4["u_local_processed_count"] == 0
-    assert st4["ruler_alerts_emitted_count"] == 0
+    st4 = _hk_tick(sr, lake, scratch_root, tx)
+    assert st4["u_local_processed_count"] == 0 and st4["ruler_alerts_emitted_count"] == 0
     assert st4["ruler_alerts_skipped_existing_count"] == 1
     assert alert_files[0].read_bytes() == orig_alert_bytes
 
     # Mark alert as `proposed` (simulating Step 2 E-Agent pickup) -> MUST NOT overwrite back to `open`!
     alert_doc["status"] = "proposed"
     _write_json(alert_files[0], alert_doc)
-    # Remove active round so live in-place atomic re-projection now runs on `u_dir_curr`
     shutil.rmtree(sr / active_rid)
 
-    st5 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
-    assert st5["status"] == "ok"
-    assert st5["u_local_reprojected_count"] == 1
-    assert st5["u_local_processed"][0]["isolated_reprojection"] is False
-    updated_t0p = json.loads((u_dir_curr / "T0_PROMOTION.json").read_text())
-    assert updated_t0p["local_vs_lb_divergence"] is True
-    assert "## 未校准本地评测记录（存在内外榜分歧）" in (u_dir_curr / "DEV_BRIEF_NEXT.md").read_text()
-    # Alert status stayed "proposed" (never reset to "open"!)
+    st5 = _hk_tick(sr, lake, scratch_root, tx)
+    assert st5["status"] == "ok" and st5["u_local_reprojected_count"] == 0
+    assert json.loads((_u_payload(u_dir_curr) / "T0_PROMOTION.json").read_text())["local_vs_lb_divergence"] is True
+    assert "## 未校准本地评测记录（存在内外榜分歧）" in (_u_payload(u_dir_curr) / "DEV_BRIEF_NEXT.md").read_text()
     assert json.loads(alert_files[0].read_text())["status"] == "proposed"
-    assert st5["ruler_alerts_emitted_count"] == 0
-    assert st5["ruler_alerts_skipped_existing_count"] == 1
+    assert st5["ruler_alerts_emitted_count"] == 0 and st5["ruler_alerts_skipped_existing_count"] == 1
 
     # Rule 0 protection: research lane MUST NEVER write to live alerts directory!
     res_alerts_dir = tmp_path / "rule0_live_alerts"
@@ -405,22 +372,15 @@ def test_housekeeper_late_receipt_reprojection_active_round_safety_and_ruler_ale
         ruler_sha256="d" * 64,
         reason="local_vs_lb_divergence",
         summary="Research test alert must never cross Rule 0 into live alerts.",
-        evidence={
-            "t0_promotion_path": None,
-            "eval_receipts_paths": [],
-            "external_lb_anchors": [],
-            "candidate_artifacts_root": None,
-        },
+        evidence={"t0_promotion_path": None, "eval_receipts_paths": [], "external_lb_anchors": [], "candidate_artifacts_root": None},
     )
-    assert res_emit["written"] is False
-    assert res_emit["action"] == "suppressed_rule0_research_lane"
+    assert res_emit["written"] is False and res_emit["action"] == "suppressed_rule0_research_lane"
     assert not res_alerts_dir.exists()
 
 
 def test_p1_2_isolated_reprojection_updates_latest_pointer_safely(tmp_path: Path) -> None:
     sr, r_curr = _build_diverged_or_inconclusive_kaggle_pair(tmp_path / "p1_2", prior_lb=0.90, curr_lb=0.84)
 
-    # Initially remove sibling's scored prior LB so r_curr gets promoted on Tick 1!
     sib_fc_p = sr / "gen2-synth-kag-r0/host/FINAL_CLOSEOUT.json"
     sib_rp = Path(json.loads((sr / "gen2-synth-kag-r0/RUN.json").read_text())["run_path"])
     orig_sib_fc = json.loads(sib_fc_p.read_text())
@@ -433,45 +393,22 @@ def test_p1_2_isolated_reprojection_updates_latest_pointer_safely(tmp_path: Path
         _write_json(p, d)
 
     scratch_root = tmp_path / "scratch"
-    for rid_s in ("gen2-synth-kag-r0", r_curr):
-        sdir = scratch_root / f"gen2-{rid_s}"
-        sdir.mkdir(parents=True, exist_ok=True)
-        rj_p = sr / rid_s / "RUN.json"
-        rjd = json.loads(rj_p.read_text())
-        rjd["scratch"] = str(sdir)
-        _write_json(rj_p, rjd)
-        rps = Path(rjd["run_path"])
-        (rps / "trajectory").mkdir(parents=True, exist_ok=True)
-        (rps / "trajectory/NOTES.md").write_text("# Notes\n\n## M1\n- Baseline note.\n", encoding="utf-8")
+    _attach_scratch(sr, scratch_root, ("gen2-synth-kag-r0", r_curr), note_text="# Notes\n\n## M1\n- Baseline note.\n")
 
     lake = tmp_path / "lake"
     tx = FakeWorkerTransport(running_by_host={"gpu16": set()})
 
-    # Tick 1: r_curr promoted on live `stage_b/u_local` path
-    st1 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
+    # Tick 1: r_curr promoted in immutable generation 1
+    st1 = _hk_tick(sr, lake, scratch_root, tx)
     assert st1["status"] == "ok"
-    assert json.loads((lake / "stage_b/u_local" / r_curr / "T0_PROMOTION.json").read_text())["action"] == "promote"
-
-    # Now mount r_curr's u_local dir in an active round AND deliver late prior-T0 LB receipt (0.90 > 0.84 -> divergence!)
     u_dir_curr = lake / "stage_b/u_local" / r_curr
+    gen1_dir = _u_payload(u_dir_curr)
+    assert json.loads((gen1_dir / "T0_PROMOTION.json").read_text())["action"] == "promote"
+
+    # Mount r_curr's gen1 in an active round AND deliver late prior-T0 LB receipt (0.90 > 0.84 -> divergence!)
     active_rid = "gen2-active-holder"
-    _write_json(
-        sr / active_rid / "RUN.json",
-        {"run_id": active_rid, "run_path": str(tmp_path / "runs" / active_rid), "host": "gpu16", "phase": "running", "box_stopped": False, "writer_exited_at": None},
-    )
-    _write_json(
-        sr / active_rid / "JUDGE.json",
-        {"task": "kaggle", "kaggle": {"competition": "synth-comp-alpha", "readonly": {"u": str(u_dir_curr)}}},
-    )
+    _write_json(sr / active_rid / "RUN.json", {"run_id": active_rid, "run_path": str(tmp_path / "runs" / active_rid), "host": "gpu16", "phase": "running", "box_stopped": False, "writer_exited_at": None})
+    _write_json(sr / active_rid / "JUDGE.json", {"task": "kaggle", "kaggle": {"competition": "synth-comp-alpha", "readonly": {"u": str(gen1_dir)}}})
     for p in (sib_fc_p, sib_rp / "FINAL_CLOSEOUT.json"):
         _write_json(p, orig_sib_fc)
     for p in (sr / "gen2-synth-kag-r0/host/DELIVERY.json", sib_rp / "DELIVERY.json"):
@@ -479,131 +416,45 @@ def test_p1_2_isolated_reprojection_updates_latest_pointer_safely(tmp_path: Path
         d["closeout"] = orig_sib_fc
         _write_json(p, d)
 
-    # Tick 2: Sibling r0 late prior-T0 LB triggers r_curr isolated re-projection (leaving mounted u_dir_curr untouched!)
-    # and updates `_reprojections/<r_curr>/LATEST.json` with revoked `pending_calibration` status.
-    st2 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
-    assert st2["status"] == "ok"
-    assert st2["u_local_reprojected_count"] >= 1
-    assert any(p["run_id"] == r_curr and p["isolated_reprojection"] is True for p in st2["u_local_processed"])
-    # Mounted snapshot still untouched as promote
-    assert json.loads((u_dir_curr / "T0_PROMOTION.json").read_text())["action"] == "promote"
-    # LATEST.json points to revoked isolated re-projection
-    latest_ptr = lake / "stage_b/u_local/_reprojections" / r_curr / "LATEST.json"
-    assert latest_ptr.is_file()
-    assert json.loads(latest_ptr.read_text())["t0_promotion_action"] == "pending_calibration"
+    # Tick 2: Sibling r0 late prior-T0 LB creates immutable generation 2 & atomically updates CURRENT.json while gen1 stays untouched!
+    st2 = _hk_tick(sr, lake, scratch_root, tx)
+    assert st2["status"] == "ok" and st2["u_local_reprojected_count"] >= 1
+    assert not (lake / "stage_b/u_local/_reprojections").exists()
+    assert json.loads((gen1_dir / "T0_PROMOTION.json").read_text())["action"] == "promote"
+    gen2_dir = _u_payload(u_dir_curr)
+    assert gen2_dir != gen1_dir and json.loads((gen2_dir / "T0_PROMOTION.json").read_text())["action"] == "pending_calibration"
 
-    # Tick 3: Strictly idempotent (0 re-runs even while active round holds mount!)
-    st3 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
-    assert st3["u_local_processed_count"] == 0
+    # Tick 3: Strictly idempotent
+    assert _hk_tick(sr, lake, scratch_root, tx)["u_local_processed_count"] == 0
 
 
 def test_p1_4_active_mount_protects_host_only_output_and_no_per_tick_loop(tmp_path: Path) -> None:
     sr, rid, _t0_eid, _best_eid = _build_synthetic_kaggle_run(tmp_path / "p1_4")
     scratch_root = tmp_path / "scratch"
-    sdir = scratch_root / f"gen2-{rid}"
-    sdir.mkdir(parents=True, exist_ok=True)
-    rj_p = sr / rid / "RUN.json"
-    rjd = json.loads(rj_p.read_text())
-    rjd["scratch"] = str(sdir)
-    _write_json(rj_p, rjd)
-    rp = Path(rjd["run_path"])
-    (rp / "trajectory").mkdir(parents=True, exist_ok=True)
-    (rp / "trajectory/NOTES.md").write_text("# Notes\n\n## M1\n- Added clean transform.\n", encoding="utf-8")
+    _attach_scratch(sr, scratch_root, (rid,), note_text="# Notes\n\n## M1\n- Added clean transform.\n")
 
     lake = tmp_path / "lake"
     tx = FakeWorkerTransport(running_by_host={"gpu16": set()})
 
-    # Tick 1 with tech_memory_mode="off" -> writes Host-only output (no TECH_MEMORY.json!)
-    st1 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        tech_memory_mode="off",
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
+    # Tick 1 & 2 with tech_memory_mode="off" -> writes Host-only once, no infinite loop!
+    st1 = _hk_tick(sr, lake, scratch_root, tx, tech_memory_mode="off")
     u_dir = lake / "stage_b/u_local" / rid
-    assert st1["u_local_processed_count"] == 1
-    assert (u_dir / "U_REPORT.json").is_file()
-    assert not (u_dir / "TECH_MEMORY.json").exists()
+    gen1_dir = _u_payload(u_dir)
+    assert st1["u_local_processed_count"] == 1 and (gen1_dir / "U_REPORT.json").is_file() and not (gen1_dir / "TECH_MEMORY.json").exists()
+    assert _hk_tick(sr, lake, scratch_root, tx, tech_memory_mode="off")["u_local_processed_count"] == 0
 
-    # Tick 2 with tech_memory_mode="off" -> MUST NOT infinite-loop re-running Host-only!
-    st2 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        tech_memory_mode="off",
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
-    assert st2["u_local_processed_count"] == 0
-
-    # Now mount Host-only `u_dir` inside an active running round and switch housekeeper to `tech_memory_mode="deterministic"`
-    orig_urep_bytes = (u_dir / "U_REPORT.json").read_bytes()
+    # Mount Host-only `gen1_dir` inside an active round and switch to deterministic -> new immutable gen2, gen1 unchanged, no loop!
+    orig_urep_bytes = (gen1_dir / "U_REPORT.json").read_bytes()
     active_rid = "gen2-active-hostonly-mount"
-    _write_json(
-        sr / active_rid / "RUN.json",
-        {"run_id": active_rid, "run_path": str(tmp_path / "runs" / active_rid), "host": "gpu16", "phase": "running", "box_stopped": False, "writer_exited_at": None},
-    )
-    _write_json(
-        sr / active_rid / "JUDGE.json",
-        {"task": "kaggle", "kaggle": {"competition": "synth-comp-alpha", "readonly": {"u_snap": str(u_dir)}}},
-    )
+    _write_json(sr / active_rid / "RUN.json", {"run_id": active_rid, "run_path": str(tmp_path / "runs" / active_rid), "host": "gpu16", "phase": "running", "box_stopped": False, "writer_exited_at": None})
+    _write_json(sr / active_rid / "JUDGE.json", {"task": "kaggle", "kaggle": {"competition": "synth-comp-alpha", "readonly": {"u_snap": str(gen1_dir)}}})
 
-    # Tick 3: MUST NOT overwrite Host-only `u_dir` in place; writes isolated upgrade once!
-    st3 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        tech_memory_mode="deterministic",
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
+    st3 = _hk_tick(sr, lake, scratch_root, tx, tech_memory_mode="deterministic")
     assert st3["u_local_processed_count"] == 1
-    assert st3["u_local_processed"][0]["isolated_reprojection"] is True
-    assert (u_dir / "U_REPORT.json").read_bytes() == orig_urep_bytes
-    assert not (u_dir / "TECH_MEMORY.json").exists()
-
-    # Tick 4: Active round still mounted -> MUST NOT re-run in a per-tick loop!
-    st4 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        tech_memory_mode="deterministic",
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
-    assert st4["u_local_processed_count"] == 0
+    assert (gen1_dir / "U_REPORT.json").read_bytes() == orig_urep_bytes and not (gen1_dir / "TECH_MEMORY.json").exists()
+    gen2_dir = _u_payload(u_dir)
+    assert gen2_dir != gen1_dir and (gen2_dir / "TECH_MEMORY.json").is_file()
+    assert _hk_tick(sr, lake, scratch_root, tx, tech_memory_mode="deterministic")["u_local_processed_count"] == 0
 
 
 def test_p1_5_darvin_late_online_receipt_reprojects_and_verifies(tmp_path: Path) -> None:
@@ -684,60 +535,25 @@ def test_p1_5_darvin_late_online_receipt_reprojects_and_verifies(tmp_path: Path)
     tx = FakeWorkerTransport(running_by_host={"gpu16": set()})
 
     # Tick 1 (no online receipt yet): pending_calibration & online_score_verified=False
-    st1 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
+    st1 = _hk_tick(sr, lake, scratch_root, tx)
     assert st1["u_local_processed_count"] == 1
     assert st1["u_local_processed"][0]["t0_promotion_action"] == "pending_calibration"
 
     # Late protected online receipt arrives under host/online_receipt.json!
     _write_json(
         host_dir / "online_receipt.json",
-        {
-            "candidate_id": best_eid,
-            "artifact_sha256": best_ident["entry_sha256"],
-            "subnet_id": "sn-42",
-            "competition": "darvin-comp-42",
-            "online_score": 0.88,
-        },
+        {"candidate_id": best_eid, "artifact_sha256": best_ident["entry_sha256"], "subnet_id": "sn-42", "competition": "darvin-comp-42", "online_score": 0.88},
     )
 
     # Tick 2: Housekeeper detects late Darvin receipt, passes it into validator -> verified & promoted!
-    st2 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
+    st2 = _hk_tick(sr, lake, scratch_root, tx)
     assert st2["u_local_reprojected_count"] == 1
     assert st2["u_local_processed"][0]["t0_promotion_action"] == "promote"
-    t0p = json.loads((lake / "stage_b/u_local" / rid / "T0_PROMOTION.json").read_text())
-    assert t0p["promoted_candidate"]["online_score_verified"] is True
-    assert t0p["promoted_candidate"]["online_score"] == 0.88
+    t0p = json.loads((_u_payload(lake / "stage_b/u_local" / rid) / "T0_PROMOTION.json").read_text())
+    assert t0p["promoted_candidate"]["online_score_verified"] is True and t0p["promoted_candidate"]["online_score"] == 0.88
 
     # Tick 3: Strictly idempotent
-    st3 = run_housekeeper_tick(
-        lane="live",
-        state_root=sr,
-        live_lake_root=lake,
-        transport=tx,
-        worker_hosts=("gpu16",),
-        allowed_scratch_roots=(scratch_root,),
-        process_inspector=lambda: [],
-        host_scratch_in_use_checker=lambda _h, _s, _r: False,
-    )
-    assert st3["u_local_processed_count"] == 0
+    assert _hk_tick(sr, lake, scratch_root, tx)["u_local_processed_count"] == 0
 
 
 def test_p1_6_unauthoritative_mirror_lb_blocked_from_g5_and_brief(tmp_path: Path) -> None:
@@ -767,8 +583,9 @@ def test_p1_6_unauthoritative_mirror_lb_blocked_from_g5_and_brief(tmp_path: Path
     # G5 MUST reject raw draft citing the unauthoritative LB score!
     assert rep["claims_summary"]["draft_only_rejection"] == "raw_draft_rejected_unverified_numbers_or_strategy"
 
-    brief_txt = (out_dir / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
-    tree_txt = (out_dir / "TREE_NEXT.md").read_text(encoding="utf-8")
+    out_p = _u_payload(out_dir)
+    brief_txt = (out_p / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    tree_txt = (out_p / "TREE_NEXT.md").read_text(encoding="utf-8")
     assert f"{fake_lb:.6f}" not in brief_txt
     assert f"{fake_lb:.6f}" not in tree_txt
     assert "closeout_external_lb_score: `unverified_pending`" in brief_txt
@@ -852,7 +669,8 @@ def test_p1_7_scheme_a_rank_claim_never_rendered_as_dev_score_1_on_divergence(tm
     assert rep["g5_verification"]["ok"] is True
     assert rep["tree_g5_verification"]["ok"] is True
 
-    tree_txt = (out_dir / "TREE_NEXT.md").read_text(encoding="utf-8")
+    out_p = _u_payload(out_dir)
+    tree_txt = (out_p / "TREE_NEXT.md").read_text(encoding="utf-8")
     assert "dev_score=`1`" not in tree_txt
     assert "rank=`1`" not in tree_txt
     assert "verified_metrics:" not in tree_txt
@@ -860,7 +678,7 @@ def test_p1_7_scheme_a_rank_claim_never_rendered_as_dev_score_1_on_divergence(tm
     assert "delta_vs_t0=" not in tree_txt
 
     # Even on promoted runs (uncalibrated_or_diverged=False), rank claims MUST render as `rank=`1`` (NEVER `dev_score=`1``!)
-    tm_doc = json.loads((out_dir / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm_doc = json.loads((out_p / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     promoted_md = "\n".join(render_tech_memory_markdown_sections(tm_doc, uncalibrated_or_diverged=False))
     assert "dev_score=`1`" not in promoted_md
     assert "rank=`1`" in promoted_md

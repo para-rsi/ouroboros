@@ -10,6 +10,7 @@ import shutil
 import sys
 from threading import Lock
 import time
+from types import SimpleNamespace
 
 from integrations.gen2_ops._host import identifier, read_object, write_object
 from integrations.gen2_ops.control_plane import auth_preflight, gpu16_only, private_file
@@ -681,7 +682,7 @@ def _prior_notes_dir(tree: Path | None) -> Path | None:
     if tree is None:
         return None
     notes = tree.resolve().parent / "readonly_notes_bundle"
-    return notes if notes.is_dir() else None
+    return notes if (notes.is_dir() and not notes.is_symlink()) else None
 
 
 def _prior_art_mounts(prior_art_dir: Path, *, public_research_allowed: bool) -> dict[str, Path]:
@@ -984,6 +985,64 @@ def _director(args, run):
 def resolve_runtime_extensions():
     """Return built-in repo-local headless Pi runtime extensions (async-runtime, truncation, compaction)."""
     return tuple(str(Path(p)) for p in DEFAULT_RUNTIME_EXTENSIONS if Path(p).is_file())
+
+
+def preview_extension_container_paths(extension_paths, *, disk4=DISK4) -> tuple[str, ...]:
+    """Compute deterministic container paths for extensions matching stage_extensions without writing disk."""
+    runtimes_root = Path(disk4) / "runtimes"
+    return tuple(
+        str(Path(raw).resolve()) if Path(raw).resolve().is_relative_to(runtimes_root)
+        else f"/inputs/pi-extensions/{Path(raw).name}"
+        for raw in extension_paths
+    )
+
+
+def resolve_skills_and_extensions(
+    args,
+    *,
+    frozen_lp=None,
+    memory_skills=(),
+    public_research_allowed: bool = False,
+    subagent_extensions=(),
+    alt_worker_route=None,
+    disk4=DISK4,
+    errors: list[str] | None = None,
+) -> SimpleNamespace:
+    """Resolve skills, GOAL.md, prior-art mounts, and Pi extension paths identically for preflight and launch."""
+    sub_exts = tuple(subagent_extensions)
+    if alt_worker_route is not None and not sub_exts and Path(SUBAGENT_EXTENSION).is_file():
+        sub_exts = (str(Path(SUBAGENT_EXTENSION)),)
+    eff_default_skills_dir = resolve_effective_default_skills_dir(args, frozen_lp)
+    eff_goal_path, eff_prior_art_dir = _skills_runtime_assets(eff_default_skills_dir)
+    try:
+        resolved_skills = resolve_skill_paths(
+            [*(args.skill or []), *memory_skills],
+            default_skills_dir=eff_default_skills_dir,
+            use_default_skills=not args.no_default_skills,
+            include_public_research=public_research_allowed,
+        )
+    except (OSError, ValueError) as exc:
+        if errors is None:
+            raise
+        errors.append(f"skills invalid: {exc}")
+        resolved_skills = ()
+    using_skills_v2 = is_using_skills_v2(resolved_skills)
+    goal_text = load_goal_text(using_skills_v2, goal_path=eff_goal_path)
+    prior_art_mounts = _prior_art_mounts(eff_prior_art_dir, public_research_allowed=public_research_allowed)
+    runtime_extensions = resolve_runtime_extensions()
+    all_ext_sources = tuple(dict.fromkeys((*runtime_extensions, *sub_exts)))
+    return SimpleNamespace(
+        eff_default_skills_dir=eff_default_skills_dir,
+        resolved_skills=resolved_skills,
+        using_skills_v2=using_skills_v2,
+        goal_text=goal_text,
+        prior_art_mounts=prior_art_mounts,
+        has_prior_art=bool(prior_art_mounts),
+        subagent_extensions=sub_exts,
+        runtime_extensions=runtime_extensions,
+        all_ext_sources=all_ext_sources,
+        ext_container_paths=preview_extension_container_paths(all_ext_sources, disk4=disk4),
+    )
 
 
 def stage_extensions(extension_paths, run_dir):

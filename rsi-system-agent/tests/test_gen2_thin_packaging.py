@@ -33,6 +33,25 @@ def test_gen2_thin_wheel_excludes_business_modules_and_passes_isolated_import(tm
 
     with zipfile.ZipFile(wheel_path, "r") as zf:
         names = set(zf.namelist())
+        forbidden_tokens = (
+            "Zero NIST",
+            "ntl-oot15",
+            "name-that-llm",
+            "S_state",
+            "S_speed",
+            "S_flow",
+            "by_regime",
+            "by_corridor",
+            "prior_t0_acceptance",
+            "围绕旧起点连续多轮无净增",
+            "选方向、破局构想或关键挑刺",
+            "破平台期仅附题面",
+        )
+        for member in sorted(names):
+            if member.endswith((".py", ".ts", ".mjs")):
+                text = zf.read(member).decode("utf-8", errors="ignore")
+                for token in forbidden_tokens:
+                    assert token not in text, f"Forbidden single-task/prescription token {token!r} found in {member}"
     for excluded in EXCLUDED_MODULES:
         assert f"gen2_thin/{excluded}" not in names
     assert "gen2_thin/quota_routing.py" in names

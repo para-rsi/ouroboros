@@ -2,7 +2,6 @@
 
 import base64
 from contextlib import suppress
-from hashlib import sha256
 import inspect
 import json
 from math import isfinite
@@ -18,6 +17,7 @@ import time
 from uuid import uuid4
 
 from . import __version__
+from ._contracts import digest
 from ._host import mask_sensitive_paths, read_object, write_object
 
 from .env_freeze import freeze_in_container, write_reproduce_shell
@@ -118,11 +118,7 @@ def _candidate_artifact_sha256(host, row) -> str | None:
     if test_pred_rel and getattr(host, "private", None):
         pred_file = Path(host.private) / "host" / str(test_pred_rel)
         if pred_file.is_file():
-            h = sha256()
-            with pred_file.open("rb") as fh:
-                while chunk := fh.read(65536):
-                    h.update(chunk)
-            return h.hexdigest()
+            return digest(pred_file)
     ident = row.get("identity")
     if isinstance(ident, dict):
         entry_sha = ident.get("entry_sha256")
@@ -201,42 +197,11 @@ def select(host, t0, task, *, top_k=1, veto_candidate_ids=None, t0_verified_lb=N
     deduplicated = []
     artifact_sha256s = {}
     if non_vetoed:
-        ordered = sorted(non_vetoed, key=dev_rank, reverse=True)
         chosen = []
         seen_shas: dict[str, str] = {}
-        for row in ordered:
-            cid = row["id"]
-            sha = _candidate_artifact_sha256(host, row)
-            if sha and sha in seen_shas:
-                deduplicated.append({
-                    "candidate_id": cid,
-                    "duplicate_of": seen_shas[sha],
-                    "artifact_sha256": sha,
-                    "dev_score": row.get("dev_score"),
-                })
-                continue
-            if sha:
-                seen_shas[sha] = cid
-            if len(chosen) < max_slots:
-                chosen.append((row, sha))
-                if sha:
-                    artifact_sha256s[cid] = sha
-        if (
-            len(chosen) < max_slots
-            and (t0_dev_score is not None or t0_lb_score is not None)
-            and isinstance(t0, dict)
-            and not is_clean_greenfield_seed(t0)
-            and t0.get("id")
-            and t0.get("identity")
-        ):
-            t0_sha = _candidate_artifact_sha256(host, t0)
-            if not (t0_sha and t0_sha in seen_shas):
-                chosen.append((t0, t0_sha))
-                if t0_sha:
-                    seen_shas[t0_sha] = t0["id"]
-                    artifact_sha256s[t0["id"]] = t0_sha
-        if len(chosen) < max_slots and vetoed:
-            for row in sorted(vetoed, key=dev_rank, reverse=True):
+
+        def _register_ranked(pool):
+            for row in sorted(pool, key=dev_rank, reverse=True):
                 cid = row["id"]
                 sha = _candidate_artifact_sha256(host, row)
                 if sha and sha in seen_shas:
@@ -253,6 +218,24 @@ def select(host, t0, task, *, top_k=1, veto_candidate_ids=None, t0_verified_lb=N
                     chosen.append((row, sha))
                     if sha:
                         artifact_sha256s[cid] = sha
+
+        _register_ranked(non_vetoed)
+        if (
+            len(chosen) < max_slots
+            and (t0_dev_score is not None or t0_lb_score is not None)
+            and isinstance(t0, dict)
+            and not is_clean_greenfield_seed(t0)
+            and t0.get("id")
+            and t0.get("identity")
+        ):
+            t0_sha = _candidate_artifact_sha256(host, t0)
+            if not (t0_sha and t0_sha in seen_shas):
+                chosen.append((t0, t0_sha))
+                if t0_sha:
+                    seen_shas[t0_sha] = t0["id"]
+                    artifact_sha256s[t0["id"]] = t0_sha
+        if len(chosen) < max_slots and vetoed:
+            _register_ranked(vetoed)
         selected = chosen[0][0]
         reason = "best_delivery_checked_development"
         refs = [row["id"] for row, _ in chosen]
@@ -290,7 +273,7 @@ def select(host, t0, task, *, top_k=1, veto_candidate_ids=None, t0_verified_lb=N
         "proxy_score": selected.get("proxy_score"),
         "delivery": delivery_with_platform_result(selected.get("delivery"), public.get(cid)),
         "public_lb": public.get(cid),
-        "official_delivery": "prior_t0_acceptance" if selected is t0 and task == "traffic" else "pending",
+        "official_delivery": "pending",
         "sealed_at": time.time(),
         "task": task,
     }
@@ -450,6 +433,8 @@ class Runner:
             self.state["platform_waits_used"] = pw_used
 
     def persist(self, **fields):
+        if "box_stopped" in fields and isinstance(fields["box_stopped"], bool):
+            self.host.box_stopped = fields["box_stopped"]
         lock = getattr(self.host, "lock", None)
         if lock is not None:
             with lock:
@@ -871,7 +856,7 @@ class Runner:
         rid, until = help_action
         effective_until = min(float(until), float(self.host.deadline))
         self.host.phase = "waiting_for_help"
-        self.persist(blocking_help={"id": rid, "expires": float(until)})
+        self.persist(phase="waiting_for_help", blocking_help={"id": rid, "expires": float(until)})
         replied = False
         while time.time() < effective_until and not self._is_stop_requested():
             if (self.host.help / f"{rid}.reply.json").is_file():
@@ -885,16 +870,17 @@ class Runner:
             if sleep_for > 0:
                 time.sleep(sleep_for)
         if replied or time.time() >= float(until):
-            self.persist(blocking_help=None)
+            self.persist(phase="research", blocking_help=None)
             self.host.phase = "research"
             return True
         self.host.phase = "research"
+        self.persist(phase="research")
         return False
 
     def _wait_quota_pause(self, pause_until: float) -> bool:
         effective_until = min(float(pause_until), float(self.host.deadline))
         self.host.phase = "waiting_for_quota"
-        self.persist(quota_pause_until=float(pause_until))
+        self.persist(phase="waiting_for_quota", quota_pause_until=float(pause_until))
         while time.time() < effective_until and not self._is_stop_requested():
             if not self.tunnel_up():
                 self.host.phase = "research"
@@ -904,10 +890,11 @@ class Runner:
             if sleep_for > 0:
                 time.sleep(sleep_for)
         if time.time() >= float(pause_until):
-            self.persist(quota_pause_until=None)
+            self.persist(phase="research", quota_pause_until=None)
             self.host.phase = "research"
             return True
         self.host.phase = "research"
+        self.persist(phase="research")
         return False
 
     def _wait_pi_turn_flush_before_platform_wait(self) -> None:
@@ -1087,7 +1074,7 @@ class Runner:
         effective_until = min(float(spec["until"]), float(self.host.deadline))
         self.host.phase = "waiting_for_platform"
         self.host.active_platform_wait = dict(spec)
-        self.persist(platform_wait=dict(spec))
+        self.persist(phase="waiting_for_platform", platform_wait=dict(spec))
         self._safe_heartbeat()
         self._poll_progress(force_summary=True)
         poll_interval = max(0.01, float(getattr(self, "_platform_wait_poll_interval", 5.0)))
@@ -1101,8 +1088,8 @@ class Runner:
             if now >= effective_until:
                 if now >= float(self.host.deadline):
                     self.host.active_platform_wait = None
-                    self.persist(platform_wait=None)
                     self.host.phase = "research"
+                    self.persist(phase="research", platform_wait=None)
                     self._safe_heartbeat()
                     self._poll_progress(force_summary=True)
                     return False, "research_deadline"
@@ -1122,15 +1109,15 @@ class Runner:
                     time.sleep(sleep_for)
         if self._is_stop_requested():
             self.host.active_platform_wait = None
-            self.persist(platform_wait=None)
             self.host.phase = "research"
+            self.persist(phase="research", platform_wait=None)
             self._safe_heartbeat()
             self._poll_progress(force_summary=True)
             return False, "owner_stop_requested"
         final_reason = wake_reason or "timeout"
         self.host.active_platform_wait = None
-        self.persist(platform_wait=None)
         self.host.phase = "research"
+        self.persist(phase="research", platform_wait=None)
         self._safe_heartbeat()
         self._poll_progress(force_summary=True)
         if hasattr(self.host, "_append_live_log"):
@@ -1350,6 +1337,7 @@ class Runner:
         reason = "owner_stop_requested" if self._is_stop_requested() else "research_deadline"
         stop_detail = None
         self.host.phase = "research"
+        self.persist(phase="research")
         self._update_reproduce_shell()
         try:
             if self._is_stop_requested():
@@ -1688,6 +1676,8 @@ class Runner:
                     last_error=cleanup_error,
                 )
             self.host.heartbeat()
+            with suppress(Exception):
+                self._poll_progress(force_summary=True)
             self._archive_trajectory(reason)
             raise RuntimeError("container stop is unverified")
         if reason in ("research_deadline", "native_finished", "agent_finished", "repeated_idle_exit", "owner_stop_requested"):
@@ -1730,6 +1720,8 @@ class Runner:
             last_error=self.host.last_error,
         )
         self.host.heartbeat()
+        with suppress(Exception):
+            self._poll_progress(force_summary=True)
         self._archive_trajectory(reason)
         self._update_reproduce_shell(best_candidate=self.host.status().get("dev_champion"))
         return result

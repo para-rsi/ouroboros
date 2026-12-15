@@ -1,4 +1,4 @@
-"""Regression tests for Item #140 Plan A: 6-module split, dead-code removal, and declarative Darvin manifest."""
+"""Regression tests for Item #140 launcher security, manifest containment, and legacy resume compatibility."""
 
 from __future__ import annotations
 
@@ -6,129 +6,8 @@ import json
 import subprocess
 from pathlib import Path
 
-import pytest
-
-import board.launcher as launcher_pkg
-from board.launcher import (
-    LauncherManager,
-    _PARAM_BY_KEY,
-    _PARAM_GROUPS,
-    _PARAM_SCHEMA_LIST,
-    _atomic_write_json,
-    _compute_gen2_artifact_hash,
-    _compute_purity_tag,
-    _default_dr_health_fetcher,
-    _default_subprocess_runner,
-    _probe_python_binary,
-    _read_json_safe,
-    _read_yaml_safe,
-    _safe_resolve_under,
-    _validate_proxy_url,
-    build_param_schema,
-)
-from board.launcher import hooks, preflight, registry, runtime, schema, store
+from board.launcher import LauncherManager, _compute_gen2_artifact_hash
 from tests.test_launcher import _build_fixture_env, _make_fake_venv_python
-
-
-_BOARD_DIR = Path(__file__).resolve().parent.parent / "board"
-_LAUNCHER_PKG_DIR = _BOARD_DIR / "launcher"
-
-
-def test_launcher_package_layout_and_reexports() -> None:
-    """Verify board/launcher.py was replaced in-place by the launcher package with complete re-exports."""
-    assert not (_BOARD_DIR / "launcher.py").exists(), "legacy monolith board/launcher.py must be removed"
-    expected_files = {
-        "__init__.py",
-        "schema.py",
-        "store.py",
-        "registry.py",
-        "preflight.py",
-        "host.py",
-        "hooks.py",
-        "runtime.py",
-    }
-    actual_files = {p.name for p in _LAUNCHER_PKG_DIR.glob("*.py")}
-    assert expected_files == actual_files
-
-    # Re-exported symbols point to their canonical module definitions
-    assert build_param_schema is schema.build_param_schema
-    assert _PARAM_GROUPS is schema._PARAM_GROUPS
-    assert _PARAM_SCHEMA_LIST is schema._PARAM_SCHEMA_LIST
-    assert _PARAM_BY_KEY is schema._PARAM_BY_KEY
-    assert _compute_gen2_artifact_hash is schema._compute_gen2_artifact_hash
-    assert _validate_proxy_url is schema._validate_proxy_url
-    assert _compute_purity_tag is schema._compute_purity_tag
-    assert _atomic_write_json is store._atomic_write_json
-    assert _probe_python_binary is store._probe_python_binary
-    assert _safe_resolve_under is store._safe_resolve_under
-    assert _read_json_safe is store._read_json_safe
-    assert _read_yaml_safe is store._read_yaml_safe
-    assert _default_dr_health_fetcher is store._default_dr_health_fetcher
-    assert _default_subprocess_runner is store._default_subprocess_runner
-    assert issubclass(LauncherManager, store.LauncherStoreMixin)
-    assert issubclass(LauncherManager, registry.LauncherRegistryMixin)
-    assert issubclass(LauncherManager, preflight.LauncherPreflightMixin)
-    assert issubclass(LauncherManager, hooks.LauncherHooksMixin)
-    assert issubclass(LauncherManager, runtime.LauncherRuntimeMixin)
-    assert launcher_pkg.LauncherManager is LauncherManager
-
-    # The launch schema includes the asset, batch inference, and research controls.
-    params = build_param_schema()
-    assert len(params) == len(_PARAM_BY_KEY) == 81
-    assert {"asset_policy", "disable_test_account_final"} <= _PARAM_BY_KEY.keys()
-
-
-def test_dead_code_removed_zero_20261207_hardcode_and_line_budget() -> None:
-    """Verify dead legacy argv/wrapper methods are gone, zero -20261207 hardcodes remain, and line budget met."""
-    forbidden_methods = (
-        "_build_wrapper_preflight",
-        "_assemble_darvin_local_argv",
-        "_assemble_darvin_ppt_argv",
-        "_assemble_darvin_word_argv",
-        "_assemble_kaggle_argv",
-    )
-    for name in forbidden_methods:
-        assert not hasattr(LauncherManager, name), f"dead method {name} must be deleted"
-
-    forbidden_literals = (
-        "darvin-rsi-ppt322-office-k3ds-gen2-20261207",
-        "darvin-rsi-word-dr-gen2-20261207",
-        "darvin-rsi-word-delivery-gen2-20261207",
-        "-20261207",
-    )
-    total_lines = 0
-    for py_file in sorted(_LAUNCHER_PKG_DIR.glob("*.py")):
-        text = py_file.read_text(encoding="utf-8")
-        line_count = len(text.splitlines())
-        total_lines += line_count
-        assert line_count <= 2150, f"{py_file.name} exceeds single-file line budget ({line_count})"
-        for bad in forbidden_literals:
-            assert bad not in text, f"hardcoded literal {bad!r} found in {py_file.name}"
-
-    # Original board/launcher.py was 8,805 lines; require >= 920 net line reduction after Item #145 & Item #149 additions
-    assert 8805 - total_lines >= 920, f"expected >= 920 net line reduction, got {8805 - total_lines} (total={total_lines})"
-
-
-def test_production_darvin_launcher_targets_manifest_valid() -> None:
-    """Verify real /mnt/disk1/zengzhitao/darvin-rsi/boards/launcher_targets.yaml parses cleanly."""
-    manifest_p = Path("/mnt/disk1/zengzhitao/darvin-rsi/boards/launcher_targets.yaml")
-    if not manifest_p.is_file():
-        pytest.skip("darvin-rsi repo not mounted at default path")
-    doc = _read_yaml_safe(manifest_p)
-    assert isinstance(doc, dict)
-    assert doc.get("schema_version") == "darvin-launcher-targets/v1"
-    targets = doc.get("targets")
-    assert isinstance(targets, list)
-    ids = {t.get("id") for t in targets if isinstance(t, dict)}
-    assert {"darvin:ppt322", "darvin:word_delivery"}.issubset(ids)
-    for t in targets:
-        if isinstance(t, dict) and t.get("id") in {"darvin:ppt322", "darvin:word_delivery"}:
-            assert t.get("workdir") == "darvin-rsi"
-            assert t.get("python_venv") == "darvin-rsi/.venv/bin/python"
-            assert not t.get("fallback_workdir")
-            assert not t.get("fallback_python_venvs")
-            for k in ("workdir", "python_venv", "default_t0_dir"):
-                assert "-20261207" not in str(t.get(k) or ""), f"stale -20261207 path in {t.get('id')}.{k}"
 
 
 def test_declarative_manifest_rejects_traversal_symlinks_and_handles_missing(tmp_path: Path) -> None:

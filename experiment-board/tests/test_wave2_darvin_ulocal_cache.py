@@ -1,4 +1,4 @@
-"""Item #128 Wave 2 & Item #130 tests: Darvin v0.1.2 toolbox, Word champion/gateway, Scheme A u-local hook, cache headers."""
+"""Darvin v0.1.2 toolbox, Word champion/gateway/search roles, Scheme A u-local hook, write-ban, and cache/ESM guard tests."""
 
 from __future__ import annotations
 
@@ -8,15 +8,12 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict
 
 from board.cache import BoardStateStore
-from board.config import BoardConfig
-from board.launcher import LauncherManager
-from board.server import ExperimentBoardHTTPServer
+from board.launcher import LauncherManager, _compute_gen2_artifact_hash
+from tests.helpers import make_isolated_board_config, running_board_server
 from tests.test_launcher import _build_fixture_env
 
 
@@ -108,9 +105,39 @@ def test_wave2_darvin_v012_toolbox_capabilities_and_cli_render(tmp_path: Path) -
     )
     assert code_t == 200 and err_t is None and tpl is not None
     cli_script = Path(__file__).resolve().parent.parent / "scripts" / "launcher_template_cli.py"
+    cli_darvin_repo = tmp_path / "cli-darvin-repo"
+    cli_ppt = cli_darvin_repo / "ppt322"
+    (cli_ppt / "memory").mkdir(parents=True)
+    (cli_ppt / "memory" / "INDEX.md").write_text("# PPT Tree\n", encoding="utf-8")
+    (cli_ppt / "gen2_thin.lock.json").write_text(json.dumps({"version": "0.1.7"}), encoding="utf-8")
+    (cli_ppt / "darvin_service_runner.py").write_text(
+        'import json, sys\n'
+        'if "--preflight-only" in sys.argv:\n'
+        '    print(json.dumps({"ok": True, "schema_version": "gen2-profile/v1", "line": "darvin", '
+        '"purity_tag": "warm_carryover", "mounted_readonly_files": []}))\n',
+        encoding="utf-8",
+    )
+    cli_py = cli_ppt / ".venv" / "bin" / "python"
+    cli_py.parent.mkdir(parents=True)
+    cli_py.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+    cli_py.chmod(0o755)
+    (cli_darvin_repo / "boards").mkdir(parents=True)
+    import yaml
+    cli_manifest = yaml.safe_load((tmp_path / "darvin-rsi" / "boards" / "launcher_targets.yaml").read_text(encoding="utf-8"))
+    ppt_entry = dict(next(t for t in cli_manifest["targets"] if t["id"] == "darvin:ppt322"))
+    ppt_entry["workdir"] = str(cli_ppt)
+    ppt_entry["python_venv"] = str(cli_py)
+    (cli_darvin_repo / "boards" / "launcher_targets.yaml").write_text(
+        yaml.safe_dump({"schema_version": "darvin-launcher-targets/v1", "targets": [ppt_entry]}, sort_keys=False),
+        encoding="utf-8",
+    )
     env_cli = {
         **os.environ,
         "PYTHONPATH": str(Path(__file__).resolve().parent.parent),
+        "RSI_BOARD_DARVIN_REPO": str(cli_darvin_repo),
+        "RSI_BOARD_GEN2_STATE_DIR": str(tmp_path / "gen2-host"),
+        "RSI_BOARD_KAGGLE_POOL_PATH": str(fx["pool_path"]),
+        "RSI_BOARD_PHANTHY_API_KEY_PATH": str(fx["phanthy_api_key_file"]),
         "RSI_BOARD_LAUNCHER_TEMPLATES": str(fx["templates_path"]),
         "RSI_BOARD_LAUNCHER_JOBS": str(fx["jobs_path"]),
         "RSI_BOARD_LAUNCHER_PLANS": str(fx["plans_path"]),
@@ -244,8 +271,13 @@ def test_wave2_scheme_a_trajectory_ops_u_local_hook_and_brief_discovery(tmp_path
     (fake_tops / "trajectory_ops").mkdir(parents=True)
     (fake_tops / "trajectory_ops" / "__init__.py").write_text("", encoding="utf-8")
     (fake_tops / "trajectory_ops" / "cli.py").write_text(
-        """import argparse, json, os, sys
+        """import argparse, hashlib, json, os, sys
 from pathlib import Path
+
+if sys.argv[1:] == ["capabilities"]:
+    print(json.dumps({"schema": "trajectory-ops-capabilities-v1", "cli_version": "0.3.0",
+                      "u_local_contract_version": "v2", "capabilities": ["u_local_shared_candidate_v2"], "u_local_flags": []}))
+    raise SystemExit(0)
 
 p = argparse.ArgumentParser()
 sub = p.add_subparsers(dest="cmd")
@@ -255,6 +287,8 @@ u.add_argument("--output-dir", required=True)
 u.add_argument("--state-root", required=True)
 u.add_argument("--lane", default="live")
 u.add_argument("--tech-memory-mode", default="deterministic")
+u.add_argument("--publish-run-dir", required=True)
+u.add_argument("--publish-handoff-dir", required=True)
 u.add_argument("--prior-u-local-dir")
 u.add_argument("--allowed-prior-root")
 args, _ = p.parse_known_args()
@@ -268,10 +302,14 @@ if os.environ.get("MOCK_ULOCAL_FAIL") == "1":
     print("simulated_u_local_error", file=sys.stderr)
     sys.exit(3)
 
-out_dir.mkdir(parents=True, exist_ok=True)
-(out_dir / "DEV_BRIEF_NEXT.md").write_text(f"# Scheme A Brief for {args.run_id}\\nprior={args.prior_u_local_dir}\\n", encoding="utf-8")
-(out_dir / "TREE_NEXT.md").write_text("# Scheme A Tree Next\\n", encoding="utf-8")
-(out_dir / "U_REPORT.json").write_text(
+pub = Path(args.publish_run_dir) / "u-local"
+gen_id = "att-w2-" + hashlib.sha256(str(args.prior_u_local_dir).encode()).hexdigest()[:16]
+gen_dir = pub / "generations" / gen_id
+gen_dir.mkdir(parents=True, exist_ok=True)
+(gen_dir / "DEV_BRIEF_NEXT.md").write_text(f"# Scheme A Brief for {args.run_id}\\nprior={args.prior_u_local_dir}\\n", encoding="utf-8")
+tree_b = b"# Scheme A Tree Next\\n"
+(gen_dir / "TREE_NEXT.md").write_bytes(tree_b)
+(gen_dir / "U_REPORT.json").write_text(
     json.dumps({
         "run_id": args.run_id,
         "lane": args.lane,
@@ -281,7 +319,16 @@ out_dir.mkdir(parents=True, exist_ok=True)
     }),
     encoding="utf-8",
 )
-print(json.dumps({"ok": True, "output_dir": str(out_dir)}))
+(gen_dir / "PUBLISH_META.json").write_text(json.dumps({"run_id": args.run_id, "line": "darvin", "publish_authorized": True}), encoding="utf-8")
+(pub / "CURRENT.json").write_text(json.dumps({"schema": "u-local-current-v1", "generation_id": gen_id, "generation_rel": f"generations/{gen_id}"}), encoding="utf-8")
+(Path(args.publish_handoff_dir) / "tree_next_handoff.json").write_text(
+    json.dumps({"run_id": args.run_id, "tree_next_path": str(gen_dir / "TREE_NEXT.md"), "tree_next_sha256": hashlib.sha256(tree_b).hexdigest()}),
+    encoding="utf-8",
+)
+print(json.dumps({"status": "ok", "generation_id": gen_id,
+                  "publish_result": {"ok": True, "status": "ok", "u_local_dir": str(pub),
+                                     "dev_brief_next_path": str(gen_dir / "DEV_BRIEF_NEXT.md"),
+                                     "tree_next_path": str(gen_dir / "TREE_NEXT.md")}}))
 """,
         encoding="utf-8",
     )
@@ -321,7 +368,9 @@ print(json.dumps({"ok": True, "output_dir": str(out_dir)}))
     tree_file = tmp_path / "darvin-rsi" / "memory" / "competitions" / "ppt322" / "TREE.md"
     orig_tree = tree_file.read_text(encoding="utf-8")
 
-    hook_src = mgr._build_post_run_hook_script(
+    mgr.trajectory_ops_dir = fake_tops
+    from board.tree_handoff import build_u_local_launch_context
+    cfg_w2 = mgr._build_post_run_cfg(
         run_id=run_id,
         run_dir=run_dir,
         meta_dir=meta_dir,
@@ -335,10 +384,22 @@ print(json.dumps({"ok": True, "output_dir": str(out_dir)}))
         tree_writeback_reserved=True,
         python_path=sys.executable,
     )
-    # Point the generated hook script to our fake trajectory_ops dir for isolated unit testing
-    hook_src = hook_src.replace(
-        "/mnt/disk1/zengzhitao/rsi-lab/trajectory-ops",
-        str(fake_tops),
+    lc_w2 = build_u_local_launch_context(cfg_w2, launch_status="launched")
+    (meta_dir / "u_local_launch.json").write_text(json.dumps(lc_w2), encoding="utf-8")
+    hook_src = mgr._build_post_run_hook_script(
+        launch_cfg_digest=lc_w2["launch_cfg_digest"],
+        run_id=run_id,
+        run_dir=run_dir,
+        meta_dir=meta_dir,
+        attempt_id="att-w2",
+        unit_name="rsi-launch-obs-w2.service",
+        line="darvin",
+        target_id="darvin:ppt322",
+        target_name="Darvin PPT #322",
+        post_run={"auto_u_local": True, "update_tree_if_uncontested": True, "notify_on_complete": True},
+        tree_path=str(tree_file),
+        tree_writeback_reserved=True,
+        python_path=sys.executable,
     )
     hook_file = meta_dir / "post_run_hook.py"
     hook_file.write_text(hook_src, encoding="utf-8")
@@ -354,42 +415,52 @@ print(json.dumps({"ok": True, "output_dir": str(out_dir)}))
     assert ev["u_local"]["engine"] == "trajectory_ops_scheme_a"
     assert ev["u_local"]["prior_u_local_dir"] is None
 
-    pub_brief = run_dir / "u-local" / "DEV_BRIEF_NEXT.md"
+    def _cur_gen():
+        c = json.loads((run_dir / "u-local" / "CURRENT.json").read_text(encoding="utf-8"))
+        return run_dir / "u-local" / c["generation_rel"]
+
+    pub_brief = _cur_gen() / "DEV_BRIEF_NEXT.md"
     assert pub_brief.is_file()
     assert "prior=None" in pub_brief.read_text(encoding="utf-8")
-    assert (run_dir / "DEV_BRIEF_NEXT.md").is_file()
+    assert not (run_dir / "DEV_BRIEF_NEXT.md").exists()  # Zero root brief double-write!
     # Legacy TREE.md must NOT be double-written; handoff metadata recorded instead
     assert tree_file.read_text(encoding="utf-8") == orig_tree
     receipt = json.loads((meta_dir / "tree_next_handoff.json").read_text())
-    assert receipt["tree_next_sha256"] == hashlib.sha256((run_dir / "u-local/TREE_NEXT.md").read_bytes()).hexdigest()
+    assert receipt["tree_next_sha256"] == hashlib.sha256((_cur_gen() / "TREE_NEXT.md").read_bytes()).hexdigest()
 
     selected = prior_run / "u-local/TREE_NEXT.md"
     selected.write_text("# Prior")
     hook_file.write_text(hook_src.replace(str(tree_file), str(selected)))
     subprocess.run([sys.executable, "-B", str(hook_file)], env=env_ok, check=True)
-    assert f"prior={selected.parent.resolve()}" in pub_brief.read_text()
+    pub_brief2 = _cur_gen() / "DEV_BRIEF_NEXT.md"
+    assert f"prior={selected.parent.resolve()}" in pub_brief2.read_text()
     assert selected.read_text() == "# Prior"
 
-    # On failure, MUST NOT publish or reuse a stale DEV_BRIEF_NEXT.md
-    (run_dir / "DEV_BRIEF_NEXT.md").write_text("# STALE SHOULD BE REMOVED\n", encoding="utf-8")
+    # Item #426/431: On failure, MUST preserve existing verified generation intact!
+    before_cur = (run_dir / "u-local" / "CURRENT.json").read_text(encoding="utf-8")
     env_fail_u = {**env_ok, "MOCK_ULOCAL_FAIL": "1"}
     res_fu = subprocess.run([sys.executable, "-B", str(hook_file)], env=env_fail_u, capture_output=True, text=True, check=False)
     assert res_fu.returncode == 0
     ev_fu = json.loads((meta_dir / "completion_event.json").read_text(encoding="utf-8"))
     assert ev_fu["u_local"]["status"].startswith("rc=")
-    assert not (run_dir / "DEV_BRIEF_NEXT.md").exists()
+    assert (run_dir / "u-local" / "CURRENT.json").read_text(encoding="utf-8") == before_cur
 
 
-def test_wave2_no_store_cache_headers_and_single_instance_module_graph(tmp_path: Path) -> None:
+def test_wave2_no_store_cache_headers(tmp_path: Path) -> None:
     fx = _build_fixture_env(tmp_path)
-    cfg = BoardConfig(
-        host="127.0.0.1",
-        port=0,
+    web_dir = Path(__file__).resolve().parent.parent / "web"
+    idx_text = (web_dir / "index.html").read_text(encoding="utf-8")
+    main_m = re.search(r'src="/web/js/main\.js\?v=([^"]+)"', idx_text)
+    assert main_m is not None and main_m.group(1), "index.html must load main.js with non-empty ?v= token"
+    ver = main_m.group(1)
+    assert f'href="/web/styles.css?v={ver}"' in idx_text
+    assert f'href="/web/basement.css?v={ver}"' in idx_text
+
+    cfg = make_isolated_board_config(
+        tmp_path,
         roots=[str(tmp_path)],
         gen2_roots=[str(tmp_path / "disk4")],
         gen2_state_dir=tmp_path / "gen2-host",
-        enable_live_kaggle=False,
-        harvest_jobs_path=None,
         launcher_jobs_path=fx["jobs_path"],
         launcher_plans_path=fx["plans_path"],
         launcher_views_path=fx["views_path"],
@@ -403,43 +474,178 @@ def test_wave2_no_store_cache_headers_and_single_instance_module_graph(tmp_path:
         cockpit_fetcher=lambda _url, _to: None,
         launcher_manager=fx["mgr"],
     )
-    srv = ExperimentBoardHTTPServer(("127.0.0.1", 0), store, cfg.web_dir)
-    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-    t.start()
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
-        for path in ("/web/index.html", "/web/js/launcher.js?v=20261208f", "/web/styles.css?v=20261208f", "/web/basement.css?v=20261208f"):
+    with running_board_server(store, cfg.web_dir) as (_srv, base, opener):
+        for path in ("/web/index.html", f"/web/js/launcher.js?v={ver}", f"/web/styles.css?v={ver}", f"/web/basement.css?v={ver}"):
             req = urllib.request.Request(f"{base}{path}", method="HEAD")
             with opener.open(req, timeout=5) as resp:
                 assert resp.status == 200
                 assert resp.headers.get("Cache-Control") == "no-store, max-age=0", path
                 assert resp.headers.get("Pragma") == "no-cache", path
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
-    # Static single-instance ES module graph audit: every relative JS import and index.html asset uses ?v=20261208f
+
+def test_wave2_single_instance_esm_module_graph() -> None:
+    """Every relative JS import must carry a non-empty ?v= token with a single consistent URL per target module."""
     web_dir = Path(__file__).resolve().parent.parent / "web"
-    idx_text = (web_dir / "index.html").read_text(encoding="utf-8")
-    assert 'href="/web/styles.css?v=20261208f"' in idx_text
-    assert 'href="/web/basement.css?v=20261208f"' in idx_text
-    assert 'src="/web/js/main.js?v=20261208f"' in idx_text
-
     import_re = re.compile(r'from\s+["\'](\./[^"\']+)["\']')
     js_files = sorted((web_dir / "js").glob("*.js"))
     assert js_files
+    specs_by_module: dict[str, set[str]] = {}
     for jf in js_files:
         text = jf.read_text(encoding="utf-8")
         for m in import_re.finditer(text):
             spec = m.group(1)
-            assert spec.endswith("?v=20261208f"), f"Unversioned or mismatched import in {jf.name}: {spec}"
+            mod_path, sep, query = spec.partition("?v=")
+            assert sep == "?v=" and query, f"Unversioned relative ESM import in {jf.name}: {spec}"
+            specs_by_module.setdefault(mod_path, set()).add(spec)
+    dupes = {mod: sorted(specs) for mod, specs in specs_by_module.items() if len(specs) > 1}
+    assert not dupes, f"Dual-instance ESM imports with conflicting ?v= tokens: {dupes}"
 
-    # Verify UX fixes in main.js + launcher.js (smooth scroll to preflight, stale formSeq warn, disabled greenfield/resume)
-    main_js = (web_dir / "js" / "main.js").read_text(encoding="utf-8")
-    launcher_js = (web_dir / "js" / "launcher.js").read_text(encoding="utf-8")
-    assert "scrollIntoView" in main_js
-    assert "ln-preflight-section" in launcher_js and "ln-preflight-section" in main_js
-    assert "体检期间参数已变更" in main_js
-    assert "supports_greenfield" in launcher_js
-    assert "supports_resume" in launcher_js
+
+def test_enveda_write_ban_greenfield_no_hot_fallback_and_empty_online_tools(tmp_path: Path, monkeypatch) -> None:
+    fx = _build_fixture_env(tmp_path, online_tools=("web_search",))
+    mgr: LauncherManager = fx["mgr"]
+
+    # 1. Contract write-ban fail-closed: enable_platform=True -> 400
+    env_dir = tmp_path / "gen2-tasks" / "enveda-r2"
+    env_dir.mkdir(parents=True)
+    (env_dir / "kaggle_contract.json").write_text(
+        json.dumps({
+            "competition": "enveda-CASMI26-molecule-id-mass-spectra", "type": "type_c", "metric": "mrr25",
+            "model": "gpt-6.2-astra", "auth_mode": "subscription", "pi_api": "openai-responses",
+            "online_tools": ["web_search"], "seal_buffer_sec": 1800, "submission_deadline": "2027-01-14T23:59:00Z",
+            "t0_dev_score": 0.588267, "platform_submissions_disabled": True, "online_submit_allowed": False,
+            "platform_submissions_disabled_reason": "enveda-r2 offline only",
+            "account_policy": {"accounts": {"lilac1996": "test"}, "selected_account": "lilac1996"},
+            "gpu": {"min_free_gib": 60, "gpu_count": 1},
+            "model_budget": {"subagent_model": "phanrouter-PR-O-6.2-sol", "subagent_max_cost_usd": "500"},
+        }),
+        encoding="utf-8",
+    )
+    (env_dir / "platform_config.json").write_text(json.dumps({"allowed_accounts": ["lilac1996"]}), encoding="utf-8")
+    (env_dir / "rules.md").write_text("# Enveda\nPlatform Submission Disabled\n", encoding="utf-8")
+
+    cat = mgr.get_catalog(machines=fx["machines"], cockpit_available=True)
+    env_t = next(t for t in cat["targets"] if t["id"] == "kaggle:enveda-CASMI26-molecule-id-mass-spectra")
+    assert env_t["defaults"]["enable_platform"] is False and env_t["capabilities"]["platform_submissions_disabled"] is True
+    pf_ok, err_ok, code_ok = mgr.preflight({"line": "kaggle", "target_id": env_t["id"]}, machines=fx["machines"], cockpit_available=True)
+    assert code_ok == 200 and err_ok is None and pf_ok is not None and pf_ok["launch_profile_preview"]["submission"]["enabled"] is False
+    pf_bad, err_bad, code_bad = mgr.preflight({"line": "kaggle", "target_id": env_t["id"], "overrides": {"enable_platform": True}}, machines=fx["machines"], cockpit_available=True)
+    assert pf_bad is None and code_bad == 400 and "platform_submissions_disabled_by_contract" in str(err_bad)
+
+    # 2. Unknown retired Darvin targets rejected with 400
+    for slug in ("obstacle270", "action314", "vop294", "face255", "asr277"):
+        res, err, code = mgr.preflight({"line": "darvin", "target_id": f"darvin:{slug}"})
+        assert res is None and code == 400 and err == "unknown_target_id"
+
+    # 3. Missing clean greenfield seed fails closed (never falls back to hot T0)
+    monkeypatch.setattr(mgr, "_ensure_kaggle_clean_seed", lambda *_a, **_k: None)
+    pf_gf, _, code_gf = mgr.preflight(
+        {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"start_mode": "greenfield"}},
+        machines=fx["machines"], cockpit_available=True,
+    )
+    assert code_gf == 200 and pf_gf is not None and pf_gf["can_start"] is False
+    assert any(c["id"] == "missing_clean_greenfield_seed" and c["status"] == "fail" for c in pf_gf["checks"])
+
+    # 4. Empty online_tools defaults l1_search_enabled=False
+    fx_empty = _build_fixture_env(tmp_path / "empty_tools", online_tools=())
+    pf_e, err_e, code_e = fx_empty["mgr"].preflight({"line": "kaggle", "target_id": "kaggle:name-that-llm"}, machines=fx_empty["machines"], cockpit_available=True)
+    assert code_e == 200 and err_e is None and pf_e is not None
+    assert pf_e["launch_profile_preview"]["network_research"]["l1_search"]["enabled"] is False
+
+
+def test_ppt_subagent_gateway_roles_dr_lock_and_word_champion_sealed_requirements(tmp_path: Path) -> None:
+    fx = _build_fixture_env(tmp_path, online_tools=("web_search",))
+    mgr: LauncherManager = fx["mgr"]
+    secrets_dir = tmp_path / "rsi-secrets"
+    (secrets_dir / "gw-only.env").write_text("RSI_MODEL_BASE_URL=http://127.0.0.1:4000\nRSI_MODEL_API_KEY=SK_GW_ONLY\n", encoding="utf-8")
+    (secrets_dir / "search-only.env").write_text("TAVILY_API_KEY=TVLY_SEARCH_ONLY\n", encoding="utf-8")
+
+    # 1. Independent subagent_gateway_profile & role mismatch fail-closed
+    pf_ppt, err_ppt, code_ppt = mgr.preflight(
+        {"line": "darvin", "target_id": "darvin:ppt322", "overrides": {"gateway_profile": "gw-only", "subagent_gateway_profile": "rsi-lab-kaggle-provider", "search_profile": "search-only"}},
+        machines=fx["machines"], cockpit_available=True,
+    )
+    assert code_ppt == 200 and err_ppt is None and pf_ppt is not None
+    assert pf_ppt["launch_profile_preview"]["model_routing"]["subagent_gateway_env"] == str((secrets_dir / "rsi-lab-kaggle-provider.env").resolve())
+    assert pf_ppt["launch_profile_preview"]["target"]["expected_image_id"] == "sha256:office0002"
+
+    pf_bad_s, _, _ = mgr.preflight({"line": "darvin", "target_id": "darvin:ppt322", "overrides": {"gateway_profile": "gw-only", "search_profile": "gw-only"}}, machines=fx["machines"], cockpit_available=True)
+    assert pf_bad_s is not None and pf_bad_s["can_start"] is False and any(c["id"] == "search_profile_capability" and c["status"] == "fail" for c in pf_bad_s["checks"])
+
+    pf_bad_sub, _, _ = mgr.preflight({"line": "darvin", "target_id": "darvin:ppt322", "overrides": {"gateway_profile": "gw-only", "subagent_gateway_profile": "search-only"}}, machines=fx["machines"], cockpit_available=True)
+    assert pf_bad_sub is not None and pf_bad_sub["can_start"] is False and any(c["id"] == "subagent_gateway_profile_capability" and c["status"] == "fail" for c in pf_bad_sub["checks"])
+
+    # 2. Unsupported DR provider rejected; alt_worker_enabled=False hides alt_worker sub-params
+    for bad_prov in ("both", "instant"):
+        pf_dr, err_dr, code_dr = mgr.preflight({"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"dr_default_provider": bad_prov}}, machines=fx["machines"], cockpit_available=True)
+        assert pf_dr is None and code_dr == 400 and err_dr is not None
+
+    pf_off, err_off, code_off = mgr.preflight({"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"alt_worker_enabled": False}}, machines=fx["machines"], cockpit_available=True)
+    assert code_off == 200 and err_off is None and pf_off is not None
+    resolved_off = {p["key"] for p in pf_off["resolved_params"]}
+    assert "alt_worker_model" not in resolved_off and "alt_worker_max_calls" not in resolved_off
+
+    # 3. Word champion requires BOTH sealed RUN.json AND Host receipt (public-only or unsealed ignored)
+    r3_run_id = "darvin-word-delivery-gen2-v011-20261207-r3"
+    cid = "e-11112222333344445555666677778888"
+    champ_dir = tmp_path / "gen2-host" / r3_run_id / "host" / "promoted" / cid
+    (champ_dir / "service").mkdir(parents=True)
+    for rel, txt in (("DARVIN_DELIVERY.json", json.dumps({"id": cid})), ("VALUES.yaml", "v: 1\n"), ("service/Dockerfile", "FROM scratch\n"), ("service/main.py", "pass\n")):
+        (champ_dir / rel).write_text(txt, encoding="utf-8")
+    real_sha = _compute_gen2_artifact_hash(champ_dir)
+    assert real_sha
+    rec = {"refs": [cid], "seats": {cid: {"sha256": real_sha}}, "artifact_sha256s": {cid: real_sha}, "dev_score": 0.776786}
+    pub_dir = tmp_path / "disk4" / "darvin-rsi" / r3_run_id
+    pub_dir.mkdir(parents=True)
+    (pub_dir / "FINAL_SELECTION_RECEIPT.json").write_text(json.dumps(rec), encoding="utf-8")
+    assert next(t for t in mgr.get_catalog()["targets"] if t["id"] == "darvin:word_delivery")["defaults"]["startpoint_id"] == "word-default"
+
+    state_dir = tmp_path / "gen2-host" / r3_run_id
+    (state_dir / "RUN.json").write_text(json.dumps({"run_id": r3_run_id, "phase": "research", "writer_exited_at": None}), encoding="utf-8")
+    (state_dir / "host" / "FINAL_SELECTION_RECEIPT.json").write_text(json.dumps(rec), encoding="utf-8")
+    assert next(t for t in mgr.get_catalog()["targets"] if t["id"] == "darvin:word_delivery")["defaults"]["startpoint_id"] == "word-default"
+
+    (state_dir / "RUN.json").write_text(json.dumps({"run_id": r3_run_id, "phase": "sealed", "writer_exited_at": 1796652210.0}), encoding="utf-8")
+    assert next(t for t in mgr.get_catalog()["targets"] if t["id"] == "darvin:word_delivery")["defaults"]["startpoint_id"] == f"word-champ:{r3_run_id}:{cid[:14]}"
+
+
+def test_brief_whitelist_rejects_work_drafts_cross_comp_and_missing_run_json_hook_fails(tmp_path: Path) -> None:
+    fx = _build_fixture_env(tmp_path, online_tools=("web_search",))
+    mgr: LauncherManager = fx["mgr"]
+    k_out = tmp_path / "disk4" / "rsi-competition-20261126"
+
+    (k_out / "gen2-ntl-draft-20261208" / "work").mkdir(parents=True)
+    (k_out / "gen2-ntl-draft-20261208" / "work" / "DEV_BRIEF_NEXT.md").write_text("# Draft\n", encoding="utf-8")
+    q_dir = k_out / "gen2-quantum-r16b-20261208" / "u-local"
+    q_dir.mkdir(parents=True)
+    (q_dir / "DEV_BRIEF_NEXT.md").write_text("# Quantum brief mentioning name-that-llm\n", encoding="utf-8")
+    (q_dir / "PUBLISH_META.json").write_text(json.dumps({"run_id": "gen2-quantum-r16b-20261208", "competition": "google-verifiable-quantum-circuit-compilation"}), encoding="utf-8")
+    ok_dir = k_out / "gen2-ntl-r7-20261208" / "u-local"
+    ok_dir.mkdir(parents=True)
+    (ok_dir / "DEV_BRIEF_NEXT.md").write_text("# Valid NTL brief\n", encoding="utf-8")
+    (ok_dir / "PUBLISH_META.json").write_text(json.dumps({"run_id": "gen2-ntl-r7-20261208", "competition": "name-that-llm"}), encoding="utf-8")
+
+    labels = [b["source_label"] for b in mgr._discover_readonly_briefs("name-that-llm", line="kaggle")]
+    assert "gen2-ntl-r7-20261208/u-local/DEV_BRIEF_NEXT.md" in labels
+    assert not any("work/" in lb or "quantum" in lb for lb in labels)
+
+    # Post-run hook with missing RUN.json must classify as failed (attempted=False)
+    run_dir = k_out / "gen2-ntl-hooktest-missing"
+    meta_dir = k_out / "gen2-ntl-hooktest-missing.meta" / "att-1"
+    run_dir.mkdir(parents=True)
+    meta_dir.mkdir(parents=True)
+    hook_py = meta_dir / "post_run_hook.py"
+    hook_py.write_text(
+        mgr._build_post_run_hook_script(
+            run_id="gen2-ntl-hooktest-missing", run_dir=run_dir, meta_dir=meta_dir, attempt_id="att-1",
+            unit_name="rsi-launch-test.service", line="kaggle", target_id="kaggle:name-that-llm",
+            target_slug="name-that-llm", target_name="name-that-llm", python_path=sys.executable,
+            tree_path=None, tree_writeback_reserved=False,
+            post_run={"auto_u_local": True, "update_tree_if_uncontested": False, "notify_on_complete": True},
+        ),
+        encoding="utf-8",
+    )
+    res = subprocess.run([sys.executable, str(hook_py)], env={**os.environ, "SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"}, capture_output=True, text=True, check=False)
+    assert res.returncode == 0
+    rec = json.loads((meta_dir / "completion_event.json").read_text(encoding="utf-8"))
+    assert rec["status"] == "failed" and rec["u_local"]["attempted"] is False

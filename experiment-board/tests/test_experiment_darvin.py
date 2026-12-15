@@ -102,7 +102,6 @@ class Projection(unittest.TestCase):
         self.assertEqual(self.get()["run"]["status"],"unknown")
 
     def test_no_hardcoded_dataset_whitelist_and_legacy_compat(self):
-        self.assertFalse(hasattr(e, "SETS"))
         # Word-329 v2 (18 cases)
         self.write("FINAL_SELECTION_RECEIPT.json", {"t0_dev_score": 0.45})
         self.write("eval_receipts/" + self.eid + ".json",

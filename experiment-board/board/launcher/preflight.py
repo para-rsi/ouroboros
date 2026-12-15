@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+from board.contract import check_host_preflight_contract
+from board.tree_handoff import u_local_root_for_artifact
 from board.launcher import astra63
 from board.quota import (
     DEFAULT_MONTHLY_DAILY_PACING_ENABLED,
@@ -35,7 +37,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from board.launcher.host import LauncherHostMixin, _host_pf_error, _script_supports_pool_routing
+from board.launcher.host import (
+    LauncherHostMixin,
+    _host_pf_error,
+    _host_profile_payload,
+    _probe_legacy_runner_capabilities,
+    resolve_runner_capabilities,
+)
 from board.launcher.hooks import populate_resume_original_tree_path, resolve_kaggle_tree_for_preflight
 from board.launcher.memory import (
     attach_memory_context_to_profile,
@@ -58,6 +66,7 @@ from board.launcher.schema import (
     _PRIVATE_PROFILE_KEYS,
     _PROFILE_SCHEMA_VERSION,
     _compute_inactive_param_keys,
+    _compute_purity_tag,
     _contract_forbids_platform_submission,
     _normalize_dr_provider,
     _parse_domain_list,
@@ -65,6 +74,7 @@ from board.launcher.schema import (
     _resolve_task_timeouts,
     _stop_semantics_for_line,
     _strip_private_profile_keys,
+    _validate_timeout_value,
     _borrow_default_min_free_gib,
     _build_borrow_gpu_checks,
     _check_darvin_judge_preset,
@@ -74,17 +84,38 @@ from board.launcher.store import (
     _atomic_write_json,
     _file_fingerprint,
     _flock_path,
+    _input_fingerprint,
     _is_valid_image_id,
     _parse_iso_utc,
     _read_json_safe,
     _resolve_snapshot_script_under_run,
     _safe_resolve_under,
     _slugify_unit,
+    _verify_input_fingerprints,
 )
 
 
 def _add_check(checks: List[Dict[str, Any]], cid: str, label: str, status: str, detail: str) -> None:
     checks.append({"id": cid, "label": label, "status": status, "detail": detail})
+
+
+def _startpoint_timeout_defaults(target: Dict[str, Any], startpoint: Optional[Dict[str, Any]], line: str) -> Dict[str, int]:
+    """Single source for selected-startpoint eval timeout defaults (NEW-P1-8)."""
+    from board.launcher.registry import _extract_valid_task_timeout_defaults
+
+    if isinstance(startpoint, dict):
+        if isinstance(startpoint.get("eval_timeouts"), dict):
+            return dict(startpoint["eval_timeouts"])
+        if startpoint.get("contract_path"):
+            return _extract_valid_task_timeout_defaults(_read_json_safe(Path(startpoint["contract_path"])))
+    if line == "darvin":
+        tdefs = target.get("defaults") or {}
+        return {
+            k: tdefs[k]
+            for k in ("score_timeout", "delivery_timeout")
+            if k in tdefs and tdefs[k] is not None
+        }
+    return {}
 
 
 def _resolve_pool_routing_plan(
@@ -591,6 +622,12 @@ class LauncherPreflightMixin(LauncherHostMixin):
             candidate_raw = raw_overrides[key] if has_override else (raw_values[key] if from_manual_values else default_val)
             if line == "darvin" and key == "quota_limit" and not astra63.valid_quota(candidate_raw):
                 return None, "invalid_integer:quota_limit", 400
+            if key in ("score_timeout", "delivery_timeout"):
+                # BASE-P2-1: Validate raw JSON type BEFORE generic int coercion (reject string ints like "300", bools, floats, <=0, out-of-bounds).
+                try:
+                    _validate_timeout_value(key, candidate_raw)
+                except ValueError as exc:
+                    return None, str(exc), 400
             if key == "gpus" and raw_borrow_mode == "cpu_dynamic_borrow" and candidate_raw in (0, "0"):
                 eff_val = 0
             else:
@@ -665,6 +702,21 @@ class LauncherPreflightMixin(LauncherHostMixin):
             for field, source in (("model", "model"), ("subagent_model", "contract_subagent")):
                 if field not in explicit_keys and not (mode == "manual" and field in raw_values) and startpoint.get(source):
                     resolved_map[field] = startpoint[source]
+            # NEW-P1-8: Resolve task timeouts from the ACTUAL selected startpoint's eval_timeouts / top-level fields
+            # (never reading KaggleBridge stage `timeouts` and never clobbering with latest_doc defaults).
+            eff_sp_tmo = _resolve_task_timeouts(
+                target["slug"],
+                line,
+                task_defaults=_startpoint_timeout_defaults(target, startpoint, line),
+                explicit_overrides={
+                    k: resolved_map[k]
+                    for k in ("score_timeout", "delivery_timeout")
+                    if k in explicit_keys and k in resolved_map and resolved_map[k] is not None
+                },
+            )
+            for tk in ("score_timeout", "delivery_timeout"):
+                if tk in supported and tk not in explicit_keys:
+                    resolved_map[tk] = eff_sp_tmo[tk]
         if resolved_map.get("asset_policy") == "auto":
             explicit_keys.discard("asset_policy")
             # A resume must use its original policy, even if the task has since acquired a default.
@@ -786,35 +838,44 @@ class LauncherPreflightMixin(LauncherHostMixin):
             if ruler_error:
                 return None, ruler_error, 409
 
-        # Resolve effective Kaggle contract triplet & script protocol ONCE so checks, profile, accounts, fps & argv never split
+        # Resolve effective Kaggle contract triplet & runner capabilities ONCE (zero .py reads on new contract path)
         eff_kaggle_contract: Dict[str, Any] = {}
+        is_frozen_snapshot = bool(
+            line == "kaggle" and start_mode == "resume" and resume_target is not None and resume_target.get("snapshot_script")
+        )
         effective_script_path = (
             Path(str(resume_target["snapshot_script"]))
-            if (line == "kaggle" and start_mode == "resume" and resume_target is not None and resume_target.get("snapshot_script"))
+            if is_frozen_snapshot
             else Path(target["script_path"])
         )
-        script_supports_profile = self._script_supports_profile_flag(effective_script_path)
-        snapshot_supports_dynamic_borrow = (
-            self._script_supports_dynamic_gpu_borrow(effective_script_path)
-            if (line == "kaggle" and start_mode == "resume" and resume_target and resume_target.get("snapshot_script"))
-            else True
+        effective_workdir = (
+            Path(str(resume_target.get("snapshot_dir") or effective_script_path.resolve().parent.parent))
+            if is_frozen_snapshot
+            else Path(target["workdir"])
         )
-        snapshot_supports_dynamic_borrow_concurrency = (
-            self._script_supports_dynamic_gpu_borrow_concurrency(effective_script_path)
-            if (line == "kaggle" and start_mode == "resume" and resume_target and resume_target.get("snapshot_script"))
-            else True
+        eff_runner_caps = resolve_runner_capabilities(
+            effective_script_path,
+            workdir=effective_workdir,
+            line=line,
+            lock_file=Path(target["lock_file"]) if (not is_frozen_snapshot and target.get("lock_file")) else None,
+            is_frozen_snapshot=is_frozen_snapshot,
         )
+        if str(eff_runner_caps.get("source") or "").startswith("legacy") and (
+            type(self)._script_supports_profile_flag is not LauncherPreflightMixin._script_supports_profile_flag
+            or "_script_supports_profile_flag" in getattr(self, "__dict__", {})
+        ):
+            eff_runner_caps = {
+                **eff_runner_caps,
+                "supports_host_profile": bool(self._script_supports_profile_flag(effective_script_path)),
+            }
+        script_supports_profile = bool(eff_runner_caps["supports_host_profile"])
+        snapshot_supports_dynamic_borrow = bool(eff_runner_caps["supports_dynamic_gpu_borrow"]) if is_frozen_snapshot else True
+        snapshot_supports_dynamic_borrow_concurrency = bool(eff_runner_caps["supports_dynamic_gpu_borrow_concurrency"]) if is_frozen_snapshot else True
         if not snapshot_supports_dynamic_borrow and (str(resolved_map.get("gpu_borrow_mode") or "dedicated") != "dedicated" or bool(resolved_map.get("gpu_borrow_allow_idle_serving", False))):
             return None, "snapshot_unsupported_dynamic_gpu_borrow: 旧版冻结快照 profile.py 不支持 gpu_borrow_mode / gpu_borrow_allow_idle_serving，续跑时禁止开启非默认动态借卡参数", 400
         if not snapshot_supports_dynamic_borrow_concurrency and int(resolved_map.get("gpu_borrow_max_concurrent_jobs") or 1) > 1:
             return None, "snapshot_unsupported_gpu_borrow_max_concurrent_jobs: 旧版冻结快照 profile.py 不支持 gpu_borrow_max_concurrent_jobs > 1，续跑时禁止提高并发借卡上限", 400
-        is_legacy_kaggle_resume = (
-            line == "kaggle"
-            and start_mode == "resume"
-            and resume_target is not None
-            and bool(resume_target.get("snapshot_script"))
-            and not script_supports_profile
-        )
+        is_legacy_kaggle_resume = bool(is_frozen_snapshot and not script_supports_profile)
         if line == "kaggle":
             if start_mode == "resume" and resume_target is not None and resume_target.get("original_contract_path"):
                 c_roots = [self.kaggle_tasks_dir]
@@ -951,20 +1012,9 @@ class LauncherPreflightMixin(LauncherHostMixin):
         stamp = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y%m%d-%H%M%S")
         attempt_id = f"att-{uuid.uuid4().hex[:8]}"
         suffix = f"-{resolved_map['run_label']}" if resolved_map.get("run_label") else ""
-        slug_low = target["slug"].lower()
-        if line == "kaggle":
-            if "name-that-llm" in slug_low:
-                short_slug = "ntl"
-            elif "quantum" in slug_low:
-                short_slug = "quantum"
-            elif "enveda" in slug_low:
-                short_slug = "enveda"
-            elif "rogii" in slug_low:
-                short_slug = "rogii2"
-            else:
-                short_slug = re.sub(r"[^a-z0-9]+", "-", slug_low).strip("-")[:24] or "kaggle"
-        else:
-            short_slug = re.sub(r"[^a-z0-9]+", "-", slug_low).strip("-")[:24] or "darvin"
+        from board.benchmarks import short_comp_slug
+
+        short_slug = short_comp_slug(target["slug"], line=line)
         worker_tag = str(resolved_map.get("worker") or caps.get("fixed_worker") or target["defaults"].get("worker") or "auto")
 
         if start_mode == "resume" and resume_target is not None:
@@ -1145,18 +1195,35 @@ class LauncherPreflightMixin(LauncherHostMixin):
             target=target, startpoint=startpoint, sp_by_id=sp_by_id, resume_target=resume_target,
             resolved_map=resolved_map, explicit_keys=explicit_keys, start_mode=start_mode,
             effective_script_path=effective_script_path, line=line, trajectory_ops_dir=self.trajectory_ops_dir,
+            runner_caps=eff_runner_caps,
         )
         if mem_ctx_err or mem_ctx_prep is None:
             return None, mem_ctx_err or "memory_resolution_failed", 400
         target, startpoint = mem_ctx_prep["target"], mem_ctx_prep["startpoint"]
         emit_memory_context_keys = bool(mem_ctx_prep["emit_memory_context_keys"])
+        has_non_default_memory_context = bool(mem_ctx_prep.get("has_non_default_memory_context", False))
         memory_plan = mem_ctx_prep["memory_plan"]
         ctx_auto_compact = bool(mem_ctx_prep["ctx_auto_compact"])
 
-        # Build unified gen2-profile/v1 JSON document
+        # Resolve effective task timeouts ONCE for both Kaggle and Darvin before profile assembly
+        eff_tmo_plan = _resolve_task_timeouts(
+            target["slug"],
+            line,
+            task_defaults=_startpoint_timeout_defaults(target, startpoint, line),
+            explicit_overrides={
+                k: resolved_map[k]
+                for k in ("score_timeout", "delivery_timeout")
+                if k in resolved_map and resolved_map[k] is not None
+            },
+        )
+        for tk in ("score_timeout", "delivery_timeout"):
+            if tk in supported:
+                resolved_map[tk] = eff_tmo_plan[tk]
+
+        # Build unified gen2-profile/v1 JSON document AND single wire payload shared by preflight & start_run
         emit_dynamic_borrow_keys = bool(caps.get("supports_dynamic_gpu_borrow", False)) and snapshot_supports_dynamic_borrow
         emit_dynamic_borrow_concurrency = emit_dynamic_borrow_keys and snapshot_supports_dynamic_borrow_concurrency
-        emit_pool_routing_keys = _script_supports_pool_routing(effective_script_path)
+        emit_pool_routing_keys = bool(eff_runner_caps["supports_pool_routing"])
         launch_profile = self._build_gen2_profile(
             target=target, startpoint=startpoint, resume_target=resume_target, brief_obj=brief_obj,
             resolved=resolved_map, env_profiles=env_profiles, run_id=run_id, run_dir=run_dir,
@@ -1169,16 +1236,31 @@ class LauncherPreflightMixin(LauncherHostMixin):
             pool_routing_doc=pool_routing_doc if not pool_routing_errors else None,
             memory_plan=memory_plan,
             meta_dir=meta_dir,
+            effective_timeouts=eff_tmo_plan,
         )
+        wire_profile = _host_profile_payload(launch_profile, supports_pool_routing=emit_pool_routing_keys)
+        extra_profile_argv = self._build_runner_extra_argv(
+            target=target, startpoint=startpoint, resume_target=resume_target, resolved=resolved_map,
+            supports_pool_routing=emit_pool_routing_keys,
+        )
+        supports_host_profile = bool(caps.get("supports_host_profile")) and script_supports_profile
 
         argv_real, argv_masked, build_checks, fingerprints = self._build_command_and_checks(
             target=target, startpoint=startpoint, resume_target=resume_target, brief_obj=brief_obj,
             resolved=resolved_map, env_profiles=env_profiles, run_id=run_id, run_dir=run_dir,
             profile_path=profile_path, machines=machines, cockpit_available=cockpit_available,
             gen2_runs=gen2_runs, eff_kaggle_contract=eff_kaggle_contract,
+            supports_host_profile=supports_host_profile,
+            extra_profile_argv=extra_profile_argv,
         )
         if memory_plan and memory_plan.get("fingerprints"):
-            fingerprints = list(fingerprints) + list(memory_plan["fingerprints"])
+            seen_fp_keys = {(fp.get("path"), fp.get("kind", "file")) for fp in fingerprints}
+            fingerprints = list(fingerprints)
+            for mfp in memory_plan["fingerprints"]:
+                fp_key = (mfp.get("path"), mfp.get("kind", "file"))
+                if fp_key not in seen_fp_keys:
+                    seen_fp_keys.add(fp_key)
+                    fingerprints.append(mfp)
         if memory_plan:
             for mw in memory_plan["memory_summary"].get("warnings") or ():
                 _add_check(checks, f"memory_warn_{len(checks)}", "记忆继承提示", "warn", str(mw))
@@ -1189,15 +1271,13 @@ class LauncherPreflightMixin(LauncherHostMixin):
         checks.extend(build_checks)
 
         # Authoritative Host `--profile --preflight-only` (legacy compat strictly scoped to Kaggle in-place resume)
-        extra_profile_argv = self._build_runner_extra_argv(
-            target=target, startpoint=startpoint, resume_target=resume_target, resolved=resolved_map,
-        )
-        supports_host_profile = bool(caps.get("supports_host_profile")) and script_supports_profile
         if supports_host_profile:
             host_pf = self._run_host_preflight(
                 target=target, script_path=effective_script_path, launch_profile=launch_profile,
                 default_skills=bool(resolved_map.get("default_skills", True)), extra_argv=extra_profile_argv,
                 merged_bundle=memory_plan.get("merged_bundle") if memory_plan else None,
+                wire_profile=wire_profile,
+                supports_pool_routing=emit_pool_routing_keys,
             )
             preflight_mode = "host_profile"
         elif bool(caps.get("supports_host_profile")) and is_legacy_kaggle_resume:
@@ -1218,6 +1298,34 @@ class LauncherPreflightMixin(LauncherHostMixin):
 
         host_errors = list(host_pf.get("errors") or ())
         host_warnings = list(host_pf.get("warnings") or ())
+        host_caps = host_pf.get("capabilities") if isinstance(host_pf.get("capabilities"), dict) else None
+        contract_check = check_host_preflight_contract(
+            host_pf,
+            line=line,
+            requires_pool_routing=bool(emit_pool_routing_keys and pool_routing_doc.get("roles")),
+        )
+        contract_warnings = list(contract_check.get("warnings") or ())
+        contract_errors = list(contract_check.get("errors") or ())
+        if (
+            contract_check.get("mode") == "versioned"
+            and host_caps is not None
+            and has_non_default_memory_context
+            and (
+                not isinstance(host_caps.get("purity_memory_v2"), int)
+                or isinstance(host_caps.get("purity_memory_v2"), bool)
+                or int(host_caps["purity_memory_v2"]) < 1
+            )
+        ):
+            contract_errors.append("host_capability_unsupported:purity_memory_v2")
+        for idx_ce, cerr in enumerate(contract_errors[:5]):
+            _add_check(checks, f"host_contract_error_{idx_ce}", "Host 静态契约版本/能力不兼容", "fail", str(cerr))
+        for idx_cw, cwarn in enumerate(contract_warnings[:5]):
+            _add_check(checks, f"host_contract_warn_{idx_cw}", "Host 静态契约版本告警", "warn", str(cwarn))
+        if contract_warnings:
+            host_warnings.extend(contract_warnings)
+        if contract_errors:
+            host_errors.extend(contract_errors)
+
         if host_pf.get("ok") is True and not host_errors:
             _add_check(checks, "host_preflight", "Host 权威预检 (--preflight-only)" if supports_host_profile else "Legacy 快照兼容预检", "pass", (f"gen2-profile/v1 校验通过 · purity_tag={host_pf.get('purity_tag')} · " f"已挂载只读项 {len(host_pf.get('mounted_readonly_files') or ())} 项"))
         else:
@@ -1228,7 +1336,58 @@ class LauncherPreflightMixin(LauncherHostMixin):
         for idx_w, hwarn in enumerate(host_warnings[:10]):
             _add_check(checks, f"host_preflight_warn_{idx_w}", "Host 预检告警", "warn", str(hwarn))
 
-        purity_tag = str(host_pf.get("purity_tag") or launch_profile["startpoint"].get("purity_tag") or "warm_carryover")
+        raw_host_purity = str(host_pf.get("purity_tag") or "").strip() or None
+        sp_block = launch_profile.get("startpoint") if isinstance(launch_profile.get("startpoint"), dict) else {}
+        mem_sources = (
+            (launch_profile.get("memory") or {}).get("sources")
+            if isinstance(launch_profile.get("memory"), dict)
+            else ()
+        )
+        board_effective_purity, _purity_warns = _compute_purity_tag(
+            mode=start_mode,
+            tree_enabled=bool(sp_block.get("tree_enabled")),
+            tree_path=sp_block.get("tree_path"),
+            dev_brief_next_path=sp_block.get("dev_brief_next_path"),
+            startpoint_id=sp_block.get("startpoint_id"),
+            startpoint_kind=sp_block.get("startpoint_kind"),
+            isolate_cache=bool(sp_block.get("isolate_cache")),
+            has_memory_sources=bool(mem_sources),
+        )
+        purity_downgrade_warning: Optional[str] = None
+        if raw_host_purity == "greenfield_pure" and board_effective_purity == "custom_hybrid":
+            # Old Host (e.g., frozen Darvin wheel) reports pure despite non-empty memory.sources:
+            # preserve original host purity_tag AND emit explicit effective downgrade warning.
+            purity_tag = raw_host_purity
+            effective_purity_tag = board_effective_purity
+            purity_downgrade_warning = (
+                "旧版 Host 预检报告 purity_tag=greenfield_pure，但已挂载历史 memory.sources，"
+                "实际有效纯净度降级为 custom_hybrid（保留旧 Host 原值并告警）"
+            )
+            host_warnings.append(purity_downgrade_warning)
+            _add_check(checks, "legacy_host_purity_downgrade", "旧 Host 纯净度有效降级告警", "warn", purity_downgrade_warning)
+        else:
+            purity_tag = raw_host_purity or board_effective_purity
+            effective_purity_tag = purity_tag
+
+        host_eff_timeouts = host_pf.get("effective_timeouts") if isinstance(host_pf.get("effective_timeouts"), dict) else None
+        tb_doc = launch_profile.get("timing_budget") if isinstance(launch_profile.get("timing_budget"), dict) else {}
+        effective_timeouts = {
+            "score_timeout": int(
+                host_eff_timeouts["score_timeout"]
+                if (host_eff_timeouts and isinstance(host_eff_timeouts.get("score_timeout"), int) and not isinstance(host_eff_timeouts.get("score_timeout"), bool))
+                else tb_doc.get("score_timeout")
+            ),
+            "delivery_timeout": int(
+                host_eff_timeouts["delivery_timeout"]
+                if (host_eff_timeouts and isinstance(host_eff_timeouts.get("delivery_timeout"), int) and not isinstance(host_eff_timeouts.get("delivery_timeout"), bool))
+                else tb_doc.get("delivery_timeout")
+            ),
+            "source": "host_preflight" if host_eff_timeouts else "board_contract",
+        }
+        if host_eff_timeouts:
+            for tk in ("score_timeout", "delivery_timeout"):
+                if tk in supported:
+                    resolved_map[tk] = effective_timeouts[tk]
         opening_md_preview = host_pf.get("opening_md_preview")
         if tree_writeback_auto_downgraded and isinstance(opening_md_preview, str) and opening_md_preview:
             notice_header = (
@@ -1326,6 +1485,14 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "runner_kind": target["runner_kind"], "preflight_mode": preflight_mode, "mode": mode, "plan_hash": plan_hash,
             "run_id_preview": run_id, "run_dir_preview": str(run_dir), "meta_dir_preview": str(meta_dir),
             "profile_path_preview": str(profile_path), "purity_tag": purity_tag,
+            "effective_purity_tag": effective_purity_tag,
+            "host_purity_tag": raw_host_purity,
+            "purity_downgrade_warning": purity_downgrade_warning,
+            "effective_timeouts": effective_timeouts,
+            "contract_version": contract_check.get("host_contract_version") or contract_check.get("local_contract_version"),
+            "contract_warnings": contract_warnings,
+            "capabilities_source": eff_runner_caps.get("source"),
+            "host_capabilities": dict(host_caps) if host_caps is not None else None,
             "opening_md_preview": opening_md_preview, "mounted_readonly_files": mounted_readonly_files,
             "resolved_policy": _redact_secrets(resolved_policy) if resolved_policy is not None else None,
             "launch_profile_preview": _strip_private_profile_keys(launch_profile),
@@ -1381,8 +1548,9 @@ class LauncherPreflightMixin(LauncherHostMixin):
             "plan_id": plan_id, "plan_hash": plan_hash, "created_at": round(now, 3), "expires_at": expires_at,
             "consumed": False, "consumed_at": None, "can_start": can_start, "warn_count": warn_count, "public_plan": public_plan,
             "exec": {
-                "argv_real": argv_real, "launch_profile": launch_profile, "profile_path": str(profile_path),
-                "supports_host_profile": supports_host_profile, "python_path": str(target["python_path"]),
+                "argv_real": argv_real, "launch_profile": wire_profile, "wire_profile_frozen": True, "profile_path": str(profile_path),
+                "supports_host_profile": supports_host_profile, "capabilities_source": eff_runner_caps.get("source"),
+                "python_path": str(target["python_path"]),
                 "workdir": snap_dir_exec or str(target["workdir"]), "snapshot_dir": snap_dir_exec, "snapshot_script": snap_script_exec,
                 "run_id": run_id, "run_dir": str(run_dir), "meta_dir": str(meta_dir), "attempt_id": attempt_id,
                 "unit_name": unit_name, "line": line, "target_id": target_id, "target_slug": str(target["slug"]),
@@ -1396,16 +1564,71 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 "stop_mode": stop_sem["stop_mode"], "stop_signal": stop_sem["stop_signal"],
                 "input_fingerprints": fingerprints,
                 "prior_u_local_dirs": list(memory_plan["prior_u_local_dirs"]) if memory_plan else [],
+                "prior_sources": (
+                    [
+                        {
+                            "source_id": str(entry.get("source_id") or ""),
+                            "parts": list(entry.get("parts") or ()),
+                            "u_local_dir": self._resolve_prior_source_u_local_dir(bnd, target),
+                        }
+                        for entry, bnd in zip(
+                            (memory_plan.get("memory") or {}).get("sources") or (),
+                            memory_plan.get("memory_bindings") or (),
+                        )
+                    ]
+                    if memory_plan is not None
+                    else None
+                ),
                 "merged_bundle": memory_plan.get("merged_bundle") if memory_plan else None,
                 "frozen_memory_manifest_path": (
                     str((meta_dir / "merged_memory" / "MEMORY_MERGE_MANIFEST.json").resolve())
                     if (memory_plan and memory_plan.get("merged_bundle") is not None)
                     else None
                 ),
+                "explicit_prior_mode": bool(memory_plan is not None or emit_memory_context_keys),
                 "explicit_memory_mode": bool(memory_plan is not None or emit_memory_context_keys),
             },
         }
         return plan_record, None, 200
+
+    def _resolve_prior_source_u_local_dir(self, bnd: Dict[str, Any], target: Dict[str, Any]) -> Optional[str]:
+        """Resolve authoritative `<run_dir>/u-local` root for ANY run-backed binding (tree, brief, materials, delivery)."""
+        if not isinstance(bnd, dict):
+            return None
+        for key in ("tree_path", "brief_path"):
+            raw = bnd.get(key)
+            if raw:
+                u_root = u_local_root_for_artifact(Path(str(raw)))
+                if u_root is not None:
+                    try:
+                        return str(u_root.resolve())
+                    except OSError:
+                        return None
+        for mat in (bnd.get("materials") or ()):
+            if isinstance(mat, dict) and mat.get("path"):
+                u_root = u_local_root_for_artifact(Path(str(mat["path"])))
+                if u_root is not None:
+                    try:
+                        return str(u_root.resolve())
+                    except OSError:
+                        return None
+        rid = str(bnd.get("run_id") or "").strip()
+        if not rid or "/" in rid or "\\" in rid or ".." in rid or rid.startswith("."):
+            return None
+        out_root = Path(str(target["output_root"])) if target.get("output_root") else (
+            self.darvin_output_root if target.get("line") == "darvin" else self.kaggle_output_root
+        )
+        cand_u = _safe_resolve_under(out_root / rid / "u-local", [out_root], expect="dir")
+        if cand_u is not None:
+            return str(cand_u)
+        run_json_p = self.gen2_state_dir / rid / "RUN.json"
+        if run_json_p.is_file() and not run_json_p.is_symlink():
+            rdoc = _read_json_safe(run_json_p)
+            if isinstance(rdoc, dict) and isinstance(rdoc.get("run_path"), str) and rdoc["run_path"].strip():
+                cand_u2 = _safe_resolve_under(Path(rdoc["run_path"]) / "u-local", [out_root], expect="dir")
+                if cand_u2 is not None:
+                    return str(cand_u2)
+        return None
 
     def _build_gen2_profile(
         self,
@@ -1428,6 +1651,7 @@ class LauncherPreflightMixin(LauncherHostMixin):
         pool_routing_doc: Optional[Dict[str, Any]] = None,
         memory_plan: Optional[Dict[str, Any]] = None,
         meta_dir: Optional[Path] = None,
+        effective_timeouts: Optional[Dict[str, int]] = None,
     ) -> Dict[str, Any]:
         """Build a schema-exact gen2-profile/v1 JSON document aligned with Phase 1 Host parsers."""
         line = target["line"]
@@ -1563,12 +1787,26 @@ class LauncherPreflightMixin(LauncherHostMixin):
             sub_upstream = "pool_routing"
         elif line == "darvin" and sub_enabled_flag:
             sub_upstream = "gateway"
+        eff_tmo = (
+            effective_timeouts
+            if isinstance(effective_timeouts, dict) and "score_timeout" in effective_timeouts and "delivery_timeout" in effective_timeouts
+            else _resolve_task_timeouts(
+                target["slug"],
+                line,
+                task_defaults=_startpoint_timeout_defaults(target, startpoint, line),
+                explicit_overrides={
+                    k: resolved[k]
+                    for k in ("score_timeout", "delivery_timeout")
+                    if k in resolved and resolved[k] is not None
+                },
+            )
+        )
         timing_budget_block: Dict[str, Any] = {
             "seconds": int(resolved.get("seconds") or 3600),
             "seal_buffer": int(resolved.get("seal_buffer") or 300),
             "early_finish": str(resolved.get("early_finish") or "deny"),
-            "score_timeout": int(resolved.get("score_timeout") or _resolve_task_timeouts(target["slug"], line)["score_timeout"]),
-            "delivery_timeout": int(resolved.get("delivery_timeout") or _resolve_task_timeouts(target["slug"], line)["delivery_timeout"]),
+            "score_timeout": eff_tmo["score_timeout"],
+            "delivery_timeout": eff_tmo["delivery_timeout"],
             "eval_concurrency": int(resolved.get("eval_concurrency") or 1),
             "crash_limit": int(resolved.get("crash_limit") if resolved.get("crash_limit") is not None else (2 if line == "kaggle" else 1)),
             "max_cost_usd": str(resolved["max_cost_usd"]) if resolved.get("max_cost_usd") is not None else None,
@@ -1727,13 +1965,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
         }
         if alt_worker_block is not None:
             profile_doc["alt_worker"] = alt_worker_block
-        if emit_pool_routing_keys:
-            if isinstance(pool_routing_doc, dict) and pool_routing_doc.get("roles"):
-                profile_doc["pool_routing"] = pool_routing_doc
-            elif pool_routing_doc is None:
-                pr_doc, _pr_rows, pr_errs = _resolve_pool_routing_plan(line=line, resolved=resolved)
-                if not pr_errs and pr_doc.get("roles"):
-                    profile_doc["pool_routing"] = pr_doc
+        if emit_pool_routing_keys and isinstance(pool_routing_doc, dict) and pool_routing_doc.get("roles"):
+            profile_doc["pool_routing"] = pool_routing_doc
         if line == "kaggle":
             profile_doc["batch_llm"] = {
                 "enabled": bool(resolved.get("batch_llm_enabled")),
@@ -1756,44 +1989,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
 
     @staticmethod
     def _script_supports_profile_flag(script_path: Path) -> bool:
-        """Detect whether a runner/snapshot script supports `--profile` / `--preflight-only`."""
-        try:
-            text = script_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            return True
-        return ("--profile" in text) or not ("add_argument" in text or "argparse" in text)
-
-    @staticmethod
-    def _script_supports_dynamic_gpu_borrow(script_path: Path) -> bool:
-        """Detect whether a snapshot's `profile.py` recognizes `gpu_borrow_mode` & `gpu_borrow_allow_idle_serving`."""
-        try:
-            profile_py = script_path.resolve().parent.parent / "integrations" / "gen2_thin" / "profile.py"
-            if profile_py.is_file():
-                ptxt = profile_py.read_text(encoding="utf-8", errors="ignore")
-                return ("gpu_borrow_mode" in ptxt) and ("gpu_borrow_allow_idle_serving" in ptxt)
-        except OSError:
-            pass
-        try:
-            text = script_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            return True
-        return ("--gpu-borrow-mode" in text or "gpu_borrow_mode" in text) or not ("add_argument" in text or "argparse" in text)
-
-    @staticmethod
-    def _script_supports_dynamic_gpu_borrow_concurrency(script_path: Path) -> bool:
-        """Detect whether a snapshot's `profile.py` recognizes `gpu_borrow_max_concurrent_jobs`."""
-        try:
-            profile_py = script_path.resolve().parent.parent / "integrations" / "gen2_thin" / "profile.py"
-            if profile_py.is_file():
-                ptxt = profile_py.read_text(encoding="utf-8", errors="ignore")
-                return "gpu_borrow_max_concurrent_jobs" in ptxt
-        except OSError:
-            pass
-        try:
-            text = script_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            return True
-        return ("--gpu-borrow-max-concurrent-jobs" in text or "gpu_borrow_max_concurrent_jobs" in text) or not ("add_argument" in text or "argparse" in text)
+        """Legacy compatibility helper delegating to isolated legacy capability probe."""
+        return bool(_probe_legacy_runner_capabilities(script_path)["supports_host_profile"])
 
     def _build_legacy_snapshot_preflight(
         self,
@@ -1876,6 +2073,8 @@ class LauncherPreflightMixin(LauncherHostMixin):
         cockpit_available: bool,
         gen2_runs: Sequence[Dict[str, Any]],
         eff_kaggle_contract: Optional[Dict[str, Any]] = None,
+        supports_host_profile: Optional[bool] = None,
+        extra_profile_argv: Optional[Sequence[str]] = None,
     ) -> Tuple[List[str], List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
         checks: List[Dict[str, Any]] = []
         fingerprints: List[Dict[str, Any]] = []
@@ -1885,9 +2084,19 @@ class LauncherPreflightMixin(LauncherHostMixin):
             if p is None:
                 return
             fp = _file_fingerprint(p)
-            if fp is not None and fp["path"] not in seen_fp_paths:
-                seen_fp_paths.add(fp["path"])
-                fingerprints.append(fp)
+            if fp is not None:
+                if fp["path"] not in seen_fp_paths:
+                    seen_fp_paths.add(fp["path"])
+                    fingerprints.append(fp)
+                return
+            if p.exists() or p.is_symlink():
+                _add_check(
+                    checks,
+                    "input_fingerprint_failed",
+                    "输入材料指纹校验",
+                    "fail",
+                    f"无法为已入选输入采集完整指纹（可能权限不足、含符号链接或读取失败）：{p.name}",
+                )
 
         line = target["line"]
         rk = target["runner_kind"]
@@ -1947,9 +2156,18 @@ class LauncherPreflightMixin(LauncherHostMixin):
         )
 
         # 9. Unified Host `--profile` argv (legacy compat strictly limited to Kaggle frozen snapshot in-place resume)
-        if bool((target.get("capabilities") or {}).get("supports_host_profile")) and profile_path is not None and self._script_supports_profile_flag(script_path):
+        use_host_profile = (
+            bool(supports_host_profile)
+            if supports_host_profile is not None
+            else (bool((target.get("capabilities") or {}).get("supports_host_profile")) and self._script_supports_profile_flag(script_path))
+        )
+        if use_host_profile and profile_path is not None:
             prof_argv = [str(py_path), "-B", str(script_path), "--profile", str(profile_path)]
-            prof_argv.extend(self._build_runner_extra_argv(target=target, startpoint=startpoint, resume_target=resume_target, resolved=resolved))
+            prof_argv.extend(
+                list(extra_profile_argv)
+                if extra_profile_argv is not None
+                else self._build_runner_extra_argv(target=target, startpoint=startpoint, resume_target=resume_target, resolved=resolved)
+            )
             argv_real, argv_masked = list(prof_argv), list(prof_argv)
         elif rk == "kaggle_gen2_run" and is_kaggle_snap_resume:
             argv_real, argv_masked = self._assemble_legacy_kaggle_resume_argv(
@@ -2031,7 +2249,12 @@ class LauncherPreflightMixin(LauncherHostMixin):
                 if sp_p.is_file():
                     track_fp(sp_p)
                 elif sp_p.is_dir():
-                    for child in sorted(sp_p.iterdir()):
+                    try:
+                        children = sorted(sp_p.iterdir())
+                    except OSError:
+                        _add_check(checks, "input_fingerprint_failed", "输入材料指纹校验", "fail", f"无法扫描起点目录：{sp_p.name}")
+                        children = []
+                    for child in children:
                         if child.is_file() and not child.is_symlink():
                             track_fp(child)
 
@@ -2508,12 +2731,5 @@ class LauncherPreflightMixin(LauncherHostMixin):
     # ── Public API: POST /api/launcher/start ─────────────────────────────────
 
     def _verify_fingerprints(self, fps: Sequence[Dict[str, Any]]) -> Optional[str]:
-        for item in fps:
-            p = Path(str(item.get("path") or ""))
-            cur = _file_fingerprint(p)
-            if cur is None:
-                return f"missing:{p.name}"
-            if cur["sha256"] != item.get("sha256") or cur["mtime_ns"] != item.get("mtime_ns"):
-                return f"changed:{p.name}"
-        return None
+        return _verify_input_fingerprints(fps)
 

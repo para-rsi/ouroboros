@@ -14,6 +14,7 @@ import time
 
 from ._host import identifier, read_object, redact_text
 
+from .board_adapter import classify_lifecycle
 from .boundary import STATE, atomic_line
 
 SECRET_RE = re.compile(
@@ -157,28 +158,50 @@ def _delivery_label(row: dict) -> str:
     return "PASS"
 
 
+_SLICE_SUMMARY_METRIC_ORDER = (
+    "score", "primary", "metric", "balanced_accuracy", "f1", "macro_f1",
+    "accuracy", "auc", "roc_auc", "mrr", "pq", "rmse", "mae", "logloss", "log_loss",
+)
+
+
+def _pick_slice_metric_value(entry: dict) -> float | None:
+    if not isinstance(entry, dict):
+        return None
+    for key in _SLICE_SUMMARY_METRIC_ORDER:
+        val = entry.get(key)
+        if type(val) in (int, float) and math.isfinite(val):
+            return float(val)
+    for key in sorted(entry):
+        if key in ("n", "count"):
+            continue
+        val = entry.get(key)
+        if type(val) in (int, float) and math.isfinite(val):
+            return float(val)
+    return None
+
+
 def _format_slice_summary(telem: dict) -> str:
     slices = telem.get("error_slices")
     if not isinstance(slices, dict):
         return ""
     parts = []
-    by_regime = slices.get("by_regime")
-    if isinstance(by_regime, dict) and by_regime:
-        reg_bits = []
-        for k in sorted(by_regime):
-            v = by_regime[k]
-            if isinstance(v, dict) and isinstance(v.get("S_state"), (int, float)):
-                reg_bits.append(f"{k}={float(v['S_state']):.4f}")
-        if reg_bits:
-            parts.append(",".join(reg_bits))
+    by_group = slices.get("by_group")
+    if isinstance(by_group, dict) and by_group:
+        group_bits = []
+        for k in sorted(by_group):
+            val = _pick_slice_metric_value(by_group[k])
+            if val is not None:
+                group_bits.append(f"{k}={val:.4f}")
+        if group_bits:
+            parts.append(",".join(group_bits))
     worst = slices.get("worst_slices")
     if isinstance(worst, list) and worst and isinstance(worst[0], dict):
         w = worst[0]
-        label = w.get("panel") or w.get("corridor") or "slice"
-        reg = w.get("regime")
-        s_val = w.get("S_state")
-        if isinstance(s_val, (int, float)):
-            parts.append(f"worst={label}/{reg}:{float(s_val):.4f}" if reg else f"worst={label}:{float(s_val):.4f}")
+        label = w.get("slice") or w.get("name") or w.get("group") or w.get("bucket") or w.get("split") or "slice"
+        group = w.get("group") if label != w.get("group") else None
+        s_val = _pick_slice_metric_value(w)
+        if s_val is not None:
+            parts.append(f"worst={label}/{group}:{s_val:.4f}" if group else f"worst={label}:{s_val:.4f}")
     return f" slices({'; '.join(parts)})" if parts else ""
 
 
@@ -397,11 +420,33 @@ class ProgressTracker:
                 stream.write("\n".join(new_lines) + "\n")
                 stream.flush()
 
+        raw_box_stopped = host_status.get("box_stopped")
+        box_stopped = raw_box_stopped if isinstance(raw_box_stopped, bool) else None
+        gpu_lease = host_status.get("gpu_lease")
+        lc = classify_lifecycle(
+            phase,
+            last_error=host_status.get("last_error"),
+            box_stopped=box_stopped,
+            gpu_lease=gpu_lease,
+        )
+        lifecycle_state = host_status.get("lifecycle_state") or lc["lifecycle_state"]
+        effective_status = host_status.get("effective_status") or lc["effective_status"]
+        holds_gpu_lease = (
+            host_status["holds_gpu_lease"]
+            if isinstance(host_status.get("holds_gpu_lease"), bool)
+            else lc["holds_gpu_lease"]
+        )
         status_doc = {
             "schema": "gen2-live-status-v1",
             "run_id": host_status.get("run_id") or self.run_dir.name,
             "run_dir": str(self.run_dir),
             "phase": phase,
+            "lifecycle_state": lifecycle_state,
+            "effective_status": effective_status,
+            "box_stopped": box_stopped,
+            "holds_gpu_lease": holds_gpu_lease,
+            "gpu_lease": gpu_lease,
+            "container_id": host_status.get("container_id"),
             "updated_at": round(now, 3),
             "elapsed_sec": round(elapsed, 1),
             "remaining_sec": remaining,
@@ -410,16 +455,16 @@ class ProgressTracker:
             "eval_intake_closes_in_sec": host_status.get("eval_intake_closes_in_sec"),
             "tool_calls": self._tool_calls,
             "last_tool": self._last_tool,
-            "eval_queue": host_status.get("eval_queue") or {},
+            "eval_queue": host_status["eval_queue"] if isinstance(host_status.get("eval_queue"), dict) else {},
             "dev_champion": host_status.get("dev_champion"),
             "public_lb_verified": host_status.get("public_lb_verified"),
             "budget": budget or None,
             "cost_summary": host_status.get("cost_summary"),
-            "gpu": gpu_stats or host_status.get("gpu_lease"),
+            "gpu": gpu_stats or gpu_lease,
             "notes": notes,
             "unread_notes_count": host_status.get("unread_notes_count", 0),
             "submit_circuit_breaker": host_status.get("submit_circuit_breaker"),
-            "tool_errors": host_status.get("tool_errors") or {},
+            "tool_errors": host_status["tool_errors"] if isinstance(host_status.get("tool_errors"), dict) else {},
             "final_selection_status": host_status.get("final_selection_status", "not_applicable"),
             "competition_deadline_utc": host_status.get("competition_deadline_utc"),
             "host_snapshot": host_status.get("host_snapshot"),

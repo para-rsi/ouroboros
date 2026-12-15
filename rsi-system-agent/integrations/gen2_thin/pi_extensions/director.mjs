@@ -16,7 +16,7 @@
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const DEFAULT_PI_DIST_DIR =
 	"/mnt/zt/disk4/runtimes/pi-1.8.0/node_modules/@earendil-works/pi-coding-agent/dist";
@@ -44,7 +44,7 @@ function getSubagentsDir() {
 	return process.env.GEN2_SUBAGENTS_DIR || "/scratch/subagents";
 }
 
-function hostSocketCall(operation, data = {}, timeoutMs = 2500) {
+export function hostSocketCall(operation, data = {}, timeoutMs = 2500) {
 	const sockPath = getHostSockPath();
 	if (!sockPath || !fs.existsSync(sockPath)) {
 		return Promise.resolve(null);
@@ -57,6 +57,13 @@ function hostSocketCall(operation, data = {}, timeoutMs = 2500) {
 			clearTimeout(timer);
 			sock.destroy();
 			resolve(val);
+		};
+		const finishJson = (raw) => {
+			try {
+				finish(JSON.parse(raw));
+			} catch {
+				finish(null);
+			}
 		};
 		const sock = net.createConnection({ path: sockPath });
 		const timer = setTimeout(() => finish(null), timeoutMs);
@@ -74,21 +81,13 @@ function hostSocketCall(operation, data = {}, timeoutMs = 2500) {
 			buf += chunk.toString("utf-8");
 			const nl = buf.indexOf("\n");
 			if (nl !== -1) {
-				try {
-					finish(JSON.parse(buf.slice(0, nl)));
-				} catch {
-					finish(null);
-				}
+				finishJson(buf.slice(0, nl));
 			}
 		});
 		sock.on("error", () => finish(null));
 		sock.on("end", () => {
 			if (!settled && buf.trim()) {
-				try {
-					finish(JSON.parse(buf.trim()));
-				} catch {
-					finish(null);
-				}
+				finishJson(buf.trim());
 			} else {
 				finish(null);
 			}
@@ -112,26 +111,24 @@ function createDirectorBridge() {
 	return bridge;
 }
 
-function suppressWatchers(bridge) {
-	bridge.watchersSuppressed = true;
+function setWatchersSuppressed(bridge, suppressed) {
+	bridge.watchersSuppressed = suppressed;
 	for (const ctrl of bridge.watcherControllers) {
 		try {
-			ctrl.pause();
+			if (suppressed) ctrl.pause();
+			else ctrl.resume();
 		} catch {
 			// ignore
 		}
 	}
 }
 
+function suppressWatchers(bridge) {
+	setWatchersSuppressed(bridge, true);
+}
+
 function resumeWatchers(bridge) {
-	bridge.watchersSuppressed = false;
-	for (const ctrl of bridge.watcherControllers) {
-		try {
-			ctrl.resume();
-		} catch {
-			// ignore
-		}
-	}
+	setWatchersSuppressed(bridge, false);
 }
 
 function signalBridgeShutdown(bridge) {
@@ -145,30 +142,7 @@ function signalBridgeShutdown(bridge) {
 	}
 }
 
-function listDiskRunningBgJobs(dirPath) {
-	if (!dirPath || !fs.existsSync(dirPath)) return [];
-	const running = [];
-	try {
-		for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
-			if (!entry.isDirectory()) continue;
-			const metaPath = path.join(dirPath, entry.name, "meta.json");
-			if (!fs.existsSync(metaPath)) continue;
-			try {
-				const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
-				if (meta && meta.status === "running") {
-					running.push(String(meta.job_id || entry.name));
-				}
-			} catch {
-				// ignore partial write
-			}
-		}
-	} catch {
-		// ignore read errors
-	}
-	return running;
-}
-
-function listDiskActiveSubagents(dirPath) {
+function listDiskJobs(dirPath, isActive) {
 	if (!dirPath || !fs.existsSync(dirPath)) return [];
 	const active = [];
 	try {
@@ -178,7 +152,7 @@ function listDiskActiveSubagents(dirPath) {
 			if (!fs.existsSync(metaPath)) continue;
 			try {
 				const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
-				if (meta && (meta.status === "running" || meta.slot_held === true || meta.terminating === true)) {
+				if (meta && isActive(meta)) {
 					active.push(String(meta.job_id || entry.name));
 				}
 			} catch {
@@ -189,6 +163,17 @@ function listDiskActiveSubagents(dirPath) {
 		// ignore read errors
 	}
 	return active;
+}
+
+function listDiskRunningBgJobs(dirPath) {
+	return listDiskJobs(dirPath, (meta) => meta.status === "running");
+}
+
+function listDiskActiveSubagents(dirPath) {
+	return listDiskJobs(
+		dirPath,
+		(meta) => meta.status === "running" || meta.slot_held === true || meta.terminating === true,
+	);
 }
 
 function collectBridgeBusyState(bridge) {
@@ -589,6 +574,18 @@ async function main() {
 	let signalCount = 0;
 	const signalCleanupHandlers = [];
 
+	const restoreAutoCompaction = (session = runtime.session) => {
+		session.settingsManager.applyOverrides({ compaction: { enabled: configuredAutoCompaction } });
+	};
+
+	const emitSessionHeader = () => {
+		if (outputMode !== "json") return;
+		const header = runtime.session.sessionManager.getHeader();
+		if (header) {
+			writeRawStdout(`${JSON.stringify(header)}\n`);
+		}
+	};
+
 	const disposeRuntime = () => {
 		disposing ??= (async () => {
 			signalBridgeShutdown(bridge);
@@ -646,7 +643,7 @@ async function main() {
 		session.agent.finishTurn = async (turn, signal) => {
 			if (armedReset) {
 				armedReset = null;
-				session.settingsManager.applyOverrides({ compaction: { enabled: configuredAutoCompaction } });
+				restoreAutoCompaction(session);
 			}
 			const baseDecision = await baseFinishTurn?.(turn, signal);
 			if (baseDecision?.action === "end") {
@@ -731,12 +728,7 @@ async function main() {
 	});
 
 	try {
-		if (outputMode === "json") {
-			const header = runtime.session.sessionManager.getHeader();
-			if (header) {
-				writeRawStdout(`${JSON.stringify(header)}\n`);
-			}
-		}
+		emitSessionHeader();
 		await rebindSession();
 
 		// Startup handshake with Host: register initial session_id / session_file and check stop.
@@ -803,9 +795,7 @@ async function main() {
 				postSettle: true,
 			});
 			if (postBlocked) {
-				runtime.session.settingsManager.applyOverrides({
-					compaction: { enabled: configuredAutoCompaction },
-				});
+				restoreAutoCompaction();
 				const rePoll = await hostSocketCall("context.poll", {
 					session_id: runtime.session.sessionId,
 					session_file: runtime.session.sessionFile,
@@ -835,9 +825,7 @@ async function main() {
 			}
 			if (!prepRes || prepRes.ok !== true || prepRes.ready !== true || prepRes.state !== "switching") {
 				// Cancelled or blocked at Host -> restore in-memory compaction and continue OLD session.
-				runtime.session.settingsManager.applyOverrides({
-					compaction: { enabled: configuredAutoCompaction },
-				});
+				restoreAutoCompaction();
 				resumeWatchersOnNextAgentStart = true;
 				useCustomContinue = true;
 				continue;
@@ -849,9 +837,7 @@ async function main() {
 				const switchRes = await runtime.newSession();
 				if (switchRes?.cancelled) {
 					resumeWatchers(bridge);
-					runtime.session.settingsManager.applyOverrides({
-						compaction: { enabled: configuredAutoCompaction },
-					});
+					restoreAutoCompaction();
 					await reportContextFail(oldSessionId, pendingReq.request_id, "new_session_cancelled");
 					exitCode = 1;
 					break;
@@ -866,12 +852,7 @@ async function main() {
 				break;
 			}
 
-			if (outputMode === "json") {
-				const newHeader = runtime.session.sessionManager.getHeader();
-				if (newHeader) {
-					writeRawStdout(`${JSON.stringify(newHeader)}\n`);
-				}
-			}
+			emitSessionHeader();
 
 			// Commit new session ID/path to Host (idempotent retry on transient socket error).
 			const commitRes = await commitWithRetry({
@@ -947,4 +928,16 @@ async function main() {
 	}
 }
 
-await main();
+function isDirectInvocation() {
+	if (!process.argv[1]) return false;
+	const selfPath = fileURLToPath(import.meta.url);
+	try {
+		return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath);
+	} catch {
+		return path.resolve(process.argv[1]) === path.resolve(selfPath);
+	}
+}
+
+if (isDirectInvocation()) {
+	await main();
+}

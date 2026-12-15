@@ -697,7 +697,6 @@ def test_preflight_only_parity_with_render_run_opening_and_no_disk_mutations(liv
         eval_needs_oof=task.type in ("csv", "type_c"),
         eval_needs_test_pred=task.type in ("csv", "type_c"),
         type_c=task.type_c,
-        task_round_id=task.round_id,
     )
     assert out["opening_md_preview"] == expected
 
@@ -733,8 +732,9 @@ def test_discussions_mounts_and_opening_only_for_live_kaggle(live_kaggle_launch,
     mounts = {row["container_path"]: row["host_path"] for row in result["mounted_readonly_files"]}
     prior_art_mounts = {path: host for path, host in mounts.items() if path.startswith("/inputs/tools/prior-art")}
     opening = result["opening_md_preview"]
-    assert "围绕旧起点连续多轮无净增时，停止微调" in opening.split("##", 1)[0]
-    assert "`subagent_start(isolate_workdir=true)` 在干净目录做一次不依赖旧起点的独立原型验证" in opening.split("##", 1)[0]
+    assert "# 目标\n\n争取真实提升。" in opening.split("##", 1)[0]
+    assert "围绕旧起点连续多轮无净增时，停止微调" not in opening
+    assert "需摆脱旧代码包袱时" not in opening
     if research_line:
         assert prior_art_mounts == {}
         assert result["resolved_policy"]["adapters"]["l3_dr"] == "DisabledDRAdapter"
@@ -746,8 +746,8 @@ def test_discussions_mounts_and_opening_only_for_live_kaggle(live_kaggle_launch,
             for path in ("prior_art_search.py", "README.md", "data/deep71", "data/farid-kaggle-solutions")
         } | {"/inputs/tools/prior-art/data/discussions2026.sqlite": str(db)}
         assert result["resolved_policy"]["adapters"]["l3_dr"] == "DeepResearchManager"
-        assert "`chatgpt_pro` / `gemini_chat` 零上下文纯长思考盲问" in opening
-        assert "破平台期仅附题面、数据与评测口径，勿附旧方案" in opening
+        assert "`chatgpt_pro` / `gemini_chat` 独立长思考通道（无历史上下文）。" in opening
+        assert "破平台期仅附题面、数据与评测口径，勿附旧方案" not in opening
 
 
 # ==============================================================================

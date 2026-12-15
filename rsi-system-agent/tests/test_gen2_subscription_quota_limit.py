@@ -29,17 +29,7 @@ from integrations.gen2_thin.model_relay import (
     serve,
 )
 from scripts import gen2_run
-
-
-class _FakeClock:
-    def __init__(self, start: float = 1_700_000_000.0):
-        self.now = float(start)
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += float(seconds)
+from tests._gen2_test_helpers import FakeClock as _FakeClock
 
 
 class _FakeResponse:

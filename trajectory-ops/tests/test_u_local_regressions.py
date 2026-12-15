@@ -15,6 +15,7 @@ import pytest
 from trajectory_ops.common import publish_directory_generation
 from trajectory_ops.receipts import recompute_host_artifact_hash
 from trajectory_ops.u_local import run_u_local
+from tests._helpers import u_local_payload_dir as _u_payload
 
 
 def test_publish_directory_generation_atomic_exchange_and_marker_guard(tmp_path: Path) -> None:
@@ -46,6 +47,31 @@ def test_publish_directory_generation_atomic_exchange_and_marker_guard(tmp_path:
     with pytest.raises(ValueError, match="without marker"):
         publish_directory_generation(s3, unmarked, confined_root=ex_root, required_existing_marker="U_REPORT.json")
     assert (unmarked / "other.txt").read_text() == "x"
+
+    # Marker identity mismatch (different run_id/lane) rejected fail-closed
+    mismatch_dir = ex_root / "existing_other"
+    mismatch_dir.mkdir()
+    (mismatch_dir / "U_REPORT.json").write_text(json.dumps({"run_id": "other-run", "lane": "live"}), encoding="utf-8")
+    s4 = ex_root / ".stage4"
+    s4.mkdir()
+    (s4 / "U_REPORT.json").write_text(json.dumps({"run_id": "curr-run", "lane": "live"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="marker identity mismatch"):
+        publish_directory_generation(
+            s4,
+            mismatch_dir,
+            confined_root=ex_root,
+            required_existing_marker="U_REPORT.json",
+            expected_marker_identity={"run_id": "curr-run", "lane": "live"},
+        )
+
+    # output_dir overlapping prior_u_local_dir blocked fail-closed
+    from tests.test_u_local_g5_g6 import _build_synthetic_kaggle_run
+
+    sr, rid, _, _ = _build_synthetic_kaggle_run(tmp_path / "ov")
+    prior_same = tmp_path / "u_shared"
+    prior_same.mkdir()
+    rep_ov = run_u_local(rid, output_dir=prior_same, state_root=sr, prior_u_local_dir=prior_same)
+    assert rep_ov["status"] == "blocked" and rep_ov["blocked_reason"] == "output_dir_overlaps_prior_u_local_dir"
 
 
 def test_u_local_mf1_strict_prior_t0_lb_matching_non_winner_type_c_and_minimize(tmp_path: Path) -> None:
@@ -139,7 +165,7 @@ def test_u_local_mf1_strict_prior_t0_lb_matching_non_winner_type_c_and_minimize(
     assert rep_reg["t0_promotion_reason"] == "kaggle_verified_public_lb_regressed_vs_prior_t0"
     assert rep_reg["public_lb_comparison_status"] == "regressed_vs_prior_t0"
     assert rep_reg["local_vs_lb_divergence"] is True
-    t0_doc = json.loads((out_reg / "T0_PROMOTION.json").read_text())
+    t0_doc = json.loads((_u_payload(out_reg) / "T0_PROMOTION.json").read_text())
     assert t0_doc["prior_t0"]["public_lb_score"] == 0.950  # Read non-winner's 0.950, NOT winner's 0.700!
     assert t0_doc["prior_t0"]["public_lb_candidate_id"] == "cand-nonwin"
     assert t0_doc["prior_t0"]["public_lb_submission_id"] == "sub-nonwin-01"

@@ -53,6 +53,21 @@ _SLUG_ALIASES: Dict[str, str] = {
     "memecoins": "memecoins-pump-or-dump",
     "rogii2": "rogii-2-wellbore-curve-tracing",
     "rogii-wellbore": "rogii-2-wellbore-curve-tracing",
+    "ntl": "name-that-llm",
+}
+
+_SHORT_SLUG_BY_CANONICAL: Dict[str, str] = {
+    "name-that-llm": "ntl",
+    "google-verifiable-quantum-circuit-compilation": "quantum",
+    "enveda-CASMI26-molecule-id-mass-spectra": "enveda",
+    "rogii-2-wellbore-curve-tracing": "rogii2",
+    "gemma-4-developer-agent": "gemma4",
+    "climx-main-track": "climx",
+    "low-cost-motor-imagery-decoding-for-rehab-cross-subject": "eeg-mi",
+    "neurips-2026-smart-buildings": "smart-buildings",
+    "squares-in-squares": "squares",
+    "the-3lc-low-light-detection-challenge": "3lc",
+    "memecoins-pump-or-dump": "memecoins",
 }
 
 _NON_KAGGLE_SLUGS = {"unknown", "archive", "phase1", "phase2", "rsi"}
@@ -259,23 +274,278 @@ def canonical_comp_slug(slug: str) -> str:
     return _SLUG_ALIASES.get(raw.lower(), raw)
 
 
+def short_comp_slug(slug: str, *, line: str = "kaggle") -> str:
+    """Return canonical short slug for run naming and cross-component matching."""
+    raw = (slug or "").strip()
+    if not raw:
+        return "darvin" if line == "darvin" else "kaggle"
+    if line == "kaggle":
+        canon = canonical_comp_slug(raw)
+        if canon in _SHORT_SLUG_BY_CANONICAL:
+            return _SHORT_SLUG_BY_CANONICAL[canon]
+        low = raw.lower()
+        for alias, target in _SLUG_ALIASES.items():
+            if alias in low and target in _SHORT_SLUG_BY_CANONICAL:
+                return _SHORT_SLUG_BY_CANONICAL[target]
+        return re.sub(r"[^a-z0-9]+", "-", low).strip("-")[:24] or "kaggle"
+    return re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:24] or "darvin"
+
+
+def competition_alias_tokens(competition: str) -> List[str]:
+    """Unified alias token set shared across benchmarks, launcher registry, and preflight."""
+    low = (competition or "").strip().lower()
+    if not low:
+        return []
+    tokens: List[str] = [low]
+    canon = canonical_comp_slug(low)
+    if canon.lower() != low:
+        tokens.append(canon.lower())
+    short = _SHORT_SLUG_BY_CANONICAL.get(canon)
+    if short:
+        tokens.append(short.lower())
+    for alias, target in _SLUG_ALIASES.items():
+        if target.lower() == canon.lower() or alias == low or target.lower() in low:
+            tokens.append(alias.lower())
+            tokens.append(target.lower())
+    if "enveda" in low or "casmi" in low:
+        tokens.extend(["enveda", "casmi"])
+    if "rogii" in low or "wellbore" in low:
+        tokens.extend(["rogii2", "rogii-2-wellbore-curve-tracing"])
+    if "word_329" in low or "word329" in low:
+        tokens.extend(["word_329", "word329", "word-329"])
+    elif "word" in low:
+        tokens.extend(["word_delivery", "word-delivery", "word-docx-dev", "word-dr"])
+    if "ppt" in low or "322" in low:
+        tokens.extend(["ppt322", "ppt-322"])
+    return list(dict.fromkeys(t for t in tokens if t))
+
+
+def _is_kaggle_gen2_run(gr: Dict[str, Any]) -> bool:
+    from board.gen2 import classify_gen2_line
+
+    line = str(gr.get("line") or "").strip().lower()
+    if line:
+        return line == "kaggle"
+    rid = str(gr.get("run_id") or gr.get("name") or "")
+    task = str(gr.get("task") or "")
+    comp = str(gr.get("competition") or "")
+    raw_dir = gr.get("run_dir")
+    inferred = classify_gen2_line(
+        rid,
+        task=task or None,
+        competition=comp or None,
+        run_dir=Path(raw_dir) if isinstance(raw_dir, str) and raw_dir else None,
+    )
+    return inferred == "kaggle"
+
+
+def cross_gen_run_rank(*activity_epochs: Any, is_gen2: bool) -> Tuple[float, int]:
+    """Single authoritative cross-gen dedup rank: fresher activity wins, Gen 2 wins ties."""
+    epoch = 0.0
+    for candidate in activity_epochs:
+        parsed = _parse_float(candidate)
+        if parsed:
+            epoch = float(parsed)
+            break
+    return (epoch, 1 if is_gen2 else 0)
+
+
+def aggregate_kaggle_competition_activity(
+    all_runs: Sequence[Dict[str, Any]],
+    gen2_runs: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Unified Kaggle competition-level activity aggregation across Gen 1 + Gen 2.
+
+    Deduplicates strictly by `(canonical_comp_slug, run_id)`. For duplicate `(slug, run_id)`,
+    keeps the fresher authoritative record (Gen 2 wins ties over Gen 1). Excludes Darvin,
+    research, and non-Kaggle lines. Never counts `crashed` as running.
+    """
+    dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    anon_seq = 0
+
+    def _consider(
+        slug: str,
+        rid: str,
+        *,
+        is_gen2: bool,
+        eff_status: str,
+        activity_epoch: float,
+        is_mlebench: bool,
+        raw_record: Dict[str, Any],
+    ) -> None:
+        key = (slug, rid)
+        # Running status strictly excludes crashed
+        is_running = (eff_status == "running") if is_gen2 else (eff_status in ("running", "closeout"))
+        is_crashed = eff_status == "crashed"
+        rank = cross_gen_run_rank(activity_epoch, is_gen2=is_gen2)
+        existing = dedup.get(key)
+        if existing is None or rank >= existing["_rank"]:
+            dedup[key] = {
+                "slug": slug,
+                "run_id": rid,
+                "is_gen2": is_gen2,
+                "effective_status": eff_status,
+                "is_running": is_running,
+                "is_crashed": is_crashed,
+                "activity_epoch": float(activity_epoch),
+                "is_mlebench": is_mlebench,
+                "record": raw_record,
+                "_rank": rank,
+            }
+
+    for r in all_runs or ():
+        if not isinstance(r, dict):
+            continue
+        if r.get("is_mlebench"):
+            continue
+        slug = canonical_comp_slug(str(r.get("competition") or ""))
+        if not slug or slug.lower() in _NON_KAGGLE_SLUGS:
+            continue
+        rid = str(r.get("run_id") or r.get("name") or "").strip()
+        if not rid:
+            anon_seq += 1
+            rid = f"__gen1_anon_{anon_seq}"
+        ep = _parse_float(r.get("last_activity_epoch")) or _parse_float(r.get("started_epoch")) or 0.0
+        eff = str(r.get("effective_status") or "").strip().lower()
+        _consider(slug, rid, is_gen2=False, eff_status=eff, activity_epoch=ep, is_mlebench=False, raw_record=r)
+
+    for gr in gen2_runs or ():
+        if not isinstance(gr, dict) or not _is_kaggle_gen2_run(gr):
+            continue
+        slug = canonical_comp_slug(str(gr.get("competition") or ""))
+        if not slug or slug.lower() in _NON_KAGGLE_SLUGS:
+            continue
+        rid = str(gr.get("run_id") or gr.get("name") or "").strip()
+        if not rid:
+            anon_seq += 1
+            rid = f"__gen2_anon_{anon_seq}"
+        ep = _parse_float(gr.get("updated_at")) or 0.0
+        eff = str(gr.get("effective_status") or "").strip().lower()
+        _consider(slug, rid, is_gen2=True, eff_status=eff, activity_epoch=ep, is_mlebench=False, raw_record=gr)
+
+    by_slug: Dict[str, Dict[str, Any]] = {}
+    for entry in dedup.values():
+        slug = entry["slug"]
+        agg = by_slug.setdefault(
+            slug,
+            {
+                "total_runs": 0,
+                "running_count": 0,
+                "crashed_count": 0,
+                "active_count": 0,
+                "non_mlebench_active": 0,
+                "latest_activity_epoch": None,
+                "latest_run": None,
+                "_latest_key": (-1, -1.0),
+            },
+        )
+        agg["total_runs"] += 1
+        if entry["is_running"]:
+            agg["running_count"] += 1
+            agg["active_count"] += 1
+            if not entry["is_mlebench"]:
+                agg["non_mlebench_active"] += 1
+        if entry["is_crashed"]:
+            agg["crashed_count"] += 1
+        ep = entry["activity_epoch"]
+        if ep > 0 and (agg["latest_activity_epoch"] is None or ep > agg["latest_activity_epoch"]):
+            agg["latest_activity_epoch"] = ep
+        cand_key = (1 if entry["is_running"] else 0, ep)
+        if cand_key > agg["_latest_key"]:
+            agg["_latest_key"] = cand_key
+            rec = entry["record"]
+            if entry["is_gen2"]:
+                dc = rec.get("dev_champion") if isinstance(rec.get("dev_champion"), dict) else {}
+                plb = rec.get("public_lb_verified") if isinstance(rec.get("public_lb_verified"), dict) else {}
+                agg["latest_run"] = {
+                    "run_id": rec.get("run_id"),
+                    "name": rec.get("name"),
+                    "effective_status": rec.get("effective_status"),
+                    "best_local_score": dc.get("dev_score"),
+                    "best_public_score": plb.get("score"),
+                    "last_activity_epoch": ep or None,
+                    "is_gen2": True,
+                }
+            else:
+                agg["latest_run"] = {
+                    "run_id": rec.get("run_id"),
+                    "name": rec.get("name"),
+                    "effective_status": rec.get("effective_status"),
+                    "best_local_score": rec.get("best_local_score"),
+                    "best_public_score": rec.get("best_public_score"),
+                    "last_activity_epoch": rec.get("last_activity_epoch"),
+                    "is_gen2": False,
+                }
+
+    for agg in by_slug.values():
+        agg.pop("_latest_key", None)
+    return by_slug
+
+
+def compute_unified_running_summary(
+    all_runs: Sequence[Dict[str, Any]],
+    gen2_runs: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    kaggle_activity: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, int]:
+    """Compute overview running totals sharing the exact Kaggle cross-gen dedup plus independent non-Kaggle lines.
+
+    NEW-P1-9: prevents double-counting when the same `(canonical_comp_slug, run_id)` appears in both
+    Gen 1 and Kaggle Gen 2 (or stale Gen 1 `running` vs fresher Gen 2 `crashed`), while appending
+    Darvin / research / MLE-bench / non-Kaggle running runs without dropping or duplicating them.
+    """
+    k_act = kaggle_activity if kaggle_activity is not None else aggregate_kaggle_competition_activity(all_runs, gen2_runs)
+    kaggle_running = sum(int(v.get("running_count") or 0) for v in k_act.values())
+
+    non_kaggle_dedup: Dict[Tuple[str, str], Tuple[float, int, bool]] = {}
+    anon_seq = 0
+
+    def _record_nk(line: str, raw_rid: Any, anon_prefix: str, ep: float, gen_rank: int, is_run: bool) -> None:
+        nonlocal anon_seq
+        rid = str(raw_rid or "").strip()
+        if not rid:
+            anon_seq += 1
+            rid = f"{anon_prefix}_{anon_seq}"
+        key = (line, rid)
+        prev = non_kaggle_dedup.get(key)
+        rank = cross_gen_run_rank(ep, is_gen2=(gen_rank == 1))
+        if prev is None or rank >= (prev[0], prev[1]):
+            non_kaggle_dedup[key] = (rank[0], rank[1], is_run)
+
+    for gr in gen2_runs or ():
+        if not isinstance(gr, dict) or _is_kaggle_gen2_run(gr):
+            continue
+        line = str(gr.get("line") or "non_kaggle").strip().lower() or "non_kaggle"
+        ep = _parse_float(gr.get("updated_at")) or 0.0
+        eff = str(gr.get("effective_status") or "").strip().lower()
+        _record_nk(line, gr.get("run_id") or gr.get("name"), "__nk_g2", ep, 1, eff == "running")
+
+    for r in all_runs or ():
+        if not isinstance(r, dict):
+            continue
+        is_mle = bool(r.get("is_mlebench"))
+        slug = canonical_comp_slug(str(r.get("competition") or ""))
+        if not is_mle and slug and slug.lower() not in _NON_KAGGLE_SLUGS:
+            # Already handled by aggregate_kaggle_competition_activity above.
+            continue
+        line = "mlebench" if is_mle else (slug.lower() if slug else "non_kaggle")
+        ep = _parse_float(r.get("last_activity_epoch")) or _parse_float(r.get("started_epoch")) or 0.0
+        eff = str(r.get("effective_status") or "").strip().lower()
+        _record_nk(line, r.get("run_id") or r.get("name"), "__nk_g1", ep, 0, eff in ("running", "closeout"))
+
+    non_kaggle_running = sum(1 for _, _, is_run in non_kaggle_dedup.values() if is_run)
+    return {
+        "kaggle_running_count": kaggle_running,
+        "non_kaggle_running_count": non_kaggle_running,
+        "total_running_count": kaggle_running + non_kaggle_running,
+    }
+
+
+from board.io_utils import finite_float as _parse_float
+
+
 def _is_finite_num(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
-
-
-def _parse_float(val: Any) -> Optional[float]:
-    if _is_finite_num(val):
-        return float(val)
-    if isinstance(val, str):
-        s = val.strip()
-        if not s or s.lower() in {"none", "nan", "null", "inf", "-inf"}:
-            return None
-        try:
-            fv = float(s)
-            return fv if math.isfinite(fv) else None
-        except ValueError:
-            return None
-    return None
 
 
 def compute_medal_ranks(
@@ -915,11 +1185,22 @@ def _scan_owned(roots, gen2_state_dir, harvest_jobs_path):
             for item in jobs.values():
                 if isinstance(item, dict):
                     ledger(item, item.get("competition"))
+                    if item.get("outbox_dir") and item.get("bridge_item_id"):
+                        b_item = document(Path(str(item["outbox_dir"])) / "items" / f"{item['bridge_item_id']}.json")
+                        if b_item:
+                            add(
+                                b_item.get("competition") or item.get("competition"),
+                                b_item.get("owner") or b_item.get("account") or item.get("kaggle_owner"),
+                                b_item.get("ref") or b_item.get("submission_ref"),
+                            )
 
     if gen2_state_dir:
         for path in Path(gen2_state_dir).glob("*/kaggle-outbox/items/*.json"):
             item = document(path)
-            add(item.get("competition"), item.get("account"), item.get("ref") or item.get("submission_ref"))
+            ref = item.get("ref") or item.get("submission_ref")
+            add(item.get("competition"), item.get("owner") or item.get("account"), ref)
+            if item.get("owner") and item.get("account") and str(item["owner"]).lower() != str(item["account"]).lower():
+                add(item.get("competition"), item.get("account"), ref)
         for path in Path(gen2_state_dir).glob("*/host/PUBLIC_LB.json"):
             judge = document(path.parents[1]/"JUDGE.json").get("kaggle")
             if not isinstance(judge, dict):
@@ -3035,6 +3316,7 @@ class BenchmarkStore:
         active_statuses: set[str],
         harvest_jobs: Optional[List[Dict[str, Any]]] = None,
         gen2_runs: Optional[List[Dict[str, Any]]] = None,
+        kaggle_activity: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
         """Return (benchmarks_by_slug, ordered_standings, sync_status) without blocking."""
         now = self._clock()
@@ -3138,42 +3420,59 @@ class BenchmarkStore:
                 }
 
         proofs = {slug:platform_records(lb) for slug,lb in live_lb.items()}
-        rsi_agg: Dict[str, Dict[str, Any]] = {}
+        activity_by_slug = (
+            kaggle_activity
+            if kaggle_activity is not None
+            else aggregate_kaggle_competition_activity(all_runs, gen2_runs)
+        )
+
+        def _new_rsi_agg(act: Optional[Dict[str, Any]] = None, r: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            return {
+                "active_count": act["active_count"] if act else 0,
+                "running_count": act["running_count"] if act else 0,
+                "crashed_count": act["crashed_count"] if act else 0,
+                "non_mlebench_active": act["non_mlebench_active"] if act else 0,
+                "total_runs": act["total_runs"] if act else 0,
+                "latest_activity_epoch": act["latest_activity_epoch"] if act else None,
+                "mode": (str(r.get("metric_mode") or "").lower() or None) if r else None,
+                "metric_name": (str(r.get("metric_name") or "") or None) if r else None,
+                "live_public_best": None,
+                "live_public_account": None,
+                "active_local_best": None,
+                "active_local_delta": None,
+                "active_local_metric": None,
+                "active_local_mode": None,
+                "mid_daily_limit": None,
+                "mid_used_today": None,
+                "mid_checked_epoch": None,
+                "mid_submissions_disabled": None,
+                "active_mid": None,
+            }
+
+        rsi_agg: Dict[str, Dict[str, Any]] = {slug: _new_rsi_agg(act=act) for slug, act in activity_by_slug.items()}
         for r in all_runs:
             slug = canonical_comp_slug(str(r.get("competition") or ""))
             if not slug:
                 continue
-            agg = rsi_agg.setdefault(
-                slug,
-                {
-                    "active_count": 0,
-                    "non_mlebench_active": 0,
-                    "total_runs": 0,
-                    "mode": str(r.get("metric_mode") or "").lower() or None,
-                    "metric_name": str(r.get("metric_name") or "") or None,
-                    "live_public_best": None,
-                    "live_public_account": None,
-                    "active_local_best": None,
-                    "active_local_delta": None,
-                    "active_local_metric": None,
-                    "active_local_mode": None,
-                    "mid_daily_limit": None,
-                    "mid_used_today": None,
-                    "mid_checked_epoch": None,
-                    "mid_submissions_disabled": None,
-                    "active_mid": None,
-                },
-            )
-            agg["total_runs"] += 1
-            is_act = r.get("effective_status") in active_statuses
+            agg = rsi_agg.get(slug)
+            if agg is None:
+                agg = _new_rsi_agg(r=r)
+                rsi_agg[slug] = agg
+            if r.get("is_mlebench"):
+                agg["total_runs"] += 1
+                is_act_mle = r.get("effective_status") in active_statuses
+                if is_act_mle:
+                    agg["active_count"] += 1
+            is_act = r.get("effective_status") in ("running", "closeout")
             if is_act:
-                agg["active_count"] += 1
-                if not r.get("is_mlebench"):
-                    agg["non_mlebench_active"] += 1
                 if r.get("metric_mode"):
                     agg["mode"] = str(r["metric_mode"]).lower()
                 if r.get("metric_name"):
                     agg["metric_name"] = str(r["metric_name"])
+            elif agg["mode"] is None and r.get("metric_mode"):
+                agg["mode"] = str(r["metric_mode"]).lower()
+            if agg["metric_name"] is None and r.get("metric_name"):
+                agg["metric_name"] = str(r["metric_name"])
 
             r_daily = r.get("daily_limit")
             r_chk = _parse_float(r.get("mid_quota_checked_epoch")) or _parse_float(r.get("last_activity_epoch")) or 0.0
@@ -3602,7 +3901,10 @@ class BenchmarkStore:
                 "track_status": track_status,
                 "direction": direction,
                 "active_count": ra.get("active_count", 0),
+                "running_count": ra.get("running_count", ra.get("active_count", 0)),
+                "crashed_count": ra.get("crashed_count", 0),
                 "total_runs": ra.get("total_runs", 0),
+                "latest_activity_epoch": ra.get("latest_activity_epoch"),
                 "my_public": my_public,
                 "primary_public": primary_public,
                 "my_public_source": my_public_source,
@@ -3709,15 +4011,16 @@ class BenchmarkStore:
         all_runs: List[Dict[str, Any]],
         now: Optional[float] = None,
         competition_memory_dir: Optional[Path] = None,
+        gen2_runs: Optional[List[Dict[str, Any]]] = None,
+        kaggle_activity: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """Build curated competition cohorts reusing live benchmark/run telemetry without altering `standings` groups."""
         now_ts = self._clock() if now is None else float(now)
-
-        runs_by_slug: Dict[str, List[Dict[str, Any]]] = {}
-        for r in all_runs:
-            c = canonical_comp_slug(str(r.get("competition") or ""))
-            if c:
-                runs_by_slug.setdefault(c, []).append(r)
+        activity_by_slug = (
+            kaggle_activity
+            if kaggle_activity is not None
+            else aggregate_kaggle_competition_activity(all_runs, gen2_runs)
+        )
 
         def _days_left(deadline_str: Optional[str]) -> Optional[float]:
             ep = _parse_deadline_epoch(deadline_str)
@@ -3757,28 +4060,28 @@ class BenchmarkStore:
                 slug = str(spec["competition"])
                 awards_points = bool(spec["awards_points"])
                 tier = "medal" if awards_points else "special_non_medal"
-                comp_runs = runs_by_slug.get(slug, [])
-                latest_run_obj: Optional[Dict[str, Any]] = None
-                if comp_runs:
-                    newest = max(
-                        comp_runs,
-                        key=lambda r: (
-                            1 if r.get("effective_status") in {"running", "closeout", "crashed"} else 0,
-                            float(r.get("last_activity_epoch") or r.get("started_epoch") or 0.0),
-                        ),
-                    )
-                    latest_run_obj = {
-                        "run_id": newest.get("run_id"),
-                        "name": newest.get("name"),
-                        "effective_status": newest.get("effective_status"),
-                        "best_local_score": newest.get("best_local_score"),
-                        "best_public_score": newest.get("best_public_score"),
-                        "last_activity_epoch": newest.get("last_activity_epoch"),
-                    }
+                act = activity_by_slug.get(slug) or {}
+                latest_run_obj: Optional[Dict[str, Any]] = act.get("latest_run")
 
                 existing = benchmarks.get(slug)
                 if isinstance(existing, dict) and existing.get("competition") == slug:
                     item = dict(existing)
+                    if act:
+                        item["total_runs"] = max(int(item.get("total_runs") or 0), int(act.get("total_runs") or 0))
+                        item["running_count"] = max(int(item.get("running_count") or 0), int(act.get("running_count") or 0))
+                        item["crashed_count"] = max(int(item.get("crashed_count") or 0), int(act.get("crashed_count") or 0))
+                        item["active_count"] = item["running_count"]
+                        if act.get("latest_activity_epoch") is not None:
+                            prev_ep = item.get("latest_activity_epoch")
+                            item["latest_activity_epoch"] = (
+                                max(float(prev_ep), float(act["latest_activity_epoch"]))
+                                if prev_ep is not None
+                                else act["latest_activity_epoch"]
+                            )
+                    else:
+                        item.setdefault("running_count", int(item.get("active_count") or 0))
+                        item.setdefault("crashed_count", 0)
+                        item.setdefault("latest_activity_epoch", None)
                     source_group = str(existing.get("group") or "other")
                 else:
                     eff_dl = spec.get("deadline")
@@ -3798,19 +4101,22 @@ class BenchmarkStore:
                         fallback_checked_epoch=None,
                         active_mid=None,
                     )
-                    active_cnt = sum(
-                        1 for r in comp_runs if r.get("effective_status") in {"running", "closeout", "crashed"}
-                    )
+                    running_cnt = int(act.get("running_count") or 0)
+                    crashed_cnt = int(act.get("crashed_count") or 0)
+                    total_cnt = int(act.get("total_runs") or 0)
                     item = {
                         "competition": slug,
                         "title": spec["title"],
                         "group": "curated_only",
                         "has_numeric_lb": bool(spec.get("has_numeric_lb_default", True)),
                         "ended": is_ended,
-                        "track_status": "在跑" if active_cnt > 0 else ("已截榜" if is_ended else "待侦察 / 未参赛"),
+                        "track_status": "在跑" if running_cnt > 0 else ("已截榜" if is_ended else "待侦察 / 未参赛"),
                         "direction": spec.get("direction") or "max",
-                        "active_count": active_cnt,
-                        "total_runs": len(comp_runs),
+                        "active_count": running_cnt,
+                        "running_count": running_cnt,
+                        "crashed_count": crashed_cnt,
+                        "total_runs": total_cnt,
+                        "latest_activity_epoch": act.get("latest_activity_epoch"),
                         "my_public": None,
                         "primary_public": None,
                         "my_public_source": None,

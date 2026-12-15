@@ -1349,6 +1349,27 @@ def _parse_falsified_markdown(
     return falsified_out, unverified_out
 
 
+def _build_scored_dev_score_claim(
+    run_id: str,
+    cand_ref: str,
+    eval_rows_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Build a canonical direct `dev_score` metric_claim when `cand_ref` is a verified finite scored eval."""
+    erow = eval_rows_by_id.get(cand_ref)
+    if not (erow and erow.get("eval_id_verified") and erow.get("state") == "scored" and erow.get("score_finite")):
+        return None
+    return {
+        "claim_id": f"tm-{_short_hash(f'{run_id}:{cand_ref}:dev_score')}",
+        "ev_ref": f"ev:eval/{cand_ref}",
+        "field_path": "dev_score",
+        "claimed_value": float(erow["dev_score"]),
+        "claim_kind": "metric_value",
+        "formula_spec": "direct",
+        "entity_id": cand_ref,
+        "ruler_id": erow.get("ruler_id"),
+    }
+
+
 class DeterministicNoteSynthesizer(SynthesizerBackend):
     """Mode 1: Zero-LLM, millisecond-level deterministic objective technical memory extractor."""
 
@@ -1452,20 +1473,9 @@ class DeterministicNoteSynthesizer(SynthesizerBackend):
 
                 metric_claims: list[dict[str, Any]] = []
                 if cand_ref and cand_ref in inputs.eval_rows_by_id:
-                    erow = inputs.eval_rows_by_id[cand_ref]
-                    if erow.get("eval_id_verified") and erow.get("state") == "scored" and erow.get("score_finite"):
-                        metric_claims.append(
-                            {
-                                "claim_id": f"tm-{_short_hash(f'{inputs.run_id}:{cand_ref}:dev_score')}",
-                                "ev_ref": f"ev:eval/{cand_ref}",
-                                "field_path": "dev_score",
-                                "claimed_value": float(erow["dev_score"]),
-                                "claim_kind": "metric_value",
-                                "formula_spec": "direct",
-                                "entity_id": cand_ref,
-                                "ruler_id": erow.get("ruler_id"),
-                            }
-                        )
+                    auto_claim = _build_scored_dev_score_claim(inputs.run_id, cand_ref, inputs.eval_rows_by_id)
+                    if auto_claim is not None:
+                        metric_claims.append(auto_claim)
                     used_cands.add(cand_ref)
 
                 dedup_key = f"{cand_ref or 'notes'}|{summary.lower()[:80]}"
@@ -2130,6 +2140,27 @@ class LLMNoteSynthesizer(SynthesizerBackend):
                 return f"diffs_redacted/{mdiff.safe_filename}"
             return "none"
 
+        def _normalize_ev_ref(evr_raw: Any) -> str:
+            evr = evr_raw.strip() if isinstance(evr_raw, str) and evr_raw.strip() else ""
+            if evr.startswith("ev:eval/"):
+                resolved_ev = _resolve_cand(evr[len("ev:eval/") :])
+                if resolved_ev != "notes_only":
+                    return f"ev:eval/{resolved_ev}"
+                return evr
+            if not evr:
+                return ""
+            m_canon_ln = _NOTE_LINE_EV_RE.fullmatch(evr)
+            if m_canon_ln:
+                return f"ev:{m_canon_ln.group(1)}/l{int(m_canon_ln.group(2))}"
+            if not _SAFE_EV_REF_RE.fullmatch(evr):
+                m_ln = re.search(r"(?i)(falsified|notes)[^0-9]*?(\d+)", evr)
+                if m_ln:
+                    return f"ev:{m_ln.group(1).lower()}/l{int(m_ln.group(2))}"
+                matched_eid = _match_eval_id_in_text(evr, inputs.eval_rows_by_id)
+                if matched_eid:
+                    return f"ev:eval/{matched_eid}"
+            return evr
+
         norm_mechs: list[dict[str, Any]] = []
         for idx, item in enumerate(raw_mechs):
             if not isinstance(item, dict):
@@ -2161,21 +2192,10 @@ class LLMNoteSynthesizer(SynthesizerBackend):
                     repro = "Inspect readonly_notes_bundle/NOTES_REDACTED.md."
             raw_claims = item.get("metric_claims")
             claims: list[dict[str, Any]] = list(raw_claims) if isinstance(raw_claims, list) else []
-            if not claims and cand_ref in inputs.eval_rows_by_id:
-                erow = inputs.eval_rows_by_id[cand_ref]
-                if erow.get("eval_id_verified") and erow.get("state") == "scored" and erow.get("score_finite"):
-                    claims.append(
-                        {
-                            "claim_id": f"tm-{_short_hash(f'{inputs.run_id}:{cand_ref}:dev_score')}",
-                            "ev_ref": f"ev:eval/{cand_ref}",
-                            "field_path": "dev_score",
-                            "claimed_value": float(erow["dev_score"]),
-                            "claim_kind": "metric_value",
-                            "formula_spec": "direct",
-                            "entity_id": cand_ref,
-                            "ruler_id": erow.get("ruler_id"),
-                        }
-                    )
+            if not claims:
+                auto_claim = _build_scored_dev_score_claim(inputs.run_id, cand_ref, inputs.eval_rows_by_id)
+                if auto_claim is not None:
+                    claims.append(auto_claim)
             eid_str = item.get("entry_id")
             if not isinstance(eid_str, str) or not eid_str.strip():
                 eid_str = f"mc-{_short_hash(f'{inputs.run_id}:{anchor}:{cand_ref}:{summary}:{idx}')}"
@@ -2205,24 +2225,7 @@ class LLMNoteSynthesizer(SynthesizerBackend):
             reo = item.get("reopen_condition")
             if not isinstance(reo, str) or not reo.strip():
                 reo = "Reopen only if underlying mechanism or evaluation surface changes."
-            evr_raw = item.get("evidence_ref")
-            evr = evr_raw.strip() if isinstance(evr_raw, str) and evr_raw.strip() else ""
-            if evr.startswith("ev:eval/"):
-                resolved_ev = _resolve_cand(evr[len("ev:eval/") :])
-                if resolved_ev != "notes_only":
-                    evr = f"ev:eval/{resolved_ev}"
-            elif evr:
-                m_canon_ln = _NOTE_LINE_EV_RE.fullmatch(evr)
-                if m_canon_ln:
-                    evr = f"ev:{m_canon_ln.group(1)}/l{int(m_canon_ln.group(2))}"
-                elif not _SAFE_EV_REF_RE.fullmatch(evr):
-                    m_ln = re.search(r"(?i)(falsified|notes)[^0-9]*?(\d+)", evr)
-                    if m_ln:
-                        evr = f"ev:{m_ln.group(1).lower()}/l{int(m_ln.group(2))}"
-                    else:
-                        matched_eid = _match_eval_id_in_text(evr, inputs.eval_rows_by_id)
-                        if matched_eid:
-                            evr = f"ev:eval/{matched_eid}"
+            evr = _normalize_ev_ref(item.get("evidence_ref"))
             did_str = item.get("dead_end_id")
             if not isinstance(did_str, str) or not did_str.strip():
                 did_str = _normalize_dead_end_id(hyp.strip(), rea.strip(), evr)
@@ -2251,24 +2254,7 @@ class LLMNoteSynthesizer(SynthesizerBackend):
             cond = item.get("applicable_conditions")
             if not isinstance(cond, str) or not cond.strip():
                 cond = "Observed under source run evaluation setup."
-            evr_raw = item.get("evidence_ref")
-            evr = evr_raw.strip() if isinstance(evr_raw, str) and evr_raw.strip() else ""
-            if evr.startswith("ev:eval/"):
-                resolved_ev = _resolve_cand(evr[len("ev:eval/") :])
-                if resolved_ev != "notes_only":
-                    evr = f"ev:eval/{resolved_ev}"
-            elif evr:
-                m_canon_ln = _NOTE_LINE_EV_RE.fullmatch(evr)
-                if m_canon_ln:
-                    evr = f"ev:{m_canon_ln.group(1)}/l{int(m_canon_ln.group(2))}"
-                elif not _SAFE_EV_REF_RE.fullmatch(evr):
-                    m_ln = re.search(r"(?i)(falsified|notes)[^0-9]*?(\d+)", evr)
-                    if m_ln:
-                        evr = f"ev:{m_ln.group(1).lower()}/l{int(m_ln.group(2))}"
-                    else:
-                        matched_eid = _match_eval_id_in_text(evr, inputs.eval_rows_by_id)
-                        if matched_eid:
-                            evr = f"ev:eval/{matched_eid}"
+            evr = _normalize_ev_ref(item.get("evidence_ref"))
             hid_str = _normalize_unverified_hypothesis_id(hyp.strip(), cond.strip(), evr)
             norm_uhs.append(
                 {
@@ -2969,22 +2955,37 @@ def synthesize_tech_memory(
         raw_res = det_backend.synthesize(redacted_inputs)
         diagnostics.extend(raw_res.diagnostics)
 
+    def _validate_entries(
+        raw_mechs_in: list[Any],
+        raw_des_in: list[Any],
+        *,
+        raw_unverified_in: list[Any] | None = None,
+        override_protected_labels: frozenset[str] | None = None,
+        include_redacted_texts: bool = True,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "run_id": run_id,
+            "eval_rows_by_id": eval_rows_by_id,
+            "context": context,
+            "proposal_verifier": proposal_verifier,
+            "g5_number_checker": g5_number_checker,
+            "falsified_certs": falsified_certs,
+            "protected_eval_ids": protected_eval_ids,
+            "protected_labels": protected_labels if override_protected_labels is None else override_protected_labels,
+        }
+        if raw_unverified_in is not None:
+            kwargs["raw_unverified"] = raw_unverified_in
+        if include_redacted_texts:
+            kwargs["notes_redacted_text"] = redacted_inputs.notes_redacted_text
+            kwargs["falsified_redacted_text"] = redacted_inputs.falsified_redacted_text
+        return _validate_and_filter_entries(raw_mechs_in, raw_des_in, **kwargs)
+
     # Validate current-run backend entries through all 4 hard gates + Host-Truth Arbitration
     try:
-        validated = _validate_and_filter_entries(
+        validated = _validate_entries(
             raw_res.mechanism_changes,
             raw_res.falsified_dead_ends,
-            raw_unverified=raw_res.unverified_hypotheses,
-            run_id=run_id,
-            eval_rows_by_id=eval_rows_by_id,
-            context=context,
-            proposal_verifier=proposal_verifier,
-            g5_number_checker=g5_number_checker,
-            falsified_certs=falsified_certs,
-            protected_eval_ids=protected_eval_ids,
-            protected_labels=protected_labels,
-            notes_redacted_text=redacted_inputs.notes_redacted_text,
-            falsified_redacted_text=redacted_inputs.falsified_redacted_text,
+            raw_unverified_in=raw_res.unverified_hypotheses,
         )
     except Exception:
         fallback_used = True
@@ -3014,20 +3015,10 @@ def synthesize_tech_memory(
         diagnostics.append(fallback_reason_code)
         prior_rejections = list(validated["rejected_diagnostics"])
         det_res = det_backend.synthesize(redacted_inputs)
-        validated = _validate_and_filter_entries(
+        validated = _validate_entries(
             det_res.mechanism_changes,
             det_res.falsified_dead_ends,
-            raw_unverified=det_res.unverified_hypotheses,
-            run_id=run_id,
-            eval_rows_by_id=eval_rows_by_id,
-            context=context,
-            proposal_verifier=proposal_verifier,
-            g5_number_checker=g5_number_checker,
-            falsified_certs=falsified_certs,
-            protected_eval_ids=protected_eval_ids,
-            protected_labels=protected_labels,
-            notes_redacted_text=redacted_inputs.notes_redacted_text,
-            falsified_redacted_text=redacted_inputs.falsified_redacted_text,
+            raw_unverified_in=det_res.unverified_hypotheses,
         )
         validated["rejected_diagnostics"] = [*prior_rejections, *validated["rejected_diagnostics"]]
 
@@ -3038,36 +3029,20 @@ def synthesize_tech_memory(
         falsified_certs=falsified_certs,
         diffs_by_cand=diffs_by_cand,
     )
-    host_truth_validated = _validate_and_filter_entries(
+    host_truth_validated = _validate_entries(
         [],
         host_seeded_dead_ends,
-        raw_unverified=redacted_inputs.host_unverified_hypotheses,
-        run_id=run_id,
-        eval_rows_by_id=eval_rows_by_id,
-        context=context,
-        proposal_verifier=proposal_verifier,
-        g5_number_checker=g5_number_checker,
-        falsified_certs=falsified_certs,
-        protected_eval_ids=protected_eval_ids,
-        protected_labels=protected_labels,
-        notes_redacted_text=redacted_inputs.notes_redacted_text,
-        falsified_redacted_text=redacted_inputs.falsified_redacted_text,
+        raw_unverified_in=redacted_inputs.host_unverified_hypotheses,
     )
 
     # MF #10: Re-validate EVERY inherited dead end & unverified hypothesis through G2 + G5 + numeric BEFORE deduplicating!
     # General 1: Never apply current-round short labels (`protected_labels`) to carried-forward prior-round dead ends!
-    prior_validated = _validate_and_filter_entries(
+    prior_validated = _validate_entries(
         [],
         redacted_inputs.prior_dead_ends,
-        raw_unverified=redacted_inputs.prior_unverified_hypotheses,
-        run_id=run_id,
-        eval_rows_by_id=eval_rows_by_id,
-        context=context,
-        proposal_verifier=proposal_verifier,
-        g5_number_checker=g5_number_checker,
-        falsified_certs=falsified_certs,
-        protected_eval_ids=protected_eval_ids,
-        protected_labels=frozenset(),
+        raw_unverified_in=redacted_inputs.prior_unverified_hypotheses,
+        override_protected_labels=frozenset(),
+        include_redacted_texts=False,
     )
 
     # Enrich Host-proven dead ends with validated LLM / FALSIFIED.md mechanism context while ALWAYS keeping Host verdict!
@@ -3111,18 +3086,7 @@ def synthesize_tech_memory(
             "provenance_run_id": hde["provenance_run_id"],
             "carried_forward": False,
         }
-        recheck = _validate_and_filter_entries(
-            [],
-            [cand_enriched],
-            run_id=run_id,
-            eval_rows_by_id=eval_rows_by_id,
-            context=context,
-            proposal_verifier=proposal_verifier,
-            g5_number_checker=g5_number_checker,
-            falsified_certs=falsified_certs,
-            protected_eval_ids=protected_eval_ids,
-            protected_labels=protected_labels,
-        )
+        recheck = _validate_entries([], [cand_enriched], include_redacted_texts=False)
         if recheck["falsified_dead_ends"]:
             enriched_host_dead_ends.append(recheck["falsified_dead_ends"][0])
         else:

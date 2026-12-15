@@ -13,11 +13,7 @@ from board.config import BoardConfig
 from board.discovery import discover_disk_runs
 from board.gen1_archive import SCHEMA_VERSION, export_gen1_archive, load_gen1_archive
 from board.gen2 import discover_gen2_run_dirs
-
-
-def _write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+from tests.helpers import write_json as _write_json
 
 
 def _make_gen1_run(root: Path, batch: str = "rsi-demo", name: str = "comp-r1", comp: str = "obscura") -> Path:

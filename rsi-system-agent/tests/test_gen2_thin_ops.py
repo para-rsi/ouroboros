@@ -264,7 +264,8 @@ def test_kaggle_csv_stalled_reconcile_and_platform_confirmation(tmp_path):
     assert read_object(local, 'local seal')['refs'] == ['candidate', 'other']
 
 
-def test_kaggle_type_c_real_staging_and_specific_version(tmp_path, monkeypatch):
+@pytest.mark.parametrize('takeover', [False, True])
+def test_kaggle_type_c_real_staging_and_specific_version(tmp_path, monkeypatch, takeover):
     monkeypatch.setattr('integrations.gen2_ops.control_plane.current_host', lambda: 'gpu16')
     binding = fixture_task(tmp_path, kind='type_c')
     run, identity = setup_delivery(tmp_path, binding)
@@ -278,6 +279,16 @@ def test_kaggle_type_c_real_staging_and_specific_version(tmp_path, monkeypatch):
         bridge.tick()
         phases.append(bridge.submission_status()['items'][0]['phase'])
     assert phases == ['dataset_wait', 'kernel_wait', 'kernel_wait']
+    if takeover:
+        platform.quota = 1
+        write_object(bridge.host / 'FINAL_SELECTION_RECEIPT.json', {'refs': ['candidate'], 'seats': {'candidate': identity}})
+        with pytest.raises(PermissionError, match='round_approval_required'):
+            bridge.enqueue('candidate', 'final', identity)
+        bridge = KaggleBridge(run, binding, platform, allow_test_account_final=True)
+        bridge.enqueue('candidate', 'final', identity)
+        assert [r['action'] for r in bridge.submission_status()['items']] == ['final']
+        assert sum(op == 'create_dataset' for op, _ in platform.calls) == 1
+        assert sum(op == 'push_kernel' for op, _ in platform.calls) == 1
     platform.version_ready = True
     bridge.tick()
     assert bridge.submission_status()['items'][0]['phase'] == 'submit'

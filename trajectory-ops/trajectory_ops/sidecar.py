@@ -958,6 +958,31 @@ def discover_runs(
                     }
                 )
 
+    def _make_empty_discovery_record(
+        rid: str,
+        state_dir: Path,
+        *,
+        lane: str,
+        status: str,
+        skip_reason: str,
+    ) -> RunDiscoveryRecord:
+        return RunDiscoveryRecord(
+            run_id=rid,
+            state_dir=state_dir,
+            run_path=None,
+            host=None,
+            lane=lane,
+            scratch=None,
+            phase=None,
+            box_stopped=None,
+            writer_exited_at=None,
+            container_name=None,
+            container_id=None,
+            status=status,
+            exit_proof=None,
+            skip_reason=skip_reason,
+        )
+
     records: list[RunDiscoveryRecord] = []
     for entry in raw_entries:
         rid = entry["run_id"]
@@ -973,20 +998,11 @@ def discover_runs(
             validate_lane(lane)
         except ValueError as exc:
             records.append(
-                RunDiscoveryRecord(
-                    run_id=rid,
-                    state_dir=state_dir,
-                    run_path=None,
-                    host=None,
+                _make_empty_discovery_record(
+                    rid,
+                    state_dir,
                     lane="live",
-                    scratch=None,
-                    phase=None,
-                    box_stopped=None,
-                    writer_exited_at=None,
-                    container_name=None,
-                    container_id=None,
                     status="pending_verification",
-                    exit_proof=None,
                     skip_reason=f"invalid_run_id_or_lane:{exc}",
                 )
             )
@@ -994,20 +1010,11 @@ def discover_runs(
 
         if entry.get("early_protected"):
             records.append(
-                RunDiscoveryRecord(
-                    run_id=rid,
-                    state_dir=state_dir,
-                    run_path=None,
-                    host=None,
+                _make_empty_discovery_record(
+                    rid,
+                    state_dir,
                     lane=infer_lane(rid, None, None),
-                    scratch=None,
-                    phase=None,
-                    box_stopped=None,
-                    writer_exited_at=None,
-                    container_name=None,
-                    container_id=None,
                     status="skipped_active",
-                    exit_proof=None,
                     skip_reason="explicitly_protected_active_run",
                 )
             )
@@ -1015,20 +1022,11 @@ def discover_runs(
 
         if run_doc is None:
             records.append(
-                RunDiscoveryRecord(
-                    run_id=rid,
-                    state_dir=state_dir,
-                    run_path=None,
-                    host=None,
+                _make_empty_discovery_record(
+                    rid,
+                    state_dir,
                     lane=lane,
-                    scratch=None,
-                    phase=None,
-                    box_stopped=None,
-                    writer_exited_at=None,
-                    container_name=None,
-                    container_id=None,
                     status="pending_verification",
-                    exit_proof=None,
                     skip_reason="missing_or_invalid_run_json",
                 )
             )
@@ -1447,6 +1445,37 @@ def _lake_root_for_lane(
     return live_lake_root
 
 
+def _check_and_build_skipped_already_archived(
+    job_id: str,
+    final_job_dir: Path,
+    source_job: SourceJobSpec,
+) -> dict[str, Any] | None:
+    """Verify an existing published job dir under lock and build the idempotent skip receipt."""
+    if not final_job_dir.exists():
+        return None
+    existing = _check_existing_archived_job(final_job_dir, source_job)
+    if existing is None:
+        return None
+    pl = existing.get("parent_link") if isinstance(existing.get("parent_link"), dict) else {}
+    mpd = bool(pl.get("missing_parent_done", False))
+    ctp = pl.get("child_terminal_proof") if isinstance(pl.get("child_terminal_proof"), dict) else {}
+    bound_ok = ctp.get("job_id_bound")
+    if bound_ok is None:
+        bound_ok = bool(existing.get("meta_valid"))
+    corrob = bool(mpd and pl.get("child_terminal_corroborated") is True and bound_ok)
+    return {
+        "job_id": job_id,
+        "action": "skipped_already_archived",
+        "tier": existing.get("tier"),
+        "sha_all_matched": True,
+        "total_bytes": existing.get("total_bytes", 0),
+        "core_bytes": existing.get("core_bytes", 0),
+        "receipt_path": str(final_job_dir / RESERVED_ARCHIVE_FILENAME),
+        "missing_parent_done": mpd,
+        "corroborated_terminal": corrob,
+    }
+
+
 def archive_single_job(
     *,
     run_rec: RunDiscoveryRecord,
@@ -1486,27 +1515,9 @@ def archive_single_job(
 
     # Fast-path idempotent check under lock before transferring bytes
     with file_lock(lock_path, confined_root=lake_root):
-        if final_job_dir.exists():
-            existing = _check_existing_archived_job(final_job_dir, source_job)
-            if existing is not None:
-                pl = existing.get("parent_link") if isinstance(existing.get("parent_link"), dict) else {}
-                mpd = bool(pl.get("missing_parent_done", False))
-                ctp = pl.get("child_terminal_proof") if isinstance(pl.get("child_terminal_proof"), dict) else {}
-                bound_ok = ctp.get("job_id_bound")
-                if bound_ok is None:
-                    bound_ok = bool(existing.get("meta_valid"))
-                corrob = bool(mpd and pl.get("child_terminal_corroborated") is True and bound_ok)
-                return {
-                    "job_id": job_id,
-                    "action": "skipped_already_archived",
-                    "tier": existing.get("tier"),
-                    "sha_all_matched": True,
-                    "total_bytes": existing.get("total_bytes", 0),
-                    "core_bytes": existing.get("core_bytes", 0),
-                    "receipt_path": str(final_job_dir / RESERVED_ARCHIVE_FILENAME),
-                    "missing_parent_done": mpd,
-                    "corroborated_terminal": corrob,
-                }
+        skipped = _check_and_build_skipped_already_archived(job_id, final_job_dir, source_job)
+        if skipped is not None:
+            return skipped
 
     staging_parent = ensure_private_dir(lake_root / ".staging", confined_root=lake_root)
     staging_dir = staging_parent / f"{run_rec.run_id}__{job_id}__{os.getpid()}_{secrets.token_hex(4)}"
@@ -1675,26 +1686,9 @@ def archive_single_job(
         # Serialized single-rename atomic publication under persistent per-job flock (ZERO .orphan double-rename!)
         with file_lock(lock_path, confined_root=lake_root):
             if final_job_dir.exists():
-                existing = _check_existing_archived_job(final_job_dir, source_job)
-                if existing is not None:
-                    pl = existing.get("parent_link") if isinstance(existing.get("parent_link"), dict) else {}
-                    mpd = bool(pl.get("missing_parent_done", False))
-                    ctp = pl.get("child_terminal_proof") if isinstance(pl.get("child_terminal_proof"), dict) else {}
-                    bound_ok = ctp.get("job_id_bound")
-                    if bound_ok is None:
-                        bound_ok = bool(existing.get("meta_valid"))
-                    corrob = bool(mpd and pl.get("child_terminal_corroborated") is True and bound_ok)
-                    return {
-                        "job_id": job_id,
-                        "action": "skipped_already_archived",
-                        "tier": existing.get("tier"),
-                        "sha_all_matched": True,
-                        "total_bytes": existing.get("total_bytes", 0),
-                        "core_bytes": existing.get("core_bytes", 0),
-                        "receipt_path": str(final_job_dir / RESERVED_ARCHIVE_FILENAME),
-                        "missing_parent_done": mpd,
-                        "corroborated_terminal": corrob,
-                    }
+                skipped = _check_and_build_skipped_already_archived(job_id, final_job_dir, source_job)
+                if skipped is not None:
+                    return skipped
                 # Conflict: NEVER delete or overwrite existing published dir! Write conflict audit and fail-closed.
                 conflict_dir = ensure_private_dir(lake_root / ".conflicts", confined_root=lake_root)
                 conflict_path = conflict_dir / f"{run_rec.run_id}__{job_id}__{int(time.time())}.json"

@@ -15,12 +15,7 @@ from board.cache import BoardStateStore
 from board.config import BoardConfig
 from board.server import create_server
 from board.summaries import SummaryStore
-
-
-def _write_json(path: str, obj: object) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh)
+from tests.helpers import make_isolated_board_config, running_board_server, write_json as _write_json
 
 
 class ServerApiTests(unittest.TestCase):
@@ -86,22 +81,8 @@ class ServerApiTests(unittest.TestCase):
             fh.write("# Demo Deep Research\n\nKey finding: Fourier neural operators.\n")
 
         web_dir = Path(__file__).resolve().parent.parent / "web"
-        cfg = BoardConfig(
-            host="127.0.0.1",
-            port=0,
-            roots=[root],
-            portfolio_dir=None,
-            egguo_registry_path=None,
-            benchmark_cache_path=None,
-            standings_history_path=None,
-            summary_cache_path=None,
-            harvest_jobs_path=None,
-            harvest_staging_dir=Path(root) / "harvest-staging",
-            mlebench_source_dir=None,
-            mlebench_data_dir=None,
-            shared_gpu_sched_path=None,
-            enable_live_kaggle=False,
-            enable_auto_summary=False,
+        cfg = make_isolated_board_config(
+            root,
             operator_token="test-operator-token-api",
             web_dir=web_dir,
         )
@@ -301,22 +282,10 @@ class ServerApiTests(unittest.TestCase):
 
     def test_non_loopback_enforces_operator_token_fail_closed(self) -> None:
         web_dir = Path(__file__).resolve().parent.parent / "web"
-        cfg_pub = BoardConfig(
+        cfg_pub = make_isolated_board_config(
+            self._tmp.name,
             host="0.0.0.0",
-            port=0,
-            roots=[self._tmp.name],
-            portfolio_dir=None,
-            egguo_registry_path=None,
-            benchmark_cache_path=None,
-            standings_history_path=None,
-            summary_cache_path=None,
-            harvest_jobs_path=None,
             harvest_staging_dir=Path(self._tmp.name) / "harvest-staging-pub",
-            mlebench_source_dir=None,
-            mlebench_data_dir=None,
-            shared_gpu_sched_path=None,
-            enable_live_kaggle=False,
-            enable_auto_summary=False,
             operator_token="test-operator-token-api",
             web_dir=web_dir,
         )
@@ -326,12 +295,8 @@ class ServerApiTests(unittest.TestCase):
             cockpit_fetcher=lambda _url, _t: None,
             clock=lambda: 1500.0,
         )
-        srv = create_server(cfg_pub, store=store_pub)
-        port = srv.server_address[1]
-        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-        th.start()
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/launcher/auth", timeout=3.0) as resp:
+        with running_board_server(store_pub, cfg_pub.web_dir, host=cfg_pub.host, poll_interval=0.1) as (_srv, base_url, _opener):
+            with urllib.request.urlopen(f"{base_url}/api/launcher/auth", timeout=3.0) as resp:
                 auth_doc = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(
                 auth_doc,
@@ -339,7 +304,7 @@ class ServerApiTests(unittest.TestCase):
             )
 
             unauth_req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/harvest/submit",
+                f"{base_url}/api/harvest/submit",
                 data=json.dumps({"competition": "climx-main-track", "run_id": "nonexistent"}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -350,7 +315,7 @@ class ServerApiTests(unittest.TestCase):
             self.assertEqual(json.loads(ctx_unauth.exception.read().decode("utf-8"))["error"], "operator_auth_required")
 
             authed_req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/harvest/submit",
+                f"{base_url}/api/harvest/submit",
                 data=json.dumps({"competition": "climx-main-track", "run_id": "nonexistent"}).encode("utf-8"),
                 headers={
                     "Content-Type": "application/json",
@@ -362,10 +327,6 @@ class ServerApiTests(unittest.TestCase):
                 urllib.request.urlopen(authed_req, timeout=3.0)
             self.assertEqual(ctx_ok.exception.code, 404)
             self.assertEqual(json.loads(ctx_ok.exception.read().decode("utf-8"))["error"], "harvest_candidate_not_found")
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            th.join(timeout=2.0)
 
 
 if __name__ == "__main__":

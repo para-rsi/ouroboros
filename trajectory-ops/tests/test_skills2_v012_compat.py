@@ -26,14 +26,10 @@ from typing import Any
 import pytest
 
 from trajectory_ops.common import sha256_file
-from trajectory_ops.note_synthesizer import (
-    SynthesizerBackend,
-    SynthesizerRawResult,
-)
+from trajectory_ops.note_synthesizer import SynthesizerRawResult
 from trajectory_ops.redactor import (
     ChainRedactionContext,
     IndependentByteEntropyScanner,
-    LaneDenyList,
     RuleStructuredScanner,
     redact_batch,
 )
@@ -46,18 +42,9 @@ from trajectory_ops.sidecar import (
 )
 from trajectory_ops.u_local import run_u_local
 
+from tests._helpers import StubSynthesizerBackend as _StubBackend, u_local_payload_dir as _u_payload
 from tests.test_g1_sidecar import FakeWorkerTransport, _make_job, _make_parent_session, _write_json
 from tests.test_u_local_g5_g6 import _build_synthetic_kaggle_run
-
-
-class _StubBackend(SynthesizerBackend):
-    mode_name = "llm"
-
-    def __init__(self, result: SynthesizerRawResult) -> None:
-        self._result = result
-
-    def synthesize(self, inputs: Any) -> SynthesizerRawResult:
-        return self._result
 
 
 def _make_kaggle_run(base_dir: Path, run_id: str) -> tuple[Path, str, str, str]:
@@ -126,8 +113,9 @@ def test_task1_falsified_md_work_fallback_trajectory_priority_and_pre_v012_omiss
     out_pre = tmp_path / "out_pre"
     rep_pre = run_u_local(rid_pre, output_dir=out_pre, state_root=sr_pre, tech_memory_mode="deterministic")
     assert rep_pre["status"] == "ok"
-    assert not (out_pre / "readonly_notes_bundle/FALSIFIED_REDACTED.md").exists()
-    man_pre = json.loads((out_pre / "readonly_notes_bundle/BUNDLE_MANIFEST.json").read_text(encoding="utf-8"))
+    out_pre_p = _u_payload(out_pre)
+    assert not (out_pre_p / "readonly_notes_bundle/FALSIFIED_REDACTED.md").exists()
+    man_pre = json.loads((out_pre_p / "readonly_notes_bundle/BUNDLE_MANIFEST.json").read_text(encoding="utf-8"))
     assert man_pre["falsified_present"] is False
     assert man_pre["falsified_staged"] is False
     assert man_pre["falsified_redacted_sha256"] is None
@@ -167,7 +155,7 @@ def test_task1_falsified_md_work_fallback_trajectory_priority_and_pre_v012_omiss
     assert rep_w["g2_dual_scan_verification"]["scanner_a_hits"] == 0
     assert rep_w["g2_dual_scan_verification"]["scanner_b_hits"] == 0
 
-    tm_w = json.loads((out_w / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm_w = json.loads((_u_payload(out_w) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     assert tm_w["falsified_md_present"] is True
     assert tm_w["falsified_md_source"] == "work/FALSIFIED.md"
     # Host-proven falsified_cert for falsified_w is prioritized before note dedup!
@@ -178,7 +166,7 @@ def test_task1_falsified_md_work_fallback_trajectory_priority_and_pre_v012_omiss
         for u in tm_w["unverified_hypotheses"]
     )
 
-    bundle_w = out_w / "readonly_notes_bundle"
+    bundle_w = _u_payload(out_w) / "readonly_notes_bundle"
     f_red_path = bundle_w / "FALSIFIED_REDACTED.md"
     assert f_red_path.is_file()
     assert stat.S_IMODE(f_red_path.stat().st_mode) == 0o600
@@ -218,11 +206,11 @@ def test_task1_falsified_md_work_fallback_trajectory_priority_and_pre_v012_omiss
     out_prio = tmp_path / "out_prio"
     rep_prio = run_u_local(rid_w, output_dir=out_prio, state_root=sr_w, tech_memory_mode="deterministic")
     assert rep_prio["status"] == "ok"
-    tm_prio = json.loads((out_prio / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm_prio = json.loads((_u_payload(out_prio) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     assert tm_prio["falsified_md_source"] == "trajectory/FALSIFIED.md"
     assert any("Trajectory priority marker" in d["hypothesis_tried"] for d in tm_prio["falsified_dead_ends"])
     assert not any("Target tail clipping" in d["hypothesis_tried"] for d in tm_prio["falsified_dead_ends"])
-    f_prio_txt = (out_prio / "readonly_notes_bundle/FALSIFIED_REDACTED.md").read_text(encoding="utf-8")
+    f_prio_txt = (_u_payload(out_prio) / "readonly_notes_bundle/FALSIFIED_REDACTED.md").read_text(encoding="utf-8")
     assert "Trajectory priority marker" in f_prio_txt
     assert "Target tail clipping" not in f_prio_txt
 
@@ -242,11 +230,12 @@ def test_task1_falsified_md_symlink_and_ancestor_symlink_rejected_fail_closed(tm
     out1 = tmp_path / "out_sym1"
     rep1 = run_u_local(rid1, output_dir=out1, state_root=sr1, tech_memory_mode="deterministic")
     assert rep1["status"] == "ok"
-    tm1 = json.loads((out1 / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    out1_p = _u_payload(out1)
+    tm1 = json.loads((out1_p / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     assert "falsified_md_symlink_rejected" in tm1["diagnostics"]
     assert tm1["falsified_md_present"] is False
-    assert not (out1 / "readonly_notes_bundle/FALSIFIED_REDACTED.md").exists()
-    assert "SecretLeak" not in (out1 / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    assert not (out1_p / "readonly_notes_bundle/FALSIFIED_REDACTED.md").exists()
+    assert "SecretLeak" not in (out1_p / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
 
     # Subcase 2: Ancestor symlink at work/ pointing outside run_dir
     sr2, rid2, _t0_2, _best_2 = _make_kaggle_run(tmp_path / "s2", "gen2-sym-anc-r1")
@@ -254,11 +243,12 @@ def test_task1_falsified_md_symlink_and_ancestor_symlink_rejected_fail_closed(tm
     out2 = tmp_path / "out_sym2"
     rep2 = run_u_local(rid2, output_dir=out2, state_root=sr2, tech_memory_mode="deterministic")
     assert rep2["status"] == "ok"
-    tm2 = json.loads((out2 / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    out2_p = _u_payload(out2)
+    tm2 = json.loads((out2_p / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     assert "falsified_md_symlink_rejected" in tm2["diagnostics"]
     assert tm2["falsified_md_present"] is False
-    assert not (out2 / "readonly_notes_bundle/FALSIFIED_REDACTED.md").exists()
-    assert "SecretLeak" not in (out2 / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    assert not (out2_p / "readonly_notes_bundle/FALSIFIED_REDACTED.md").exists()
+    assert "SecretLeak" not in (out2_p / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
 
     # Subcase 3: trajectory/FALSIFIED.md is a symlink while work/FALSIFIED.md is regular -> fail-closed (no silent bypass)
     sr3, rid3, _t0_3, _best_3 = _make_kaggle_run(tmp_path / "s3", "gen2-sym-traj-r1")
@@ -270,10 +260,11 @@ def test_task1_falsified_md_symlink_and_ancestor_symlink_rejected_fail_closed(tm
     out3 = tmp_path / "out_sym3"
     rep3 = run_u_local(rid3, output_dir=out3, state_root=sr3, tech_memory_mode="deterministic")
     assert rep3["status"] == "ok"
-    tm3 = json.loads((out3 / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    out3_p = _u_payload(out3)
+    tm3 = json.loads((out3_p / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     assert "falsified_md_symlink_rejected" in tm3["diagnostics"]
     assert tm3["falsified_md_present"] is False
-    assert not (out3 / "readonly_notes_bundle/FALSIFIED_REDACTED.md").exists()
+    assert not (out3_p / "readonly_notes_bundle/FALSIFIED_REDACTED.md").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -303,14 +294,14 @@ def test_task2_host_execution_failures_pending_test_not_falsified_and_mode_off(t
     assert rep["g5_verification"]["ok"] is True
     assert rep["g2_dual_scan_verification"]["ok"] is True
 
-    certs = [json.loads(ln) for ln in (out_det / "CERTS.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    certs = [json.loads(ln) for ln in (_u_payload(out_det) / "CERTS.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     falsified_entities = {c["entity_id"] for c in certs if c["claim_kind"] == "falsified_fact"}
     assert eid_below in falsified_entities
     assert eid_wrong_ruler in falsified_entities
     for exec_eid in (eid_oom, eid_timeout, eid_cancel, eid_running):
         assert exec_eid not in falsified_entities
 
-    tm = json.loads((out_det / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm = json.loads((_u_payload(out_det) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     de_evs = {d["evidence_ref"] for d in tm["falsified_dead_ends"]}
     uh_evs = {u["evidence_ref"] for u in tm["unverified_hypotheses"]}
     assert f"ev:eval/{eid_below}" in de_evs
@@ -326,13 +317,13 @@ def test_task2_host_execution_failures_pending_test_not_falsified_and_mode_off(t
         assert validate_unverified_hypothesis(u) == []
         assert u["status"] == "pending_test"
 
-    tree_txt = (out_det / "TREE_NEXT.md").read_text(encoding="utf-8")
+    tree_txt = (_u_payload(out_det) / "TREE_NEXT.md").read_text(encoding="utf-8")
     assert "## 待测 / 未验证假设（无序客观清单）" in tree_txt
     assert "unordered_factual_list_sorted_by_opaque_id_no_ranking_no_directive" in tree_txt
     # Rendered order in TREE_NEXT.md matches opaque hash ID sort order
     positions = [tree_txt.index(hid) for hid in uh_ids]
     assert positions == sorted(positions)
-    brief_txt = (out_det / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    brief_txt = (_u_payload(out_det) / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
     assert "## 待测 / 未验证假设（无序客观清单）" not in brief_txt
 
     # Also verify tech_memory_mode="off" still emits Host-observed unverified section cleanly in TREE_NEXT.md!
@@ -340,7 +331,7 @@ def test_task2_host_execution_failures_pending_test_not_falsified_and_mode_off(t
     rep_off = run_u_local(rid, output_dir=out_off, state_root=sr, tech_memory_mode="off")
     assert rep_off["status"] == "ok"
     assert rep_off["unverified_hypothesis_count"] == 4
-    tree_off = (out_off / "TREE_NEXT.md").read_text(encoding="utf-8")
+    tree_off = (_u_payload(out_off) / "TREE_NEXT.md").read_text(encoding="utf-8")
     assert "## 待测 / 未验证假设（无序客观清单）" in tree_off
     for exec_eid in (eid_oom, eid_timeout, eid_cancel, eid_running):
         assert exec_eid in tree_off
@@ -455,7 +446,7 @@ def test_task2_g5_rejects_priority_ranking_directives_and_enforces_opaque_id_sor
     assert rep["g5_verification"]["unverified_number_count"] == 0
     assert rep["g2_dual_scan_verification"]["ok"] is True
 
-    tm = json.loads((out_dir / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm = json.loads((_u_payload(out_dir) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     assert len(tm["unverified_hypotheses"]) == 2
     ids = [u["hypothesis_id"] for u in tm["unverified_hypotheses"]]
     assert ids == sorted(ids)
@@ -497,7 +488,7 @@ def test_task2_multi_round_unverified_carryover_resolution_and_dedup(tmp_path: P
     out_r1 = u_root / rid1
     rep1 = run_u_local(rid1, output_dir=out_r1, state_root=sr1, tech_memory_mode="deterministic")
     assert rep1["status"] == "ok"
-    tm1 = json.loads((out_r1 / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm1 = json.loads((_u_payload(out_r1) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     assert tm1["unverified_hypothesis_count"] == 3
     uh_a = next(u for u in tm1["unverified_hypotheses"] if "Spectral wavelet pooling" in u["hypothesis"])
     uh_b = next(u for u in tm1["unverified_hypotheses"] if "Sparse attention residual gate" in u["hypothesis"])
@@ -531,7 +522,7 @@ def test_task2_multi_round_unverified_carryover_resolution_and_dedup(tmp_path: P
         allowed_prior_roots=(u_root,),
     )
     assert rep2["status"] == "ok"
-    tm2 = json.loads((out_r2 / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm2 = json.loads((_u_payload(out_r2) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     uh2_hyps = [u["hypothesis"] for u in tm2["unverified_hypotheses"]]
     # H1 carried forward with same opaque ID; H2 resolved (dropped from unverified, present in falsified_dead_ends); H3 added!
     assert any("Spectral wavelet pooling" in h for h in uh2_hyps)
@@ -574,7 +565,7 @@ def test_task2_multi_round_unverified_carryover_resolution_and_dedup(tmp_path: P
         allowed_prior_roots=(u_root,),
     )
     assert rep3["status"] == "ok"
-    tm3 = json.loads((out_r3 / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm3 = json.loads((_u_payload(out_r3) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     h1_matches = [u for u in tm3["unverified_hypotheses"] if "Spectral wavelet pooling" in u["hypothesis"]]
     assert len(h1_matches) == 1
     assert not any("Cosine temperature annealing head" in u["hypothesis"] for u in tm3["unverified_hypotheses"])
@@ -723,10 +714,12 @@ def test_task3_sidecar_whitelist_strictly_ignores_child_models_json(tmp_path: Pa
             assert "state_secret_7777" not in txt
 
 
-def test_task1_task2_flat_bullet_table_falsified_md_and_notes_pending_routing(tmp_path: Path) -> None:
-    """Task 1 & 2: Parse flat bullet/table FALSIFIED.md + NOTES.md execution-failed/待测 bullets into pending_test."""
-    sr, rid, _t0, _best = _make_kaggle_run(tmp_path, "gen2-flat-tbl-r1")
-    rp = tmp_path / "runs" / rid
+def test_task1_task2_flat_bullet_table_cn_429_pending_and_brief_routing(tmp_path: Path) -> None:
+    """Task 1 & 2: Flat bullets, ASCII & fullwidth pipe tables, CN 429/infra/mixed headings, champion protection, Kaggle vs Darvin brief routing."""
+    sr, rid, _t0, best_eid = _make_kaggle_run(tmp_path / "kag", "gen2-flat-tbl-cn-r1")
+    falsified_eid = _add_eval_row(sr, rid, sha_hex="7" * 64, state="scored", dev_score=0.48, delivery_ready=True)
+    falsified_eid2 = _add_eval_row(sr, rid, sha_hex="6" * 64, state="scored", dev_score=0.45, delivery_ready=True)
+    rp = tmp_path / "kag/runs" / rid
     (rp / "work").mkdir(parents=True, exist_ok=True)
     (rp / "trajectory").mkdir(parents=True, exist_ok=True)
 
@@ -734,15 +727,33 @@ def test_task1_task2_flat_bullet_table_falsified_md_and_notes_pending_routing(tm
         "# Falsified Hypotheses\n\n"
         "- [FALSIFIED] Linear spline smoothing | conditions: grouped split | evidence: degraded validation fold stability\n"
         "- [待测] Multi-scale wavelet convolution | conditions: full batch GPU | evidence: CUDA OOM execution failure\n\n"
-        "## Dead Ends\n"
+        "## 实验台账\n"
         "| Hypothesis | Status | Conditions | Evidence |\n"
         "| --- | --- | --- | --- |\n"
         "| Pairwise rank loss | falsified | standard split | regressed fold consistency |\n"
-        "| Large graph transformer | timeout | full graph input | timed out before scoring |\n",
+        "| Deep GNN message passing | pending | grouped split | awaiting eval slot |\n"
+        "| Multi-head bilinear fusion | pending_test | grouped split | queued on worker |\n"
+        "| Cross-domain adapter | unverified | full feature set | not scored |\n"
+        "| Fourier basis features | 未验证 | raw inputs | skipped due to time cap |\n"
+        "| Giant MoE router | oom | single GPU | CUDA out of memory |\n"
+        "| Large graph transformer | timeout | full graph input | timed out before scoring |\n"
+        "| Custom Triton kernel | error | fp16 mode | Traceback in kernel launcher |\n"
+        "| 跨层注意力剪枝 | 中断 | 单卡训练 | 触发429 budget_in_flight后退出 |\n"
+        f"| 谱归一化正则 | 已证伪 | 全量五折 | 候选{falsified_eid}复测仍回退，此前基础设施故障已修复 |\n"
+        "| 缺失字段核查 | 已证伪 | 数据清洗 | The input field Second choice is missing. |\n"
+        "| 日志空值核查 | 已证伪 | 导入阶段 | 原始日志字段‘首选：’在导入时为空 |\n"
+        "| 非法连字符策略 | 已证伪 | 调度 | Second-choice: train another model. |\n\n"
+        "## 已证伪与待测账本\n"
+        "｜ 假设 ｜ 状态 ｜ 适用条件 ｜ 证据 ｜\n"
+        "｜ --- ｜ --- ｜ --- ｜ --- ｜\n"
+        "｜ 图注意力残差块 ｜ 等待复测 ｜ 单卡训练 ｜ 子代理触发 429 budget_in_flight 零工具早退 ｜\n"
+        "｜ 多分辨率卷积头 ｜ 基础设施故障 ｜ 跨机借卡 ｜ 节点网络抖动导致中断未出分 ｜\n"
+        f"｜ 残差缩放系数 ｜ 已证伪 ｜ 标准五折 ｜ 候选{falsified_eid2}复测仍回退 ｜\n",
         encoding="utf-8",
     )
     (rp / "trajectory/NOTES.md").write_text(
-        "# Notes\n\n"
+        "# 实验记录\n\n"
+        f"## 冠军\n- 当前最佳候选{best_eid}已通过宿主评测；先前子方案曾退化但不影响当前冠军。\n\n"
         "## H7: Stochastic weight averaging\n"
         "- Worker crashed with runtime error (unverified, 待测) before eval finished.\n",
         encoding="utf-8",
@@ -750,23 +761,82 @@ def test_task1_task2_flat_bullet_table_falsified_md_and_notes_pending_routing(tm
 
     out_dir = tmp_path / "out_flat"
     rep = run_u_local(rid, output_dir=out_dir, state_root=sr, tech_memory_mode="deterministic")
-    assert rep["status"] == "ok"
-    assert rep["g5_verification"]["ok"] is True
-    assert rep["g2_dual_scan_verification"]["ok"] is True
+    assert rep["status"] == "ok" and rep["g5_verification"]["ok"] is True
+    assert rep["tree_g5_verification"]["ok"] is True and rep["g2_dual_scan_verification"]["ok"] is True
 
-    tm = json.loads((out_dir / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm = json.loads((_u_payload(out_dir) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     de_hyps = [d["hypothesis_tried"] for d in tm["falsified_dead_ends"]]
     uh_hyps = [u["hypothesis"] for u in tm["unverified_hypotheses"]]
+    de_evs = {d["evidence_ref"] for d in tm["falsified_dead_ends"]}
+    uh_evs = {u["evidence_ref"] for u in tm["unverified_hypotheses"]}
 
-    assert any("Linear spline smoothing" in h for h in de_hyps)
-    assert any("Pairwise rank loss" in h for h in de_hyps)
-    assert not any("wavelet convolution" in h.lower() for h in de_hyps)
-    assert not any("graph transformer" in h.lower() for h in de_hyps)
-    assert not any("Stochastic weight averaging" in h for h in de_hyps)
+    for must_de in ("Linear spline smoothing", "Pairwise rank loss", "缺失字段核查", "日志空值核查"):
+        assert any(must_de in h for h in de_hyps)
+    assert f"ev:eval/{falsified_eid}" in de_evs and f"ev:eval/{falsified_eid}" not in uh_evs
+    assert f"ev:eval/{falsified_eid2}" in de_evs and f"ev:eval/{falsified_eid2}" not in uh_evs
+    assert f"ev:eval/{best_eid}" not in de_evs
+    assert not any("非法连字符策略" in h for h in de_hyps + uh_hyps)
 
-    assert any("wavelet convolution" in h.lower() for h in uh_hyps)
-    assert any("graph transformer" in h.lower() for h in uh_hyps)
-    assert any("Stochastic weight averaging" in h for h in uh_hyps)
+    for must_uh in (
+        "wavelet convolution", "Deep GNN message passing", "Multi-head bilinear fusion",
+        "Cross-domain adapter", "Fourier basis features", "Giant MoE router",
+        "graph transformer", "Custom Triton kernel", "跨层注意力剪枝",
+        "图注意力残差块", "多分辨率卷积头", "Stochastic weight averaging",
+    ):
+        assert any(must_uh.lower() in h.lower() for h in uh_hyps), f"Missing pending: {must_uh}"
+        assert not any(must_uh.lower() in h.lower() for h in de_hyps), f"Leaked to falsified: {must_uh}"
+
+    # Kaggle DEV_BRIEF_NEXT references container mount /inputs/gen2/TREE.md and does NOT duplicate tech memory sections
+    brief_txt = (_u_payload(out_dir) / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    tree_txt = (_u_payload(out_dir) / "TREE_NEXT.md").read_text(encoding="utf-8")
+    assert "Second-choice" not in tree_txt
+    assert "/inputs/gen2/TREE.md" in brief_txt and "`TREE_NEXT.md`" not in brief_txt
+    assert "## 累计已证伪死路" not in brief_txt and "## 待测 / 未验证假设（无序客观清单）" not in brief_txt
+
+    # Darvin DEV_BRIEF_NEXT retains tech memory sections (no separate /inputs/gen2/TREE.md mount)
+    from trajectory_ops.receipts import recompute_host_artifact_hash
+    from trajectory_ops.rulers import canonical_judge_digest
+
+    dsr = tmp_path / "darvin_state"
+    drid = "darvin-g4-brief-r1"
+    drun = tmp_path / "darvin_runs" / drid
+    dwork = drun / "work"
+    dwork.mkdir(parents=True)
+    dhost = dsr / drid / "host"
+    dhost.mkdir(parents=True)
+    dj = {"task": "darvin", "darvin": {"slug": "obstacle270", "metric": "score", "direction": "maximize", "is_lower_better": False}}
+    _write_json(dsr / drid / "JUDGE.json", dj)
+    jdig = canonical_judge_digest(dj)
+
+    def _demit(name: str, body: bytes, score: float, *, is_t0: bool = False) -> str:
+        f = dwork / name
+        f.write_bytes(body)
+        ident = {"kind": "file", "entry": name, "sha256": recompute_host_artifact_hash(f), "entry_sha256": sha256_file(f)}
+        eid = recompute_eval_id(ident, {}, jdig)
+        prom = dhost / "promoted" / eid / name
+        prom.parent.mkdir(parents=True, exist_ok=True)
+        prom.write_bytes(body)
+        ev = {"id": eid, "identity": ident, "prediction_sha": {}, "state": "scored", "dev_score": score, "metric": "score", "delivery": {"delivery_ready": True}}
+        if is_t0:
+            ev["is_t0"] = True
+        _write_json(dhost / "eval" / f"{eid}.json", ev)
+        return eid
+
+    dt0 = _demit("t0.py", b"x = 1\n", 0.60, is_t0=True)
+    dbest = _demit("best.py", b"x = 2\n", 0.72)
+    dbad = _demit("bad.py", b"x = 0\n", 0.52)
+    dseal = {"sealed_at": 1796800000.0, "refs": [dbest], "t0_eval_id": dt0, "best_eval_id": dbest}
+    dres = {"schema": "darvin-result-v1", "seal": dseal, "best_eval_id": dbest}
+    for fn, doc in (("SEAL.json", dseal), ("RESULT.json", dres)):
+        _write_json(dhost / fn, doc)
+        _write_json(drun / fn, doc)
+    _write_json(dsr / drid / "RUN.json", {"run_id": drid, "run_path": str(drun), "phase": "sealed", "writer_exited_at": 1796800000.0, "box_stopped": True, "direction": 1, "t0": {"id": dt0, "dev_score": 0.60, "identity": {}}})
+    (dwork / "FALSIFIED.md").write_text(f"# 已证伪\n\n| 假设 | 状态 | 适用条件 | 证据 |\n| --- | --- | --- | --- |\n| 固定阈值滤波 | 已证伪 | 离线评测 | 候选{dbad}分数下降 |\n", encoding="utf-8")
+    dout = tmp_path / "out_darvin"
+    drep = run_u_local(drid, output_dir=dout, state_root=dsr, tech_memory_mode="deterministic")
+    assert drep["status"] in ("ok", "degraded")
+    dbrief = (_u_payload(dout) / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    assert "## 累计已证伪死路" in dbrief and "固定阈值滤波" in dbrief
 
 
 # ---------------------------------------------------------------------------
@@ -809,7 +879,7 @@ def test_codex_mf1_host_truth_arbitration_rejects_winner_and_prioritizes_host_ce
     assert rep["g5_verification"]["ok"] is True
     assert rep["g2_dual_scan_verification"]["ok"] is True
 
-    tm = json.loads((out_dir / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm = json.loads((_u_payload(out_dir) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     de_evs = [d["evidence_ref"] for d in tm["falsified_dead_ends"]]
     uh_evs = [u["evidence_ref"] for u in tm["unverified_hypotheses"]]
 
@@ -829,7 +899,7 @@ def test_codex_mf1_host_truth_arbitration_rejects_winner_and_prioritizes_host_ce
     assert "below_t0" in falsified_matches[0]["hypothesis_tried"]
     assert "worse than T0 baseline" in falsified_matches[0]["objective_failure_reason"]
 
-    tree_txt = (out_dir / "TREE_NEXT.md").read_text(encoding="utf-8")
+    tree_txt = (_u_payload(out_dir) / "TREE_NEXT.md").read_text(encoding="utf-8")
     dead_end_section = tree_txt.split("## 累计已证伪死路", 1)[1].split("## 待测 / 未验证假设", 1)[0]
     assert best_eid not in dead_end_section
     assert unscored_eid not in dead_end_section
@@ -1076,7 +1146,7 @@ def test_codex_mf3_imperative_next_round_g5_and_entity_bound_numeric_whitelist(t
     assert rep["g5_verification"]["ok"] is True
     assert rep["g2_dual_scan_verification"]["ok"] is True
 
-    tm = json.loads((out_dir / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm = json.loads((_u_payload(out_dir) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     assert [m["entry_id"] for m in tm["mechanism_changes"]] == ["mc-good-entity-bound"]
     assert not any(d["dead_end_id"] == "de-unbound-num" for d in tm["falsified_dead_ends"])
     assert tm["unverified_hypotheses"] == []
@@ -1084,53 +1154,6 @@ def test_codex_mf3_imperative_next_round_g5_and_entity_bound_numeric_whitelist(t
     rej_codes = [r["reason_code"] for r in tm["rejected_diagnostics"]]
     assert rej_codes.count("ungrounded_numeric_rejected") == 3
     assert rej_codes.count("g5_strategy_word_rejected") == 2
-
-
-def test_codex_qf1_markdown_table_pending_rows_route_to_unverified_under_any_heading(tmp_path: Path) -> None:
-    """QF #1: FALSIFIED.md table rows marked pending/pending_test/unverified/待测/未验证/timeout/oom/error/traceback -> pending_test."""
-    sr, rid, _t0, _best = _make_kaggle_run(tmp_path, "gen2-qf1-table-r1")
-    rp = tmp_path / "runs" / rid
-    (rp / "work").mkdir(parents=True, exist_ok=True)
-    (rp / "work/FALSIFIED.md").write_text(
-        "# Round 12 Experiment Matrix\n\n"
-        "| Hypothesis | Status | Conditions | Evidence |\n"
-        "| --- | --- | --- | --- |\n"
-        "| Target log transform | falsified | grouped split | regressed fold consistency |\n"
-        "| Deep GNN message passing | pending | grouped split | awaiting eval slot |\n"
-        "| Multi-head bilinear fusion | pending_test | grouped split | queued on worker |\n"
-        "| Cross-domain adapter | unverified | full feature set | not scored |\n"
-        "| Spectral pooling head | 待测 | full batch | waiting for memory budget |\n"
-        "| Fourier basis features | 未验证 | raw inputs | skipped due to time cap |\n"
-        "| Giant MoE router | oom | single GPU | CUDA out of memory |\n"
-        "| Recursive tree search | timeout | full dataset | timed out during eval |\n"
-        "| Custom Triton kernel | error | fp16 mode | Traceback in kernel launcher |\n",
-        encoding="utf-8",
-    )
-
-    out_dir = tmp_path / "out_qf1"
-    rep = run_u_local(rid, output_dir=out_dir, state_root=sr, tech_memory_mode="deterministic")
-    assert rep["status"] == "ok"
-    assert rep["g5_verification"]["ok"] is True
-    assert rep["g2_dual_scan_verification"]["ok"] is True
-
-    tm = json.loads((out_dir / "TECH_MEMORY.json").read_text(encoding="utf-8"))
-    de_hyps = [d["hypothesis_tried"] for d in tm["falsified_dead_ends"]]
-    uh_hyps = [u["hypothesis"] for u in tm["unverified_hypotheses"]]
-
-    assert len(de_hyps) == 1 and "Target log transform" in de_hyps[0]
-    assert len(uh_hyps) == 8
-    for expected_pending in (
-        "Deep GNN message passing",
-        "Multi-head bilinear fusion",
-        "Cross-domain adapter",
-        "Spectral pooling head",
-        "Fourier basis features",
-        "Giant MoE router",
-        "Recursive tree search",
-        "Custom Triton kernel",
-    ):
-        assert any(expected_pending in h for h in uh_hyps), f"Missing pending table row: {expected_pending}"
-        assert not any(expected_pending in h for h in de_hyps), f"Pending row leaked to falsified: {expected_pending}"
 
 
 def test_codex_qf2_fifo_nonblocking_rejection_notes_falsified_diffs_and_sidecar(tmp_path: Path) -> None:
@@ -1151,11 +1174,11 @@ def test_codex_qf2_fifo_nonblocking_rejection_notes_falsified_diffs_and_sidecar(
     out_dir = tmp_path / "out_qf2"
     rep = run_u_local(rid, output_dir=out_dir, state_root=sr, tech_memory_mode="deterministic")
     assert rep["status"] == "ok"
-    tm = json.loads((out_dir / "TECH_MEMORY.json").read_text(encoding="utf-8"))
+    tm = json.loads((_u_payload(out_dir) / "TECH_MEMORY.json").read_text(encoding="utf-8"))
     assert "notes_md_non_regular_rejected" in tm["diagnostics"]
     assert "falsified_md_non_regular_rejected" in tm["diagnostics"]
     assert "diff_file_non_regular_rejected" in tm["diagnostics"]
-    assert not (out_dir / "readonly_notes_bundle/FALSIFIED_REDACTED.md").exists()
+    assert not (_u_payload(out_dir) / "readonly_notes_bundle/FALSIFIED_REDACTED.md").exists()
 
     # Also test sidecar local pull_job_to_staging & inspect_scratch_jobs with a FIFO inside <jobDir>!
     scratch_root = tmp_path / "scratch"

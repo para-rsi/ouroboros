@@ -9,17 +9,263 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from board.io_utils import (
+    atomic_write_json_secure as _atomic_write_json_secure,
+    read_regular_json_dict as _read_json_safe,
+    sha256_regular_file as _sha256_file_safe,
+)
+
 _AGENT_TREE_MAX_BYTES = 12_288
+U_LOCAL_CURRENT_SCHEMA = "u-local-current-v1"
+PUBLISH_STATE_SCHEMA = "post-run-publish-state-v1"
+CURRENT_POINTER_FILENAME = "CURRENT.json"
+GENERATIONS_DIRNAME = "generations"
 
 
-def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        if not path.is_file() or path.is_symlink():
-            return None
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        return doc if isinstance(doc, dict) else None
-    except (OSError, ValueError):
+def u_local_root_for_artifact(path: Optional[Path]) -> Optional[Path]:
+    """Return owning `<run_dir>/u-local` root for a generations or legacy flat artifact path, else None."""
+    if path is None:
         return None
+    p = Path(path)
+    if p.name == "u-local":
+        return p
+    if p.parent.name == "u-local":
+        return p.parent
+    if p.parent.parent.name == GENERATIONS_DIRNAME and p.parent.parent.parent.name == "u-local":
+        return p.parent.parent.parent
+    return None
+
+
+def is_valid_u_local_artifact_rel_parts(rel_parts: Sequence[str], filename: str) -> bool:
+    """Whitelist ONLY (<run_id>, 'u-local', filename) or (<run_id>, 'u-local', 'generations', <gen_id>, filename)."""
+    if "work" in rel_parts or any(part.startswith(".") for part in rel_parts):
+        return False
+    if len(rel_parts) == 3:
+        return rel_parts[1] == "u-local" and rel_parts[2] == filename
+    if len(rel_parts) == 5:
+        gen_id = rel_parts[3]
+        return (
+            rel_parts[1] == "u-local"
+            and rel_parts[2] == GENERATIONS_DIRNAME
+            and bool(gen_id)
+            and ":" not in gen_id
+            and "/" not in gen_id
+            and "\\" not in gen_id
+            and rel_parts[4] == filename
+        )
+    return False
+
+
+def u_local_part_revoked(pub_state: Optional[Dict[str, Any]], part: str) -> bool:
+    """Uniform P0-3 revocation predicate matching trajectory-ops and rsi-system-agent."""
+    if not isinstance(pub_state, dict):
+        return False
+    if pub_state.get("invalid") is True or pub_state.get("revoked") is True:
+        return True
+    if part == "tree" and pub_state.get("tree_revoked") is True:
+        return True
+    if part in ("delivery", "assets") and pub_state.get("assets_revoked") is True:
+        return True
+    return False
+
+
+def _read_publish_state_locked(u_local_dir: Path) -> Dict[str, Any]:
+    pub_state_p = u_local_dir / "PUBLISH_STATE.json"
+    if not (pub_state_p.exists() or pub_state_p.is_symlink()):
+        return {
+            "revoked": False,
+            "tree_revoked": False,
+            "assets_revoked": False,
+            "pending_cancelled": False,
+            "invalid": False,
+        }
+    if pub_state_p.is_symlink() or not pub_state_p.is_file():
+        return {
+            "revoked": True,
+            "tree_revoked": True,
+            "assets_revoked": True,
+            "pending_cancelled": True,
+            "invalid": True,
+        }
+    doc = _read_json_safe(pub_state_p)
+    if not isinstance(doc, dict) or doc.get("schema") != PUBLISH_STATE_SCHEMA:
+        return {
+            "revoked": True,
+            "tree_revoked": True,
+            "assets_revoked": True,
+            "pending_cancelled": True,
+            "invalid": True,
+        }
+    return {
+        "revoked": bool(doc.get("revoked") is True),
+        "tree_revoked": bool(doc.get("tree_revoked") is True),
+        "assets_revoked": bool(doc.get("assets_revoked") is True),
+        "pending_cancelled": bool(doc.get("pending_cancelled") is True),
+        "invalid": False,
+    }
+
+
+def resolve_u_local_dir_state(u_local_dir: Path, *, lock_already_held: bool = False) -> Dict[str, Any]:
+    """Authoritative read-only resolver for `<run_dir>/u-local` (`CURRENT.json` + generations, or legacy flat).
+
+    Fail-closed on corrupt/symlink/escaped `CURRENT.json` (NEVER falls back to legacy flat files).
+    Read-only legacy flat fallback ONLY when `CURRENT.json` is genuinely absent.
+    """
+    udir = Path(u_local_dir)
+    empty_ps = {
+        "revoked": False,
+        "tree_revoked": False,
+        "assets_revoked": False,
+        "pending_cancelled": False,
+        "invalid": False,
+    }
+    if udir.is_symlink() or not udir.is_dir():
+        return {
+            "ok": False,
+            "layout": "missing",
+            "root_dir": udir,
+            "payload_dir": None,
+            "generation_id": None,
+            "current_pointer": None,
+            "publish_state": empty_ps,
+            "error_code": "u_local_dir_missing",
+        }
+    lock_p = udir.parent / f".{udir.name}.publish.lock"
+    lock_fd: Optional[int] = None
+    try:
+        if not lock_already_held and lock_p.is_file() and not lock_p.is_symlink():
+            lock_fd = os.open(str(lock_p), os.O_RDONLY)
+            fcntl.flock(lock_fd, fcntl.LOCK_SH)
+        pub_state = _read_publish_state_locked(udir)
+        ptr = udir / CURRENT_POINTER_FILENAME
+        if ptr.exists() or ptr.is_symlink():
+            if ptr.is_symlink() or not ptr.is_file():
+                return {
+                    "ok": False,
+                    "layout": "generations_v1",
+                    "root_dir": udir,
+                    "payload_dir": None,
+                    "generation_id": None,
+                    "current_pointer": ptr,
+                    "publish_state": pub_state,
+                    "error_code": "invalid_current_pointer",
+                }
+            doc = _read_json_safe(ptr)
+            if not isinstance(doc, dict) or doc.get("schema") != U_LOCAL_CURRENT_SCHEMA:
+                return {
+                    "ok": False,
+                    "layout": "generations_v1",
+                    "root_dir": udir,
+                    "payload_dir": None,
+                    "generation_id": None,
+                    "current_pointer": ptr,
+                    "publish_state": pub_state,
+                    "error_code": "invalid_current_pointer",
+                }
+            gen_id = doc.get("generation_id")
+            if (
+                not isinstance(gen_id, str)
+                or not gen_id
+                or gen_id.startswith(".")
+                or ":" in gen_id
+                or "/" in gen_id
+                or "\\" in gen_id
+                or ".." in gen_id
+                or doc.get("generation_rel") != f"{GENERATIONS_DIRNAME}/{gen_id}"
+            ):
+                return {
+                    "ok": False,
+                    "layout": "generations_v1",
+                    "root_dir": udir,
+                    "payload_dir": None,
+                    "generation_id": None,
+                    "current_pointer": ptr,
+                    "publish_state": pub_state,
+                    "error_code": "invalid_current_pointer",
+                }
+            gens = udir / GENERATIONS_DIRNAME
+            payload = gens / gen_id
+            if gens.is_symlink() or not gens.is_dir() or payload.is_symlink() or not payload.is_dir():
+                return {
+                    "ok": False,
+                    "layout": "generations_v1",
+                    "root_dir": udir,
+                    "payload_dir": None,
+                    "generation_id": None,
+                    "current_pointer": ptr,
+                    "publish_state": pub_state,
+                    "error_code": "missing_generation_dir",
+                }
+            try:
+                if payload.resolve(strict=True) != (udir.resolve(strict=True) / GENERATIONS_DIRNAME / gen_id):
+                    return {
+                        "ok": False,
+                        "layout": "generations_v1",
+                        "root_dir": udir,
+                        "payload_dir": None,
+                        "generation_id": None,
+                        "current_pointer": ptr,
+                        "publish_state": pub_state,
+                        "error_code": "generation_path_escaped",
+                    }
+            except OSError:
+                return {
+                    "ok": False,
+                    "layout": "generations_v1",
+                    "root_dir": udir,
+                    "payload_dir": None,
+                    "generation_id": None,
+                    "current_pointer": ptr,
+                    "publish_state": pub_state,
+                    "error_code": "missing_generation_dir",
+                }
+            return {
+                "ok": True,
+                "layout": "generations_v1",
+                "root_dir": udir,
+                "payload_dir": payload,
+                "generation_id": gen_id,
+                "current_pointer": ptr,
+                "publish_state": pub_state,
+                "error_code": None,
+            }
+        return {
+            "ok": True,
+            "layout": "legacy_flat",
+            "root_dir": udir,
+            "payload_dir": udir,
+            "generation_id": None,
+            "current_pointer": None,
+            "publish_state": pub_state,
+            "error_code": None,
+        }
+    except OSError:
+        return {
+            "ok": False,
+            "layout": "error",
+            "root_dir": udir,
+            "payload_dir": None,
+            "generation_id": None,
+            "current_pointer": None,
+            "publish_state": {
+                "revoked": True,
+                "tree_revoked": True,
+                "assets_revoked": True,
+                "pending_cancelled": True,
+                "invalid": True,
+            },
+            "error_code": "u_local_io_error",
+        }
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 def _safe_resolve_under(path: Path, allowed_roots: Sequence[Path], *, expect: str = "file") -> Optional[Path]:
@@ -40,19 +286,6 @@ def _safe_resolve_under(path: Path, allowed_roots: Sequence[Path], *, expect: st
             except OSError:
                 continue
         return None
-    except OSError:
-        return None
-
-
-def _sha256_file_safe(path: Path) -> Optional[str]:
-    try:
-        if not path.is_file() or path.is_symlink():
-            return None
-        h = hashlib.sha256()
-        with path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 16), b""):
-                h.update(chunk)
-        return h.hexdigest()
     except OSError:
         return None
 
@@ -303,9 +536,7 @@ def verify_published_tree_next_candidate(
         rel_parts = resolved.relative_to(root_res).parts
     except ValueError:
         return None
-    if len(rel_parts) != 3 or rel_parts[1] != "u-local" or rel_parts[2] != "TREE_NEXT.md":
-        return None
-    if "work" in rel_parts or any(part.startswith(".") for part in rel_parts):
+    if not is_valid_u_local_artifact_rel_parts(rel_parts, "TREE_NEXT.md"):
         return None
 
     run_id_name = rel_parts[0]
@@ -324,8 +555,6 @@ def verify_published_tree_next_candidate(
         priv_dir = gen2_state_dir / run_id_name
         run_json_p = priv_dir / "RUN.json"
         judge_json_p = priv_dir / "JUDGE.json"
-        urep_p = u_local_dir / "U_REPORT.json"
-        pub_meta_p = u_local_dir / "PUBLISH_META.json"
 
         # 1. Strict sealed producer check (S2): require non-symlink RUN.json with phase=="sealed" AND truthy writer_exited_at
         run_json = _read_json_safe(run_json_p)
@@ -334,6 +563,20 @@ def verify_published_tree_next_candidate(
         r_phase = str(run_json.get("phase") or "").strip().lower()
         if r_phase != "sealed" or not bool(run_json.get("writer_exited_at")):
             return None
+
+        # 1b. Single-versioning CURRENT.json + consumer revocation check (Item #431 v2 §5 / P0-3 / P1-1):
+        # inside already-held run_dir/.u-local.publish.lock (LOCK_SH), fail-closed on corrupt CURRENT.json,
+        # stale superseded generation, symlink/corrupt PUBLISH_STATE.json, revoked, or tree_revoked.
+        u_state = resolve_u_local_dir_state(u_local_dir, lock_already_held=True)
+        if not u_state["ok"] or u_state["payload_dir"] is None:
+            return None
+        if u_local_part_revoked(u_state["publish_state"], "tree"):
+            return None
+        payload_dir = Path(u_state["payload_dir"])
+        if resolved != (payload_dir / "TREE_NEXT.md").resolve():
+            return None
+        urep_p = payload_dir / "U_REPORT.json"
+        pub_meta_p = payload_dir / "PUBLISH_META.json"
 
         # 2. Strict live U-Local receipt check (S2): status in (ok, degraded), lane == "live", matching run_id
         udoc = _read_json_safe(urep_p)
@@ -471,6 +714,9 @@ def verify_published_tree_next_candidate(
         fp_paths: List[Path] = [resolved, run_json_p, judge_json_p, urep_p]
         if pub_meta_p.is_file() and not pub_meta_p.is_symlink():
             fp_paths.append(pub_meta_p)
+        cur_ptr = u_state.get("current_pointer")
+        if cur_ptr is not None and Path(cur_ptr).is_file() and not Path(cur_ptr).is_symlink():
+            fp_paths.append(Path(cur_ptr))
         if handoff_p is not None:
             fp_paths.append(handoff_p)
 
@@ -542,9 +788,9 @@ def discover_published_trees(
             "fixed_split": str(expected_fixed_split or "").strip(),
         }
 
-    candidates: List[Path] = []
+    u_dirs: List[Path] = []
     if output_root.is_dir():
-        candidates.extend(output_root.glob("*/u-local/TREE_NEXT.md"))
+        u_dirs.extend(output_root.glob("*/u-local"))
     root_res = output_root.resolve()
     for r in gen2_runs:
         if not isinstance(r, dict):
@@ -554,14 +800,26 @@ def discover_published_trees(
             continue
         rdir = _safe_resolve_under(Path(rdir_raw), [root_res], expect="dir")
         if rdir is not None and rdir.parent == root_res:
-            cand = rdir / "u-local" / "TREE_NEXT.md"
-            if cand.is_file() and not cand.is_symlink():
-                candidates.append(cand)
+            u_cand = rdir / "u-local"
+            if u_cand.is_dir() and not u_cand.is_symlink():
+                u_dirs.append(u_cand)
 
     unique_paths: Dict[str, Path] = {}
-    for cand in candidates:
-        if cand.name != "TREE_NEXT.md":
+    seen_u_dirs: set[str] = set()
+    for u_dir in u_dirs:
+        if u_dir.is_symlink() or not u_dir.is_dir():
             continue
+        try:
+            u_key = str(u_dir.resolve())
+        except OSError:
+            continue
+        if u_key in seen_u_dirs:
+            continue
+        seen_u_dirs.add(u_key)
+        u_state = resolve_u_local_dir_state(u_dir)
+        if not u_state["ok"] or u_state["payload_dir"] is None:
+            continue
+        cand = Path(u_state["payload_dir"]) / "TREE_NEXT.md"
         resolved = _safe_resolve_under(cand, [root_res], expect="file")
         if resolved is not None:
             unique_paths[str(resolved)] = resolved
@@ -615,7 +873,7 @@ def resolve_effective_kaggle_tree_path(
         rel_parts = tp.relative_to(out_res).parts
     except ValueError:
         return None
-    if len(rel_parts) == 3 and rel_parts[1] == "u-local" and rel_parts[2] == "TREE_NEXT.md":
+    if is_valid_u_local_artifact_rel_parts(rel_parts, "TREE_NEXT.md"):
         return tp
     return None
 
@@ -778,13 +1036,252 @@ def populate_resume_original_tree_path(
         locks["tree_enabled"] = False
 
 
-def render_post_run_hook_script(cfg: Dict[str, Any]) -> str:
-    """Render the fault-tolerant systemd ExecStopPost hook script for Item #114 Scheme A `trajectory-ops u-local`."""
-    cfg_json = json.dumps(cfg, ensure_ascii=False, indent=2)
-    return f'''#!/usr/bin/env python3
-"""Controlled systemd ExecStopPost hook: Item #114 Scheme A `trajectory-ops u-local` + completion alert.
+LAUNCH_CFG_DIGEST_KEYS: Tuple[str, ...] = (
+    "schema",
+    "run_id",
+    "attempt_id",
+    "lane",
+    "line",
+    "task",
+    "target_id",
+    "target_slug",
+    "tech_memory_mode",
+    "explicit_prior_mode",
+    "prior_u_local_dirs",
+    "prior_sources",
+    "frozen_tree_path",
+    "frozen_tree_sha256",
+    "frozen_memory_manifest_path",
+    "frozen_memory_manifest_sha256",
+    "auto_u_local",
+    "save_assets",
+    "update_tree_if_uncontested",
+    "tree_writeback_reserved",
+)
+_LAUNCH_CFG_BOOL_KEYS = frozenset({
+    "explicit_prior_mode",
+    "auto_u_local",
+    "save_assets",
+    "update_tree_if_uncontested",
+    "tree_writeback_reserved",
+})
 
-Never alters main process exit status, never blocks cleanup, and NEVER triggers any online submission.
+
+def _norm_opt_path(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    txt = str(raw).strip()
+    if not txt:
+        return None
+    return os.path.normpath(os.path.abspath(txt))
+
+
+def compute_launch_cfg_digest(doc: Dict[str, Any]) -> str:
+    """Compute canonical 20-key SHA256 digest matching G1 trajectory-ops u_local_launch.json contract."""
+    if not isinstance(doc, dict):
+        raise ValueError("launch_context_not_dict")
+    subset: Dict[str, Any] = {}
+    for k in LAUNCH_CFG_DIGEST_KEYS:
+        if k not in doc:
+            raise ValueError(f"launch_context_missing_key:{k}")
+        val = doc[k]
+        if k in _LAUNCH_CFG_BOOL_KEYS:
+            if not isinstance(val, bool):
+                raise ValueError(f"launch_context_non_bool:{k}")
+        elif k == "prior_u_local_dirs":
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise ValueError("launch_context_invalid_prior_u_local_dirs")
+        elif k == "prior_sources":
+            if val is not None and not isinstance(val, list):
+                raise ValueError("launch_context_invalid_prior_sources")
+        subset[k] = val
+    raw = json.dumps(subset, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def ensure_gen_lock_file(meta_root: Path) -> Path:
+    """Pre-create stable per-run `<run_dir>.meta/.u-local.gen.lock` (0600) without chmod'ing run_dir."""
+    meta_root.mkdir(parents=True, exist_ok=True)
+    lock_path = meta_root / ".u-local.gen.lock"
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return lock_path
+
+
+def build_u_local_launch_context(
+    cfg: Dict[str, Any],
+    *,
+    launch_status: str = "pending_start",
+) -> Dict[str, Any]:
+    """Build canonical 0600 `u_local_launch.json` document from the exact same CFG as post_run_hook.py."""
+    line = str(cfg.get("line") or "kaggle").strip().lower()
+    task = str(cfg.get("task") or ("darvin" if line == "darvin" else ("traffic" if line == "research" else "kaggle"))).strip().lower()
+    run_dir_norm = os.path.normpath(os.path.abspath(str(cfg["run_dir"])))
+    meta_dir_norm = os.path.normpath(os.path.abspath(str(cfg["meta_dir"])))
+    meta_root_norm = os.path.normpath(os.path.abspath(str(Path(run_dir_norm).parent / f"{Path(run_dir_norm).name}.meta")))
+    gen_lock_norm = _norm_opt_path(cfg.get("gen_lock_path")) or os.path.normpath(os.path.join(meta_root_norm, ".u-local.gen.lock"))
+    cand_dir_norm = _norm_opt_path(cfg.get("candidate_dir")) or os.path.normpath(os.path.join(meta_dir_norm, "u-local-candidate"))
+
+    raw_priors = cfg.get("prior_u_local_dirs")
+    prior_dirs_norm: List[str] = []
+    if isinstance(raw_priors, list):
+        for p in raw_priors:
+            np = _norm_opt_path(p)
+            if np is not None and np not in prior_dirs_norm:
+                prior_dirs_norm.append(np)
+
+    raw_prior_sources = cfg.get("prior_sources")
+    prior_sources_norm: Optional[List[Dict[str, Any]]]
+    if raw_prior_sources is None:
+        prior_sources_norm = None
+    elif isinstance(raw_prior_sources, list):
+        prior_sources_norm = []
+        for item in raw_prior_sources:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("source_id") or "").strip()
+            parts = [str(pt) for pt in (item.get("parts") or []) if str(pt).strip()]
+            uld = _norm_opt_path(item.get("u_local_dir"))
+            prior_sources_norm.append({
+                "source_id": sid,
+                "parts": parts,
+                "u_local_dir": uld,
+            })
+    else:
+        prior_sources_norm = None
+
+    frozen_tree_norm = _norm_opt_path(cfg.get("frozen_tree_path") if "frozen_tree_path" in cfg else cfg.get("tree_path"))
+    frozen_tree_sha = _sha256_file_safe(Path(frozen_tree_norm)) if frozen_tree_norm else None
+    frozen_man_norm = _norm_opt_path(cfg.get("frozen_memory_manifest_path"))
+    frozen_man_sha = _sha256_file_safe(Path(frozen_man_norm)) if frozen_man_norm else None
+
+    doc: Dict[str, Any] = {
+        "schema": "u-local-launch-context-v1",
+        "run_id": str(cfg["run_id"]),
+        "attempt_id": str(cfg["attempt_id"]),
+        "lane": str(cfg.get("lane") or "live"),
+        "line": line,
+        "task": task,
+        "target_id": str(cfg.get("target_id") or ""),
+        "target_slug": str(cfg.get("target_slug") or ""),
+        "run_dir": run_dir_norm,
+        "meta_dir": meta_dir_norm,
+        "gen_lock_path": gen_lock_norm,
+        "candidate_dir": cand_dir_norm,
+        "tech_memory_mode": str(cfg.get("tech_memory_mode") or "agent"),
+        "explicit_prior_mode": (
+            bool(cfg["explicit_prior_mode"])
+            if "explicit_prior_mode" in cfg
+            else bool(cfg.get("explicit_memory_mode", False))
+        ),
+        "prior_u_local_dirs": prior_dirs_norm,
+        "prior_sources": prior_sources_norm,
+        "frozen_tree_path": frozen_tree_norm,
+        "frozen_tree_sha256": frozen_tree_sha,
+        "frozen_memory_manifest_path": frozen_man_norm,
+        "frozen_memory_manifest_sha256": frozen_man_sha,
+        "auto_u_local": bool(cfg.get("auto_u_local", False)),
+        "save_assets": bool(cfg.get("save_assets", False)),
+        "update_tree_if_uncontested": bool(cfg.get("update_tree_if_uncontested", False)),
+        "tree_writeback_reserved": bool(cfg.get("tree_writeback_reserved", False)),
+        "launch_status": str(launch_status),
+    }
+    doc["launch_cfg_digest"] = compute_launch_cfg_digest(doc)
+    return doc
+
+
+def update_u_local_launch_status(launch_ctx_path: Path, launch_status: str) -> bool:
+    """Atomically update `launch_status` in `<meta_dir>/u_local_launch.json` (0600) preserving digest."""
+    doc = _read_json_safe(launch_ctx_path)
+    if doc is None:
+        return False
+    try:
+        doc["launch_status"] = str(launch_status)
+        _atomic_write_json_secure(launch_ctx_path, doc, mode=0o600)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def build_u_local_publish_recovery_cmd(
+    *,
+    python_bin: str,
+    candidate_dir: Path,
+    launch_context_path: Path,
+    exit_fact_path: Path,
+    state_root: Path,
+    run_dir: Path,
+    handoff_dir: Path,
+    allowed_prior_root: Optional[Path] = None,
+    expected_generation_id: Optional[str] = None,
+) -> List[str]:
+    """Build exact v2 `u-local-publish` recovery CLI command (NEW-P0-4, zero model calls)."""
+    cmd = [
+        str(python_bin), "-B", "-m", "trajectory_ops.cli", "u-local-publish",
+        "--candidate-dir", str(candidate_dir),
+        "--launch-context", str(launch_context_path),
+        "--exit-fact", str(exit_fact_path),
+        "--state-root", str(state_root),
+        "--run-dir", str(run_dir),
+        "--handoff-dir", str(handoff_dir),
+    ]
+    if allowed_prior_root is not None:
+        cmd.extend(["--allowed-prior-root", str(allowed_prior_root)])
+    if expected_generation_id:
+        cmd.extend(["--expected-generation-id", str(expected_generation_id)])
+    return cmd
+
+
+def compute_trajectory_ops_version_binding(tops_dir: Optional[Path]) -> Optional[Dict[str, str]]:
+    """Compute exact content-bound version identity for a real trajectory-ops package directory."""
+    if tops_dir is None:
+        return None
+    pkg_dir = Path(tops_dir) / "trajectory_ops"
+    if not pkg_dir.is_dir() or pkg_dir.is_symlink():
+        return None
+    all_py = sorted(pkg_dir.glob("*.py"))
+    if any(p.is_symlink() for p in all_py):
+        return None
+    py_files = [p for p in all_py if p.is_file()]
+    if len(py_files) < 3 or not (pkg_dir / "cli.py").is_file() or (pkg_dir / "cli.py").is_symlink():
+        return None
+    h = hashlib.sha256()
+    for p in py_files:
+        try:
+            h.update(f"{p.name}\0".encode("utf-8"))
+            h.update(p.read_bytes())
+            h.update(b"\0")
+        except OSError:
+            return None
+    return {
+        "u_local_contract_version": "v2",
+        "package_sha256": h.hexdigest(),
+    }
+
+
+def render_post_run_hook_script(cfg: Dict[str, Any]) -> str:
+    """Render a thin, frozen-config, exact-version-bound systemd ExecStopPost hook.
+
+    Delegates all v2 U-Local exit/generation/publish/receipt/alert logic to
+    `trajectory_ops.cli post-run-hook` (single implementation in trajectory-ops),
+    while keeping minimal fail-closed fallback, version-drift guard, and legacy CLI compat.
+    """
+    frozen_cfg = dict(cfg)
+    if "bound_trajectory_ops" not in frozen_cfg and frozen_cfg.get("trajectory_ops_dir"):
+        binding = compute_trajectory_ops_version_binding(Path(str(frozen_cfg["trajectory_ops_dir"])))
+        if binding is not None:
+            frozen_cfg["bound_trajectory_ops"] = binding
+    cfg_json = json.dumps(frozen_cfg, ensure_ascii=False, indent=2)
+    return f'''#!/usr/bin/env python3
+"""Thin frozen ExecStopPost hook delegating to version-bound trajectory_ops.cli.
+
+Never alters main process exit status, never depends on the running board,
+NEVER clears existing verified trees on failure, and NEVER triggers online submission.
 """
 from __future__ import annotations
 
@@ -800,6 +1297,7 @@ import uuid
 from pathlib import Path
 
 CFG = json.loads({cfg_json!r})
+TOTAL_BUDGET_SEC = 240.0
 
 
 def _atomic_write(path: Path, data: dict) -> None:
@@ -813,17 +1311,9 @@ def _atomic_write(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def _atomic_copy_file(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + f".tmp.{{os.getpid()}}")
-    shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
-
-
 def _append_alert(alerts_path: Path, event: dict) -> None:
     alerts_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = alerts_path.parent / f".{{alerts_path.name}}.lock"
-    lfd = os.open(str(lock_file), os.O_RDWR | os.O_CREAT, 0o600)
+    lfd = os.open(str(alerts_path.parent / f".{{alerts_path.name}}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lfd, fcntl.LOCK_EX)
         try:
@@ -837,291 +1327,332 @@ def _append_alert(alerts_path: Path, event: dict) -> None:
         os.close(lfd)
 
 
-def _pick_py311_interpreter(preferred: str) -> str:
-    for cand in (preferred, "/home/zengzhitao/miniconda3/bin/python3", shutil.which("python3") or ""):
+def _pick_interpreter(preferred: str) -> str:
+    for cand in (preferred, sys.executable, shutil.which("python3") or ""):
         if cand and Path(cand).is_file():
             return cand
     return sys.executable
 
 
-def main() -> int:
+def _inspect_loaded_pkg(py_bin: str, tops_dir: Path, env: dict, timeout_sec: float) -> tuple[str | None, str | None]:
+    code = (
+        "import importlib.util, json, pathlib; "
+        "s = importlib.util.find_spec('trajectory_ops'); "
+        "p = str(pathlib.Path(s.origin).parent) if (s and s.origin) else ''; "
+        "print(json.dumps({{'pkg_dir': p}}))"
+    )
+    proc = subprocess.run(
+        [str(py_bin), "-B", "-c", code],
+        cwd=str(tops_dir), env=env, capture_output=True, text=True,
+        timeout=max(1.0, min(5.0, timeout_sec)), check=False, shell=False,
+    )
+    if proc.returncode != 0:
+        return None, None
+    info = json.loads((proc.stdout or "").strip())
+    raw_dir = str(info.get("pkg_dir") or "").strip()
+    if not raw_dir:
+        return None, None
+    pkg_dir, exp_dir = Path(raw_dir), tops_dir / "trajectory_ops"
+    if not pkg_dir.is_dir() or pkg_dir.is_symlink() or not exp_dir.is_dir() or exp_dir.is_symlink():
+        return None, raw_dir
+    if pkg_dir.resolve() != exp_dir.resolve():
+        return None, raw_dir
+    all_py = sorted(pkg_dir.glob("*.py"))
+    if not (pkg_dir / "cli.py").is_file() or (pkg_dir / "cli.py").is_symlink() or any(p.is_symlink() for p in all_py):
+        return None, raw_dir
+    h = hashlib.sha256()
+    for p in all_py:
+        if p.is_file():
+            h.update(f"{{p.name}}\\0".encode("utf-8"))
+            h.update(p.read_bytes())
+            h.update(b"\\0")
+    return h.hexdigest(), str(pkg_dir)
+
+
+def _probe_cli(py_bin: str, tops_dir: Path, env: dict, timeout_sec: float, *, has_launch_ctx: bool) -> tuple[str, dict | None, str | None]:
     try:
-        svc_result = os.environ.get("SERVICE_RESULT", "")
-        exit_code = os.environ.get("EXIT_CODE", "")
-        exit_status = os.environ.get("EXIT_STATUS", "")
-        run_dir = Path(CFG["run_dir"])
-        meta_dir = Path(CFG["meta_dir"])
-        priv_run_json = Path(CFG["state_root"]) / CFG["run_id"] / "RUN.json"
-        phase = "unknown"
-        writer_exited_at = None
-        if priv_run_json.is_file():
+        bound = CFG.get("bound_trajectory_ops")
+        actual_sha: str | None = None
+        if isinstance(bound, dict):
+            actual_sha, actual_dir = _inspect_loaded_pkg(py_bin, tops_dir, env, timeout_sec)
+            if bound.get("package_sha256") and actual_sha != bound.get("package_sha256"):
+                return "unknown", {{"u_local_contract_version": None, "cli_version": None, "package_sha256": actual_sha, "pkg_dir": actual_dir}}, "trajectory_ops_version_drifted"
+        proc = subprocess.run(
+            [str(py_bin), "-B", "-m", "trajectory_ops.cli", "capabilities"],
+            cwd=str(tops_dir), env=env, capture_output=True, text=True,
+            timeout=max(1.0, min(5.0, timeout_sec)), check=False, shell=False,
+        )
+        if proc.returncode == 2:
+            if isinstance(bound, dict) and bound.get("u_local_contract_version") not in (None, "legacy"):
+                return "unknown", {{"u_local_contract_version": "legacy", "cli_version": None, "package_sha256": actual_sha}}, "trajectory_ops_version_drifted"
+            return "legacy", None, None
+        if proc.returncode != 0:
+            if not has_launch_ctx and not isinstance(bound, dict):
+                try:
+                    if "capabilities" not in (tops_dir / "trajectory_ops" / "cli.py").read_text(encoding="utf-8", errors="ignore"):
+                        return "legacy", None, None
+                except OSError:
+                    pass
+            return "unknown", None, "capabilities_probe_unknown"
+        doc = json.loads((proc.stdout or "").strip())
+        if not (isinstance(doc, dict) and doc.get("schema") == "trajectory-ops-capabilities-v1" and doc.get("u_local_contract_version") == "v2" and "u_local_shared_candidate_v2" in (doc.get("capabilities") or ())):
+            return "unknown", None, "capabilities_probe_unknown"
+        if not has_launch_ctx:
+            return "unknown", None, "capabilities_probe_unknown"
+        if isinstance(bound, dict):
+            if bound.get("u_local_contract_version") and doc.get("u_local_contract_version") != bound.get("u_local_contract_version"):
+                return "unknown", doc, "trajectory_ops_version_drifted"
+            if bound.get("package_sha256") and doc.get("package_sha256") and doc.get("package_sha256") != bound.get("package_sha256"):
+                return "unknown", doc, "trajectory_ops_version_drifted"
+        return "shared_v2", doc, None
+    except Exception:
+        return "unknown", None, "capabilities_probe_unknown"
+
+
+def _new_u_info(gen_proto: str, *, attempted: bool = False, contract_version: str | None = None, status: str = "skipped") -> dict:
+    return {{
+        "attempted": attempted, "engine": "trajectory_ops_scheme_a", "status": status,
+        "contract_version": contract_version, "generation_protocol": gen_proto,
+        "reused_candidate": False, "generation_id": None, "preserved_existing_generation": False,
+        "publish_pending": False, "revoked": False, "u_local_dir": None, "dev_brief_next_path": None,
+        "published_brief_path": None, "prior_u_local_dir": None, "prior_u_local_dirs": [], "tree_next_path": None,
+        "tree_apply_status": "skipped", "save_assets": bool(CFG.get("save_assets", True) and CFG.get("auto_u_local")),
+        "assets_status": "skipped",
+    }}
+
+
+def _emit_receipt_and_alert(meta_dir: Path, exit_meta: dict, u_local_info: dict, *, version_drift: dict | None = None) -> None:
+    receipt = {{
+        "schema": "rsi-post-run-receipt-v1", "attempt_id": CFG["attempt_id"], "run_id": CFG["run_id"],
+        "status": exit_meta["status"], "phase": exit_meta["phase"],
+        "u_local_contract_version": u_local_info.get("contract_version"),
+        "generation_protocol": u_local_info.get("generation_protocol"),
+        "publish_pending": bool(u_local_info.get("publish_pending", False)),
+        "reused_candidate": bool(u_local_info.get("reused_candidate", False)),
+        "generation_id": u_local_info.get("generation_id"),
+        "preserved_existing_generation": bool(u_local_info.get("preserved_existing_generation", False)),
+        "summary": {{"enabled": bool(CFG.get("auto_u_local")), "status": u_local_info["status"]}},
+        "tree_writeback": {{"enabled": bool(CFG.get("update_tree_if_uncontested")), "status": u_local_info["tree_apply_status"]}},
+        "save_assets": {{"enabled": bool(CFG.get("save_assets", True) and CFG.get("auto_u_local")), "status": u_local_info["assets_status"]}},
+        "notify": {{"enabled": bool(CFG.get("notify_on_complete")), "status": "sent" if CFG.get("notify_on_complete") else "skipped"}},
+        "recorded_at": round(time.time(), 3),
+    }}
+    if version_drift is not None:
+        receipt["version_binding_drift"] = version_drift
+    _atomic_write(meta_dir / "post_run_receipt.json", receipt)
+    if CFG.get("notify_on_complete"):
+        event = {{
+            "event_id": f"evt-{{uuid.uuid4().hex[:10]}}", "run_id": CFG["run_id"], "line": CFG["line"],
+            "target_id": CFG["target_id"], "target_name": CFG["target_name"], "attempt_id": CFG["attempt_id"],
+            "unit_name": CFG["unit_name"], "status": exit_meta["status"], "phase": exit_meta["phase"],
+            "service_result": exit_meta["service_result"], "exit_code": exit_meta["exit_code"], "exit_status": exit_meta["exit_status"],
+            "u_local": u_local_info, "created_at": round(time.time(), 3), "read": False,
+        }}
+        _atomic_write(meta_dir / "completion_event.json", event)
+        if CFG.get("alerts_path"):
+            _append_alert(Path(CFG["alerts_path"]), event)
+
+
+def _has_existing_tree(pub_dir: Path) -> bool:
+    if not pub_dir.is_dir() or pub_dir.is_symlink():
+        return False
+    ptr = pub_dir / "CURRENT.json"
+    if ptr.exists() or ptr.is_symlink():
+        if ptr.is_symlink() or not ptr.is_file():
+            return False
+        try:
+            doc = json.loads(ptr.read_text(encoding="utf-8"))
+            gid = doc.get("generation_id") if isinstance(doc, dict) else None
+            if not (isinstance(doc, dict) and doc.get("schema") == "u-local-current-v1" and isinstance(gid, str) and gid and doc.get("generation_rel") == f"generations/{{gid}}"):
+                return False
+            t = pub_dir / "generations" / gid / "TREE_NEXT.md"
+            return bool(t.is_file() and not t.is_symlink())
+        except Exception:
+            return False
+    t = pub_dir / "TREE_NEXT.md"
+    return bool(t.is_file() and not t.is_symlink())
+
+
+def _pub_state_blocks_pending(pub_dir: Path) -> bool:
+    ps = pub_dir / "PUBLISH_STATE.json"
+    if not (ps.exists() or ps.is_symlink()):
+        return False
+    if ps.is_symlink() or not ps.is_file():
+        return True
+    try:
+        doc = json.loads(ps.read_text(encoding="utf-8"))
+    except Exception:
+        return True
+    if not isinstance(doc, dict) or doc.get("schema") != "post-run-publish-state-v1":
+        return True
+    return any(doc.get(k) is True for k in ("revoked", "tree_revoked", "pending_cancelled"))
+
+
+def main() -> int:
+    t0 = time.monotonic()
+    try:
+        run_dir, meta_dir = Path(CFG["run_dir"]), Path(CFG["meta_dir"])
+        reuse_ef = os.environ.get("RSI_POST_RUN_HOOK_REUSE_EXIT_FACT") == "1"
+        non_blocking = os.environ.get("RSI_POST_RUN_HOOK_NON_BLOCKING") == "1"
+        svc_result, exit_code, exit_status = os.environ.get("SERVICE_RESULT", ""), os.environ.get("EXIT_CODE", ""), os.environ.get("EXIT_STATUS", "")
+        priv_run = Path(CFG["state_root"]) / CFG["run_id"] / "RUN.json"
+        phase, writer_exited_at, box_stopped = "unknown", None, None
+        run_json_ok = bool(priv_run.is_file() and not priv_run.is_symlink())
+        if run_json_ok:
             try:
-                rdoc = json.loads(priv_run_json.read_text(encoding="utf-8"))
-                phase = str(rdoc.get("phase") or "unknown")
-                writer_exited_at = rdoc.get("writer_exited_at")
+                rd = json.loads(priv_run.read_text(encoding="utf-8"))
+                phase, writer_exited_at = str(rd.get("phase") or "unknown"), rd.get("writer_exited_at")
+                if isinstance(rd.get("box_stopped"), bool):
+                    box_stopped = rd["box_stopped"]
             except Exception:
                 pass
-
-        # Strict positive classification: completed requires ExecMainStatus == 0 AND existing non-symlink RUN.json with phase == "sealed" AND writer_exited_at!
-        exit_ok = (svc_result == "success" and exit_status in ("", "0") and exit_code in ("", "exited"))
-        run_json_valid = bool(priv_run_json.is_file() and not priv_run_json.is_symlink())
-        verified_sealed = bool(run_json_valid and phase == "sealed" and bool(writer_exited_at))
-        if exit_ok and verified_sealed:
+        launch_ctx_path = Path(CFG.get("launch_context_path") or (meta_dir / "u_local_launch.json"))
+        exit_fact_path = Path(CFG.get("exit_fact_path") or (meta_dir / "u_local_exit.json"))
+        has_launch_ctx = bool(launch_ctx_path.is_file() and not launch_ctx_path.is_symlink())
+        launch_cfg_digest = CFG.get("launch_cfg_digest")
+        if not launch_cfg_digest and has_launch_ctx:
+            try:
+                launch_cfg_digest = json.loads(launch_ctx_path.read_text(encoding="utf-8")).get("launch_cfg_digest")
+            except Exception:
+                pass
+        verified_sealed = bool(run_json_ok and phase == "sealed" and bool(writer_exited_at))
+        if reuse_ef:
+            if exit_fact_path.is_symlink() or not exit_fact_path.is_file():
+                return 0
+            try:
+                ef_existing = json.loads(exit_fact_path.read_text(encoding="utf-8"))
+            except Exception:
+                return 0
+            if (
+                not isinstance(ef_existing, dict)
+                or ef_existing.get("schema") != "u-local-exit-fact-v1"
+                or ef_existing.get("run_id") != CFG["run_id"]
+                or ef_existing.get("attempt_id") != CFG["attempt_id"]
+                or ef_existing.get("status") != "completed"
+                or ef_existing.get("exit_ok") is not True
+                or ef_existing.get("verified_sealed") is not True
+                or not verified_sealed
+                or (launch_cfg_digest and ef_existing.get("launch_cfg_digest") != launch_cfg_digest)
+                or ef_existing.get("writer_exited_at") != writer_exited_at
+            ):
+                return 0
+            svc_result = str(ef_existing.get("service_result") or "success")
+            exit_code = str(ef_existing.get("exit_code") or "exited")
+            exit_status = str(ef_existing.get("exit_status") or "0")
+            exit_ok = True
             status = "completed"
-        elif exit_code == "killed" or exit_status in ("15", "SIGTERM", "143"):
-            status = "stopped"
         else:
-            status = "failed"
+            exit_ok = (svc_result == "success" and exit_status in ("", "0") and exit_code in ("", "exited"))
+            status = "completed" if (exit_ok and verified_sealed) else ("stopped" if (exit_code == "killed" or exit_status in ("15", "SIGTERM", "143")) else "failed")
+        exit_meta = {{"status": status, "phase": phase, "service_result": svc_result, "exit_code": exit_code, "exit_status": exit_status, "exit_ok": exit_ok, "verified_sealed": verified_sealed, "writer_exited_at": writer_exited_at, "box_stopped": box_stopped}}
 
-        u_local_info = {{
-            "attempted": False, "engine": "trajectory_ops_scheme_a", "status": "skipped",
-            "u_local_dir": None, "dev_brief_next_path": None, "published_brief_path": None,
-            "prior_u_local_dir": None, "prior_u_local_dirs": [], "tree_next_path": None,
-            "tree_apply_status": "skipped", "save_assets": bool(CFG.get("save_assets", True) and CFG.get("auto_u_local")),
-            "assets_status": "skipped",
-        }}
-        if status == "completed" and CFG.get("auto_u_local") and run_dir.is_dir():
-            tops_dir = Path(CFG["trajectory_ops_dir"])
-            py_bin = _pick_py311_interpreter(str(CFG.get("python_path") or ""))
-            if (tops_dir / "trajectory_ops" / "cli.py").is_file() and Path(py_bin).is_file():
-                u_local_info["attempted"] = True
-                stage_out = meta_dir / f"u-local-stage-{{os.getpid()}}-{{uuid.uuid4().hex[:8]}}"
-                pub_dir = run_dir / "u-local"
-                pub_brief = run_dir / "DEV_BRIEF_NEXT.md"
-                pub_lock_file = run_dir / ".u-local.publish.lock"
+        tops_dir = Path(CFG["trajectory_ops_dir"])
+        py_bin = _pick_interpreter(str(CFG.get("python_path") or ""))
+        cli_ready = bool((tops_dir / "trajectory_ops" / "cli.py").is_file() and Path(py_bin).is_file())
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{{tops_dir}}:{{env['PYTHONPATH']}}" if env.get("PYTHONPATH") else str(tops_dir)
+        should_run = bool(status == "completed" and CFG.get("auto_u_local") is True and run_dir.is_dir() and cli_ready)
 
-                def _clear_published_briefs() -> None:
-                    for stale in (pub_dir / "DEV_BRIEF_NEXT.md", pub_dir / "TREE_NEXT.md", pub_brief):
-                        if stale.exists() or stale.is_symlink():
-                            try:
-                                stale.unlink()
-                            except OSError:
-                                pass
+        gen_proto, caps, probe_err = ("unknown", None, None)
+        if should_run:
+            gen_proto, caps, probe_err = _probe_cli(py_bin, tops_dir, env, max(1.0, TOTAL_BUDGET_SEC - (time.monotonic() - t0)), has_launch_ctx=has_launch_ctx)
 
-                output_root = Path(CFG["output_root"])
-                prior_dirs = []
-                explicit_priors = CFG.get("prior_u_local_dirs") if isinstance(CFG.get("prior_u_local_dirs"), list) else []
-                for raw_pd in explicit_priors:
-                    p_cand = Path(str(raw_pd))
-                    if p_cand.is_dir() and not p_cand.is_symlink() and p_cand.name == "u-local" and p_cand.is_relative_to(output_root.resolve()) and p_cand.parent != run_dir:
-                        ps = str(p_cand.resolve())
-                        if ps not in prior_dirs:
-                            prior_dirs.append(ps)
-                if not prior_dirs and not CFG.get("explicit_memory_mode"):
-                    source = Path(CFG["tree_path"]) if CFG.get("tree_path") else None
-                    prior_dir = (source.parent if source and source.name == "TREE_NEXT.md"
-                                 and source.parent.name == "u-local" and source.is_relative_to(output_root.resolve())
-                                 and source.parent.parent != run_dir else None)
-                    if prior_dir is not None:
-                        prior_dirs.append(str(prior_dir.resolve()))
+        # Primary v2 path: delegate ENTIRE exit/candidate/publish/receipt/alert lifecycle to trajectory_ops.cli post-run-hook
+        if gen_proto == "shared_v2" and caps is not None and "u_local_post_run_hook_v1" in (caps.get("capabilities") or ()):
+            rem = max(5.0, TOTAL_BUDGET_SEC - (time.monotonic() - t0))
+            lock_wait = max(1.0, rem - 10.0)
+            hook_cmd = [str(py_bin), "-B", "-m", "trajectory_ops.cli", "post-run-hook", "--config", "-", "--gen-lock-timeout-sec", f"{{lock_wait:.2f}}", "--total-budget-sec", f"{{rem:.2f}}"]
+            if reuse_ef:
+                hook_cmd.append("--reuse-existing-exit-fact")
+            if non_blocking:
+                hook_cmd.append("--non-blocking")
+            try:
+                proc = subprocess.run(
+                    hook_cmd,
+                    input=json.dumps(CFG, ensure_ascii=False), cwd=str(tops_dir), env=env, capture_output=True, text=True, timeout=rem, check=False, shell=False,
+                )
+                if proc.returncode == 0 and (reuse_ef or (meta_dir / "post_run_receipt.json").is_file()):
+                    if reuse_ef and (proc.stdout or "").strip():
+                        print((proc.stdout or "").strip())
+                    return 0
+                fail_reason = f"rc={{proc.returncode}}"
+            except Exception as exc:
+                fail_reason = f"error:{{type(exc).__name__}}"
+            if not reuse_ef and not exit_fact_path.is_file():
+                _atomic_write(exit_fact_path, {{"schema": "u-local-exit-fact-v1", "run_id": CFG["run_id"], "attempt_id": CFG["attempt_id"], "unit_name": CFG["unit_name"], "run_dir": os.path.normpath(os.path.abspath(str(run_dir))), "state_root": os.path.normpath(os.path.abspath(str(CFG["state_root"]))), **exit_meta, "generation_protocol": "shared_v2", "launch_cfg_digest": launch_cfg_digest, "recorded_at": round(time.time(), 3)}})
+            cand_dir = Path(CFG.get("candidate_dir") or (meta_dir / "u-local-candidate"))
+            u_fb = _new_u_info("shared_v2", attempted=True, contract_version="v2", status=fail_reason)
+            u_fb["preserved_existing_generation"] = _has_existing_tree(run_dir / "u-local")
+            u_fb["publish_pending"] = bool((cand_dir / "U_REPORT.json").is_file() and not _pub_state_blocks_pending(run_dir / "u-local"))
+            _emit_receipt_and_alert(meta_dir, exit_meta, u_fb)
+            return 0
+
+        # Fallback / non-completed / older-v2 / drift path: always record u_local_exit.json first (never overwrite on reuse)
+        if not reuse_ef:
+            _atomic_write(exit_fact_path, {{"schema": "u-local-exit-fact-v1", "run_id": CFG["run_id"], "attempt_id": CFG["attempt_id"], "unit_name": CFG["unit_name"], "run_dir": os.path.normpath(os.path.abspath(str(run_dir))), "state_root": os.path.normpath(os.path.abspath(str(CFG["state_root"]))), **exit_meta, "generation_protocol": gen_proto, "launch_cfg_digest": launch_cfg_digest, "recorded_at": round(time.time(), 3)}})
+        u_info = _new_u_info(gen_proto)
+        version_drift = None
+
+        if should_run:
+            u_info["attempted"] = True
+            explicit_prior = bool(CFG["explicit_prior_mode"]) if "explicit_prior_mode" in CFG else bool(CFG.get("explicit_memory_mode", False))
+            output_root = Path(CFG["output_root"])
+            prior_dirs = [str(Path(str(p)).resolve()) for p in (CFG.get("prior_u_local_dirs") or ()) if Path(str(p)).is_dir() and not Path(str(p)).is_symlink() and Path(str(p)).name == "u-local" and Path(str(p)).resolve().is_relative_to(output_root.resolve()) and Path(str(p)).resolve().parent != run_dir.resolve()]
+            if not prior_dirs and not explicit_prior and CFG.get("tree_path"):
+                src = Path(str(CFG["tree_path"]))
+                src_u = src.parent.parent.parent if (src.parent.parent.name == "generations" and src.parent.parent.parent.name == "u-local") else (src.parent if src.parent.name == "u-local" else None)
+                if src.name == "TREE_NEXT.md" and src_u is not None and src_u.is_relative_to(output_root.resolve()) and src_u.parent != run_dir:
+                    prior_dirs = [str(src_u.resolve())]
+            if prior_dirs:
+                u_info["prior_u_local_dir"], u_info["prior_u_local_dirs"] = prior_dirs[0], list(prior_dirs)
+            frozen_flags = (["--frozen-tree-path", str(CFG["tree_path"])] if (CFG.get("tree_path") and Path(str(CFG["tree_path"])).is_file()) else []) + (["--frozen-memory-manifest", str(CFG["frozen_memory_manifest_path"])] if (CFG.get("frozen_memory_manifest_path") and Path(str(CFG["frozen_memory_manifest_path"])).is_file()) else []) + ["--save-assets" if bool(CFG.get("save_assets", True)) else "--no-save-assets"]
+
+            if gen_proto == "shared_v2" and caps is not None:
+                # Older v2 CLI without `post-run-hook` subcommand -> invoke `u-local` v2 directly
+                u_info["contract_version"] = "v2"
+                cand_dir = Path(CFG.get("candidate_dir") or (meta_dir / "u-local-candidate"))
+                glock = Path(CFG.get("gen_lock_path") or (run_dir.parent / f"{{run_dir.name}}.meta" / ".u-local.gen.lock"))
+                glock.parent.mkdir(parents=True, exist_ok=True)
+                os.close(os.open(str(glock), os.O_RDWR | os.O_CREAT, 0o600))
+                rem = max(1.0, TOTAL_BUDGET_SEC - (time.monotonic() - t0))
                 tech_mode = os.environ.get("TRAJECTORY_OPS_TECH_MEMORY_MODE", "").strip() or CFG["tech_memory_mode"]
-                cmd = [
-                    str(py_bin), "-B", "-m", "trajectory_ops.cli", "u-local",
-                    "--run-id", str(CFG["run_id"]), "--output-dir", str(stage_out),
-                    "--state-root", str(CFG["state_root"]), "--lane", "live",
-                    "--tech-memory-mode", tech_mode,
-                ]
+                cmd = [str(py_bin), "-B", "-m", "trajectory_ops.cli", "u-local", "--run-id", str(CFG["run_id"]), "--state-root", str(CFG["state_root"]), "--lane", "live", "--tech-memory-mode", tech_mode, "--output-dir", str(cand_dir), "--launch-context", str(launch_ctx_path), "--exit-fact", str(exit_fact_path), "--gen-lock", str(glock), "--gen-lock-timeout-sec", f"{{max(1.0, rem - 10.0):.2f}}", "--total-budget-sec", f"{{rem:.2f}}", "--publish-run-dir", str(run_dir), "--publish-handoff-dir", str(meta_dir), "--attempt-id", str(CFG["attempt_id"]), *frozen_flags]
+                for pd_s in prior_dirs:
+                    cmd.extend(["--prior-u-local-dir", pd_s])
                 if prior_dirs:
-                    for pd_s in prior_dirs:
-                        cmd.extend(["--prior-u-local-dir", pd_s])
                     cmd.extend(["--allowed-prior-root", str(output_root.resolve())])
-                    u_local_info["prior_u_local_dir"] = prior_dirs[0]
-                    u_local_info["prior_u_local_dirs"] = list(prior_dirs)
-                cli_src = ""
+                cli_flags = set(caps.get("u_local_flags") or ())
+                if explicit_prior:
+                    cmd.append("--explicit-prior-mode")
+                elif "--no-explicit-prior-mode" in cli_flags:
+                    cmd.append("--no-explicit-prior-mode")
                 try:
-                    cli_src = (tops_dir / "trajectory_ops" / "cli.py").read_text(encoding="utf-8", errors="ignore")
-                except OSError:
-                    cli_src = ""
-                if "--explicit-prior-mode" in cli_src:
-                    if CFG.get("explicit_memory_mode"):
-                        cmd.append("--explicit-prior-mode")
-                    if CFG.get("tree_path") and Path(str(CFG["tree_path"])).is_file():
-                        cmd.extend(["--frozen-tree-path", str(CFG["tree_path"])])
-                    if CFG.get("frozen_memory_manifest_path") and Path(str(CFG["frozen_memory_manifest_path"])).is_file():
-                        cmd.extend(["--frozen-memory-manifest", str(CFG["frozen_memory_manifest_path"])])
-                    cmd.append("--save-assets" if bool(CFG.get("save_assets", True)) else "--no-save-assets")
-                    if CFG.get("attempt_id"):
-                        cmd.extend(["--attempt-id", str(CFG["attempt_id"])])
-
-                env = dict(os.environ)
-                existing_pp = env.get("PYTHONPATH") or ""
-                env["PYTHONPATH"] = f"{{tops_dir}}:{{existing_pp}}" if existing_pp else str(tops_dir)
-                try:
-                    proc = subprocess.run(
-                        cmd,
-                        cwd=str(tops_dir),
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=240,  # Leave time for the CLI's 180 s Agent deadline and host fallback.
-                        check=False,
-                        shell=False,
-                    )
-                    report_file = stage_out / "U_REPORT.json"
-                    stage_brief = stage_out / "DEV_BRIEF_NEXT.md"
-                    report_doc = None
-                    if report_file.is_file() and not report_file.is_symlink():
-                        try:
-                            report_doc = json.loads(report_file.read_text(encoding="utf-8"))
-                        except Exception:
-                            report_doc = None
-                    brief_nonempty = bool(
-                        stage_brief.is_file()
-                        and not stage_brief.is_symlink()
-                        and stage_brief.stat().st_size > 0
-                    )
-                    report_matches_run = bool(
-                        isinstance(report_doc, dict)
-                        and report_doc.get("status") in ("ok", "degraded")
-                        and report_doc.get("lane") == "live"
-                        and (not report_doc.get("run_id") or str(report_doc.get("run_id")) == str(CFG["run_id"]))
-                    )
-                    lfd = os.open(str(pub_lock_file), os.O_RDWR | os.O_CREAT, 0o600)
-                    try:
-                        fcntl.flock(lfd, fcntl.LOCK_EX)
-                        if proc.returncode == 0 and report_matches_run and brief_nonempty:
-                            judge_meta = {{}}
-                            jp = Path(CFG["state_root"]) / CFG["run_id"] / "JUDGE.json"
-                            try:
-                                raw_jm = json.loads(jp.read_text(encoding="utf-8")) if (jp.is_file() and not jp.is_symlink()) else {{}}
-                                judge_meta = raw_jm if isinstance(raw_jm, dict) else {{}}
-                            except Exception:
-                                pass
-                            k_meta = judge_meta.get("kaggle") if isinstance(judge_meta.get("kaggle"), dict) else {{}}
-                            d_meta = judge_meta.get("darvin") if isinstance(judge_meta.get("darvin"), dict) else {{}}
-                            st_tn = stage_out / "TREE_NEXT.md"
-                            tree_present = bool(st_tn.is_file() and not st_tn.is_symlink() and st_tn.stat().st_size > 0)
-                            summary = report_doc.get("tech_memory_summary") or {{}}
-                            agent_requested = summary.get("mode_requested") == "agent"
-                            agent_gate = report_doc.get("agent_tree_verification") or {{}}
-                            agent_verified = (
-                                tree_present and agent_requested and summary.get("mode_effective") == "agent"
-                                and agent_gate.get("ok") is True
-                            )
-                            pub_auth = bool(
-                                tree_present and CFG.get("update_tree_if_uncontested") and CFG.get("tree_writeback_reserved")
-                                and (not agent_requested or agent_verified)
-                            )
-                            save_assets_auth = bool(CFG.get("save_assets", True) and CFG.get("auto_u_local"))
-                            pub_meta = {{
-                                "schema": "u-local-publish-meta-v1", "run_id": CFG["run_id"], "line": CFG["line"],
-                                "target_id": CFG["target_id"], "target_slug": CFG["target_slug"], "competition": CFG["target_slug"],
-                                "sealed": bool(verified_sealed), "phase": phase, "writer_exited_at": writer_exited_at,
-                                "publish_authorized": pub_auth,
-                                "save_assets": save_assets_auth,
-                                "metric": k_meta.get("metric") or d_meta.get("metric"), "competition_type": k_meta.get("type"),
-                                "round_id": k_meta.get("round_id"), "fixed_split": k_meta.get("fixed_split"),
-                                "tree_next_present": tree_present,
-                                "published_at": round(time.time(), 3),
-                            }}
-                            if not save_assets_auth:
-                                u_local_info["assets_status"] = "disabled_by_policy"
-                            else:
-                                u_local_info["assets_status"] = "indexed" if (stage_out / "REUSABLE_ASSETS_MANIFEST.json").is_file() else "none"
-                            _atomic_write(stage_out / "PUBLISH_META.json", pub_meta)
-                            tmp_pub = run_dir / f".u-local.tmp.{{os.getpid()}}.{{uuid.uuid4().hex[:6]}}"
-                            old_pub = run_dir / f".u-local.old.{{os.getpid()}}.{{uuid.uuid4().hex[:6]}}"
-                            if tmp_pub.exists():
-                                shutil.rmtree(tmp_pub, ignore_errors=True)
-                            shutil.copytree(stage_out, tmp_pub, symlinks=False)
-                            if pub_dir.exists():
-                                os.replace(pub_dir, old_pub)
-                            try:
-                                os.replace(tmp_pub, pub_dir)
-                            except Exception:
-                                if old_pub.exists() and not pub_dir.exists():
-                                    os.replace(old_pub, pub_dir)
-                                raise
-                            finally:
-                                if old_pub.exists():
-                                    shutil.rmtree(old_pub, ignore_errors=True)
-                            _atomic_copy_file(pub_dir / "DEV_BRIEF_NEXT.md", pub_brief)
-
-                            u_local_info["status"] = str(report_doc.get("status"))
-                            u_local_info["u_local_dir"] = str(pub_dir)
-                            u_local_info["dev_brief_next_path"] = str(pub_dir / "DEV_BRIEF_NEXT.md")
-                            u_local_info["published_brief_path"] = str(pub_brief)
-                            tree_next = pub_dir / "TREE_NEXT.md"
-                            if tree_next.is_file() and not tree_next.is_symlink() and tree_next.stat().st_size > 0:
-                                u_local_info["tree_next_path"] = str(tree_next)
-
-                            if pub_auth:
-                                handoff = {{
-                                    "schema": "scheme-a-tree-next-handoff-v1", "run_id": CFG["run_id"], "line": CFG["line"],
-                                    "target_id": CFG["target_id"], "target_slug": CFG["target_slug"],
-                                    "sealed": bool(verified_sealed),
-                                    "metric": pub_meta.get("metric"), "competition_type": pub_meta.get("competition_type"),
-                                    "round_id": pub_meta.get("round_id"), "legacy_tree_path": CFG.get("tree_path"),
-                                    "tree_next_path": str(tree_next) if u_local_info.get("tree_next_path") else None,
-                                    "t0_promotion_path": str(pub_dir / "T0_PROMOTION.json") if (pub_dir / "T0_PROMOTION.json").is_file() else None,
-                                    "u_report_path": str(pub_dir / "U_REPORT.json"),
-                                    "note": "Scheme A preserves legacy TREE.md read-only and stages verified TREE_NEXT.md for next warm start.",
-                                    "recorded_at": round(time.time(), 3),
-                                }}
-                                if CFG["line"] == "darvin":
-                                    handoff["tree_next_sha256"] = hashlib.sha256(tree_next.read_bytes()).hexdigest()
-                                _atomic_write(meta_dir / "tree_next_handoff.json", handoff)
-                                u_local_info["tree_apply_status"] = "tree_next_staged_readonly"
-                        else:
-                            _clear_published_briefs()
-                            blocked_reason = report_doc.get("blocked_reason") if isinstance(report_doc, dict) else None
-                            u_local_info["status"] = f"blocked:{{blocked_reason}}" if blocked_reason else f"rc={{proc.returncode}}"
-                    finally:
-                        try:
-                            fcntl.flock(lfd, fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-                        os.close(lfd)
+                    proc = subprocess.run(cmd, cwd=str(tops_dir), env=env, capture_output=True, text=True, timeout=max(5.0, rem), check=False, shell=False)
+                    out_txt = (proc.stdout or "").strip()
+                    cdoc = json.loads(out_txt[out_txt.find("{{"):]) if "{{" in out_txt else {{}}
+                    pres = cdoc.get("publish_result") if isinstance(cdoc.get("publish_result"), dict) else {{}}
+                    u_info["reused_candidate"], u_info["generation_id"] = bool(cdoc.get("reused_candidate")), cdoc.get("generation_id") or pres.get("generation_id")
+                    if proc.returncode == 0 and pres.get("ok") is True:
+                        u_info.update({{"status": str(cdoc.get("status") or pres.get("status") or "ok"), "u_local_dir": pres.get("u_local_dir") or str(run_dir / "u-local"), "dev_brief_next_path": pres.get("dev_brief_next_path"), "published_brief_path": pres.get("published_brief_path"), "tree_next_path": pres.get("tree_next_path"), "tree_apply_status": str(pres.get("tree_apply_status") or "skipped"), "assets_status": str(pres.get("assets_status") or "skipped"), "preserved_existing_generation": bool(pres.get("preserved_existing_generation")), "revoked": bool(pres.get("revoked")), "publish_pending": bool(pres.get("publish_pending", False))}})
+                    else:
+                        busy = bool(cdoc.get("lock_busy") is True or cdoc.get("blocked_reason") == "gen_lock_busy" or pres.get("error_code") == "gen_lock_busy_timeout")
+                        blocked_p = _pub_state_blocks_pending(run_dir / "u-local")
+                        rev_flag = bool(pres.get("revoked") or cdoc.get("revoked"))
+                        pub_p = False if (rev_flag or blocked_p) else bool(pres["publish_pending"] if "publish_pending" in pres else (busy or (cand_dir / "U_REPORT.json").is_file()))
+                        u_info.update({{"publish_pending": pub_p, "preserved_existing_generation": bool(pres.get("preserved_existing_generation")), "revoked": rev_flag}})
+                        ec = pres.get("error_code") or cdoc.get("blocked_reason") or cdoc.get("error") or cdoc.get("reason")
+                        u_info["status"] = f"blocked:{{ec}}" if ec else f"rc={{proc.returncode}}"
                 except Exception as exc:
-                    try:
-                        lfd = os.open(str(pub_lock_file), os.O_RDWR | os.O_CREAT, 0o600)
-                        try:
-                            fcntl.flock(lfd, fcntl.LOCK_EX)
-                            _clear_published_briefs()
-                        finally:
-                            fcntl.flock(lfd, fcntl.LOCK_UN)
-                            os.close(lfd)
-                    except OSError:
-                        pass
-                    u_local_info["status"] = f"error:{{type(exc).__name__}}"
-                finally:
-                    shutil.rmtree(stage_out, ignore_errors=True)
+                    u_info.update({{"publish_pending": bool((cand_dir / "U_REPORT.json").is_file() and not _pub_state_blocks_pending(run_dir / "u-local")), "status": f"error:{{type(exc).__name__}}"}})
+            elif gen_proto == "legacy":
+                # Item #431 v2 §5 / P0-1: legacy hook publisher (back-copying revocation files & double-writing root brief) is retired.
+                u_info.update({{"contract_version": "legacy", "status": "blocked:legacy_hook_publisher_retired", "preserved_existing_generation": _has_existing_tree(run_dir / "u-local")}})
+            else:
+                u_info.update({{"contract_version": "unknown", "status": f"blocked:{{probe_err or 'capabilities_probe_unknown'}}", "preserved_existing_generation": _has_existing_tree(run_dir / "u-local")}})
+                if probe_err == "trajectory_ops_version_drifted" and isinstance(caps, dict):
+                    version_drift = {{"bound": CFG.get("bound_trajectory_ops"), "actual": {{"u_local_contract_version": caps.get("u_local_contract_version"), "cli_version": caps.get("cli_version"), "package_sha256": caps.get("package_sha256")}}}}
 
-        post_receipt = {{
-            "schema": "rsi-post-run-receipt-v1",
-            "attempt_id": CFG["attempt_id"],
-            "run_id": CFG["run_id"],
-            "status": status,
-            "phase": phase,
-            "summary": {{"enabled": bool(CFG.get("auto_u_local")), "status": u_local_info["status"]}},
-            "tree_writeback": {{"enabled": bool(CFG.get("update_tree_if_uncontested")), "status": u_local_info["tree_apply_status"]}},
-            "save_assets": {{"enabled": bool(CFG.get("save_assets", True) and CFG.get("auto_u_local")), "status": u_local_info["assets_status"]}},
-            "notify": {{"enabled": bool(CFG.get("notify_on_complete")), "status": "sent" if CFG.get("notify_on_complete") else "skipped"}},
-            "recorded_at": round(time.time(), 3),
-        }}
-        _atomic_write(meta_dir / "post_run_receipt.json", post_receipt)
-
-        if CFG.get("notify_on_complete"):
-            event = {{
-                "event_id": f"evt-{{uuid.uuid4().hex[:10]}}",
-                "run_id": CFG["run_id"],
-                "line": CFG["line"],
-                "target_id": CFG["target_id"],
-                "target_name": CFG["target_name"],
-                "attempt_id": CFG["attempt_id"],
-                "unit_name": CFG["unit_name"],
-                "status": status,
-                "phase": phase,
-                "service_result": svc_result,
-                "exit_code": exit_code,
-                "exit_status": exit_status,
-                "u_local": u_local_info,
-                "created_at": round(time.time(), 3),
-                "read": False,
-            }}
-            _atomic_write(meta_dir / "completion_event.json", event)
-            if CFG.get("alerts_path"):
-                _append_alert(Path(CFG["alerts_path"]), event)
+        _emit_receipt_and_alert(meta_dir, exit_meta, u_info, version_drift=version_drift)
     except Exception:
         pass
     return 0

@@ -812,40 +812,36 @@ def test_p0_2_worker_binds_real_pool_client_and_never_uses_primary_for_pool_or_s
             self._u = user
         def get_config_value(self, _k: str) -> str:
             return self._u
+        def competitions_list(self, search=None):
+            return [types.SimpleNamespace(ref=search or "name-that-llm", maxDailySubmissions=5, submissionsDisabled=False)]
+        def competition_submissions(self, comp, page_size=50, page_token=None, page_number=1):
+            return []
+        def competition_submit(self, file_name, message, competition, quiet=True):
+            calls.append((self._u, "submit_pending", self._u))
+            return types.SimpleNamespace(ref="59900001")
 
     pool_file = tmp_path / "pool.json"
     tok_file = tmp_path / "aodi.tok"
     tok_file.write_text("tok-aodi\n", encoding="utf-8")
     pool_file.write_text(json.dumps({"accounts": [{"name": "wangaodi", "owner": "aodiwang", "token_file": str(tok_file)}]}), encoding="utf-8")
 
-    fake_mp = types.ModuleType("rsi_ml.mid_publisher")
-    fake_mp._retry_net = lambda fn: fn()  # type: ignore[attr-defined]
-    def _fake_adv(item, settings, run_dir, ledger, api, **_kw):
-        calls.append((api.get_config_value("username"), item["phase"], item.get("kaggle_owner")))
-        out = dict(item)
-        out["phase"] = "score_wait"
-        out["submission_ref"] = "59900001"
-        return out
-    fake_mp._advance_item = _fake_adv  # type: ignore[attr-defined]
-
-    fake_bs = types.ModuleType("rsi_ml.baseline_sources")
-    fake_bs.host_kaggle_api = lambda: FakeApi("zhitaoz")  # type: ignore[attr-defined]
+    # Stub only at the external Kaggle SDK / pool client boundary; exercise real harvest_worker + gen2_ops path.
+    from board.harvest_worker import _ensure_execution_paths
+    from board.config import BUILTIN_KAGGLE_DELIVERY_SRC
+    worktree_delivery = str(Path(__file__).resolve().parents[2] / "rsi-system-agent" / "integrations" / "kaggle_delivery")
+    _ensure_execution_paths(worktree_delivery, BUILTIN_KAGGLE_DELIVERY_SRC)
+    from rsi_ml import baseline_sources as real_bs, kaggle_pool as real_kp
 
     pool_user_box = {"user": "aodiwang"}
-    fake_kp = types.ModuleType("rsi_ml.kaggle_pool")
-    fake_kp.resolve_pool_path = lambda s: Path(s["account_pool_file"]) if s.get("account_pool_file") else None  # type: ignore[attr-defined]
     class FakePool:
         def __init__(self, p: Path) -> None:
             self.accounts = json.loads(p.read_text())["accounts"]
         def get_api(self, _name: str):
             return FakeApi(pool_user_box["user"])
-    fake_kp.KaggleAccountPool = FakePool  # type: ignore[attr-defined]
 
-    fake_pkg = types.ModuleType("rsi_ml")
-    monkeypatch.setitem(sys.modules, "rsi_ml", fake_pkg)
-    monkeypatch.setitem(sys.modules, "rsi_ml.mid_publisher", fake_mp)
-    monkeypatch.setitem(sys.modules, "rsi_ml.baseline_sources", fake_bs)
-    monkeypatch.setitem(sys.modules, "rsi_ml.kaggle_pool", fake_kp)
+    monkeypatch.setattr(real_bs, "host_kaggle_api", lambda: FakeApi("zhitaoz"))
+    monkeypatch.setattr(real_kp, "resolve_pool_path", lambda s: Path(s["account_pool_file"]) if s.get("account_pool_file") else None)
+    monkeypatch.setattr(real_kp, "KaggleAccountPool", FakePool)
 
     # 1) Pool target without configured pool -> MUST fail closed, NEVER call host_kaggle_api (zhitaoz)!
     with pytest.raises(MainAccountPromotionError, match="blocked_pool_account_unavailable"):
@@ -898,11 +894,15 @@ def test_p0_2_worker_binds_real_pool_client_and_never_uses_primary_for_pool_or_s
     assert calls == []
 
     # 4) Properly authenticated pool client (aodiwang) with calibration_mode=True -> allowed on aodiwang!
+    sub_csv = tmp_path / "submission.csv"
+    sub_csv.write_text("id,y\n1,0.5\n", encoding="utf-8")
+    acct_state = tmp_path / "_kaggle-accounts"
     pool_user_box["user"] = "aodiwang"
     res = _step_job({
-        "staging_run_dir": str(tmp_path / "r4"),
+        "staging_run_dir": str(tmp_path / "r4" / "run"),
+        "account_state_dir": str(acct_state),
         "settings": {"competition": "name-that-llm", "kaggle_owner": "aodiwang", "account_pool_file": str(pool_file), "calibration_mode": True},
-        "item": {"key": "k", "phase": "submit_pending", "tier": "pending_verify", "kaggle_owner": "aodiwang"},
+        "item": {"key": "k", "phase": "submit_pending", "tier": "pending_verify", "kaggle_owner": "aodiwang", "submission_csv": str(sub_csv)},
     })
     assert res["ok"] is True
     assert calls[-1] == ("aodiwang", "submit_pending", "aodiwang")
@@ -910,9 +910,10 @@ def test_p0_2_worker_binds_real_pool_client_and_never_uses_primary_for_pool_or_s
     # 5) Valid confirmed primary promotion with historical promotion_meta (kernel_version=1, ref=59299999)
     #    while new job item has kernel_version=None, submission_ref=None -> SUCCEEDS (no self-inflicted mismatch)!
     res_ok = _step_job({
-        "staging_run_dir": str(tmp_path / "r5"),
+        "staging_run_dir": str(tmp_path / "r5" / "run"),
+        "account_state_dir": str(acct_state),
         "settings": {"competition": "name-that-llm", "kaggle_owner": "zhitaoz"},
-        "item": {"key": "k2", "phase": "submit_pending", "kaggle_owner": "zhitaoz", "kernel_version": None, "submission_ref": None},
+        "item": {"key": "k2", "phase": "submit_pending", "kaggle_owner": "zhitaoz", "submission_csv": str(sub_csv), "kernel_version": None, "submission_ref": None},
         "promotion_meta": {
             "tier": "confirmed",
             "public_score": 0.735,

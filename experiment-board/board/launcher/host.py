@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from board.io_utils import read_regular_json_dict as _read_json_safe
 from board.launcher.memory import materialize_merged_bundle_via_t
 from board.launcher.schema import _build_darvin_judge_extra_argv, _redact_secrets
 from board.launcher.store import _atomic_write_json
@@ -22,22 +23,176 @@ def _host_pf_error(err: str) -> Dict[str, Any]:
     }
 
 
+def _parse_semver(raw: str) -> Optional[tuple[int, ...]]:
+    s = str(raw or "").strip().lstrip("vV")
+    if not s:
+        return None
+    parts = s.split(".")
+    nums: List[int] = []
+    for p in parts:
+        head = p.split("-", 1)[0].split("+", 1)[0]
+        if not head.isdigit():
+            return None
+        nums.append(int(head))
+    return tuple(nums) if nums else None
+
+
+def _load_runner_board_contract(script_path: Optional[Path], workdir: Optional[Path]) -> Optional[Dict[str, Any]]:
+    """Read structured `packaging/board_contract.v1.json` (v1.1.0+) next to runner root without touching .py source."""
+    roots: List[Path] = []
+    if workdir is not None:
+        roots.append(Path(workdir))
+    if script_path is not None:
+        sp = Path(script_path)
+        roots.append(sp.parent.parent)
+        roots.append(sp.parent)
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root)
+        if key in seen:
+            continue
+        seen.add(key)
+        cand = root / "packaging" / "board_contract.v1.json"
+        doc = _read_json_safe(cand)
+        if (
+            isinstance(doc, dict)
+            and doc.get("schema") == "rsi-board-contract/v1"
+            and isinstance(doc.get("capabilities"), dict)
+        ):
+            return doc
+    return None
+
+
+def _probe_legacy_runner_capabilities(
+    script_path: Optional[Path],
+    *,
+    workdir: Optional[Path] = None,
+    line: str = "kaggle",
+    is_frozen_snapshot: bool = False,
+) -> Dict[str, Any]:
+    """Isolated compatibility probe strictly for legacy frozen snapshots or pre-contract runners.
+
+    Never called on the new v1.1.0 contract / Darvin >=0.1.5 lockfile path.
+    """
+    def _read_txt(p: Optional[Path]) -> str:
+        if p is None:
+            return ""
+        try:
+            if p.is_file() and not p.is_symlink():
+                return p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return ""
+        return ""
+
+    script_txt = _read_txt(Path(script_path) if script_path is not None else None)
+    profile_txt = ""
+    if line == "kaggle":
+        cands: List[Path] = []
+        if workdir is not None:
+            cands.append(Path(workdir) / "integrations" / "gen2_thin" / "profile.py")
+        if script_path is not None:
+            cands.append(Path(script_path).resolve().parent.parent / "integrations" / "gen2_thin" / "profile.py")
+        for cand in cands:
+            txt = _read_txt(cand)
+            if txt:
+                profile_txt = txt
+                break
+
+    supports_profile = (not script_txt) or ("--profile" in script_txt) or not ("add_argument" in script_txt or "argparse" in script_txt)
+    supports_reset = "--context-reset" in script_txt
+    if line == "kaggle":
+        supports_mem_v2 = bool(
+            (profile_txt and ('"memory_bindings"' in profile_txt or '"context"' in profile_txt) and '"save_assets"' in profile_txt)
+            or ("memory_bindings" in script_txt or "# SUPPORTS_MEMORY_V2" in script_txt)
+        )
+        if profile_txt:
+            supports_borrow = ("gpu_borrow_mode" in profile_txt) and ("gpu_borrow_allow_idle_serving" in profile_txt)
+            supports_borrow_conc = "gpu_borrow_max_concurrent_jobs" in profile_txt
+            supports_pool = "pool_routing" in profile_txt
+        else:
+            supports_borrow = (not script_txt) or ("--gpu-borrow-mode" in script_txt or "gpu_borrow_mode" in script_txt) or not ("add_argument" in script_txt or "argparse" in script_txt)
+            supports_borrow_conc = (not script_txt) or ("--gpu-borrow-max-concurrent-jobs" in script_txt or "gpu_borrow_max_concurrent_jobs" in script_txt) or not ("add_argument" in script_txt or "argparse" in script_txt)
+            supports_pool = ("--judge-route-mode" in script_txt) or ("pool_routing" in script_txt)
+    else:
+        supports_mem_v2 = ("memory_bindings" in script_txt) or ("normalize_context" in script_txt) or ("# SUPPORTS_MEMORY_V2" in script_txt)
+        supports_borrow = False
+        supports_borrow_conc = False
+        supports_pool = ("--judge-route-mode" in script_txt) or ("pool_routing" in script_txt)
+
+    return {
+        "source": "legacy_snapshot_compat" if is_frozen_snapshot else "legacy_uncontracted_compat",
+        "contract_version": None,
+        "supports_host_profile": bool(supports_profile),
+        "supports_memory_v2": bool(supports_mem_v2),
+        "supports_context_reset": bool(supports_reset),
+        "supports_pool_routing": bool(supports_pool),
+        "supports_dynamic_gpu_borrow": bool(supports_borrow),
+        "supports_dynamic_gpu_borrow_concurrency": bool(supports_borrow_conc),
+    }
+
+
+def resolve_runner_capabilities(
+    script_path: Optional[Path],
+    *,
+    workdir: Optional[Path] = None,
+    line: str = "kaggle",
+    lock_file: Optional[Path] = None,
+    is_frozen_snapshot: bool = False,
+) -> Dict[str, Any]:
+    """Single canonical runner capability resolver.
+
+    New path reads ONLY structured JSON contracts (`packaging/board_contract.v1.json` v1.1.0+
+    or Darvin `gen2_thin.lock.json` >= 0.1.5) and NEVER inspects Python source literals.
+    Legacy frozen snapshots and pre-contract runners are isolated into `_probe_legacy_runner_capabilities`.
+    """
+    if not is_frozen_snapshot:
+        contract_doc = _load_runner_board_contract(script_path, workdir)
+        if contract_doc is not None:
+            ccaps = contract_doc.get("capabilities") or {}
+            mem_v2 = int(ccaps.get("purity_memory_v2") or 0) >= 1
+            pool_v2 = int(ccaps.get("quota_routing_v2") or 0) >= 1
+            return {
+                "source": "board_contract_json",
+                "contract_version": str(contract_doc.get("contract_version") or ""),
+                "supports_host_profile": True,
+                "supports_memory_v2": mem_v2,
+                "supports_context_reset": mem_v2,
+                "supports_pool_routing": pool_v2,
+                "supports_dynamic_gpu_borrow": (line == "kaggle"),
+                "supports_dynamic_gpu_borrow_concurrency": (line == "kaggle"),
+            }
+        if line == "darvin" and lock_file is not None:
+            ldoc = _read_json_safe(Path(lock_file))
+            if isinstance(ldoc, dict):
+                ver = _parse_semver(str(ldoc.get("version") or ""))
+                lcaps = ldoc.get("capabilities") if isinstance(ldoc.get("capabilities"), dict) else None
+                if ver is not None and ver >= (0, 1, 5):
+                    mem_v2 = bool(int(lcaps.get("purity_memory_v2", 1)) >= 1) if lcaps is not None else True
+                    pool_v2 = bool(int(lcaps.get("quota_routing_v2", 1)) >= 1) if lcaps is not None else True
+                    return {
+                        "source": "darvin_lock_json",
+                        "contract_version": str(ldoc.get("contract_version") or ""),
+                        "supports_host_profile": True,
+                        "supports_memory_v2": mem_v2,
+                        "supports_context_reset": mem_v2,
+                        "supports_pool_routing": pool_v2,
+                        "supports_dynamic_gpu_borrow": False,
+                        "supports_dynamic_gpu_borrow_concurrency": False,
+                    }
+
+    return _probe_legacy_runner_capabilities(
+        script_path,
+        workdir=workdir,
+        line=line,
+        is_frozen_snapshot=is_frozen_snapshot,
+    )
+
+
 def _script_supports_pool_routing(script_path: Optional[Path]) -> bool:
-    """Detect whether a runner script/package supports pool_routing in profile JSON / CLI."""
+    """Compatibility helper delegating to unified `resolve_runner_capabilities`."""
     if script_path is None:
         return False
-    try:
-        sp = Path(script_path)
-        profile_py = sp.resolve().parent.parent / "integrations" / "gen2_thin" / "profile.py"
-        if profile_py.is_file() and "pool_routing" in profile_py.read_text(encoding="utf-8", errors="ignore"):
-            return True
-        if sp.is_file():
-            txt = sp.read_text(encoding="utf-8", errors="ignore")
-            if "--judge-route-mode" in txt or "pool_routing" in txt:
-                return True
-    except OSError:
-        return False
-    return False
+    return bool(resolve_runner_capabilities(script_path)["supports_pool_routing"])
 
 
 def _host_profile_payload(profile: Dict[str, Any], *, supports_pool_routing: bool = True) -> Dict[str, Any]:
@@ -67,6 +222,7 @@ class LauncherHostMixin:
         startpoint: Dict[str, Any],
         resume_target: Optional[Dict[str, Any]],
         resolved: Dict[str, Any],
+        supports_pool_routing: Optional[bool] = None,
     ) -> List[str]:
         """Runner-specific CLI flags passed alongside `--profile <path>` (shared between preflight & live launch)."""
         extra: List[str] = []
@@ -100,7 +256,22 @@ class LauncherHostMixin:
                 extra.extend(["--startpoint-receipt-path", str(startpoint["receipt_path"])])
         if rk in {"darvin_ppt322_gen2", "darvin_word_delivery_gen2"} and "judge_preset" in resolved:
             extra.extend(_build_darvin_judge_extra_argv(resolved.get("judge_preset"), secrets_dir=self.secrets_dir, phanthy_api_key_file=getattr(self, "phanthy_api_key_file", None)))
-        if target["line"] == "darvin" and _script_supports_pool_routing(Path(target["script_path"]) if target.get("script_path") else None):
+        if supports_pool_routing is None:
+            t_caps = target.get("capabilities")
+            if isinstance(t_caps, dict) and "supports_pool_routing" in t_caps:
+                eff_pool_routing = bool(t_caps["supports_pool_routing"])
+            else:
+                eff_pool_routing = bool(
+                    resolve_runner_capabilities(
+                        Path(target["script_path"]) if target.get("script_path") else None,
+                        workdir=Path(target["workdir"]) if target.get("workdir") else None,
+                        line=str(target.get("line") or "darvin"),
+                        lock_file=Path(target["lock_file"]) if target.get("lock_file") else None,
+                    )["supports_pool_routing"]
+                )
+        else:
+            eff_pool_routing = bool(supports_pool_routing)
+        if target["line"] == "darvin" and eff_pool_routing:
             jrm = str(resolved.get("judge_route_mode") or "").strip()
             if jrm:
                 extra.extend(["--judge-route-mode", jrm])
@@ -121,6 +292,8 @@ class LauncherHostMixin:
         default_skills: bool = True,
         extra_argv: Sequence[str] = (),
         merged_bundle: Optional[Dict[str, Any]] = None,
+        wire_profile: Optional[Dict[str, Any]] = None,
+        supports_pool_routing: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Invoke authoritative Host `--profile <tmp> --preflight-only` and parse sanitized JSON (fail-closed on rc!=0/ok!=True)."""
         py_path = Path(target["python_path"])
@@ -131,10 +304,22 @@ class LauncherHostMixin:
         os.chmod(tmp_dir, 0o700)
         tmp_profile = tmp_dir / "profile.json"
         try:
-            pf_payload = _host_profile_payload(
-                launch_profile,
-                supports_pool_routing=_script_supports_pool_routing(script_path),
-            )
+            if wire_profile is not None:
+                pf_payload = dict(wire_profile)
+            else:
+                eff_pool = (
+                    bool(supports_pool_routing)
+                    if supports_pool_routing is not None
+                    else bool(
+                        resolve_runner_capabilities(
+                            script_path,
+                            workdir=Path(target["workdir"]) if target.get("workdir") else None,
+                            line=line,
+                            lock_file=Path(target["lock_file"]) if target.get("lock_file") else None,
+                        )["supports_pool_routing"]
+                    )
+                )
+                pf_payload = _host_profile_payload(launch_profile, supports_pool_routing=eff_pool)
             if isinstance(merged_bundle, dict):
                 mat, mat_err = materialize_merged_bundle_via_t(
                     merged_bundle,

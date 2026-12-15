@@ -8,15 +8,20 @@ Nice=15
 IOSchedulingClass=idle
 UMask=0077
 Environment=PYTHONUNBUFFERED=1
-# Optional secrets env file for non-AGY read-only LLM mode (KAGGLE_PHANROUTER_API_KEY / TRAJECTORY_OPS_LLM_API_KEY);
-# leading '-' ensures missing file never blocks deterministic fallback.
+# Optional secrets env file only for legacy --tech-memory-mode llm rollback (KAGGLE_PHANROUTER_API_KEY / TRAJECTORY_OPS_LLM_API_KEY);
+# leading '-' ensures missing file never blocks non-llm modes.
 EnvironmentFile=-%h/.config/rsi-secrets/rsi-lab-kaggle-provider.env
-# Install script writes Environment=PYTHONPATH=<repo_root> via drop-in or installed unit copy.
-# Default: safe --tech-memory-mode deterministic --cleanup-dry-run (easy rollback switch).
+# Install script writes WorkingDirectory=<repo_root> and Environment=PYTHONPATH=<repo_root> in the rendered unit copy.
+# Default: safe offline --tech-memory-mode deterministic --cleanup-dry-run (does not enable billing or live cleanup).
 ExecStart=/usr/bin/env python3 -m trajectory_ops.cli housekeep --lane live --bwlimit 50000 --tech-memory-mode deterministic --cleanup-dry-run
-# Optional read-only LLM organizer mode (GPU03 non-AGY phanrouter gateway; auto-falls back to deterministic on timeout/error/gate fail):
+# Future switch to agent mode (single-shot read-only tree editor via ~/.local/bin/codex or TRAJECTORY_OPS_AGENT_CMD;
+# fails closed to existing valid generation or host-only summary without legacy fallback; switch live only after Item 5 lake-write exit):
+# ExecStart=/usr/bin/env python3 -m trajectory_ops.cli housekeep --lane live --bwlimit 50000 --tech-memory-mode agent --cleanup-dry-run
+# Host-only off mode (skips technical memory synthesizer):
+# ExecStart=/usr/bin/env python3 -m trajectory_ops.cli housekeep --lane live --bwlimit 50000 --tech-memory-mode off --cleanup-dry-run
+# Explicit rollback to legacy read-only LLM organizer mode (GPU03 non-AGY phanrouter gateway; matches current live service):
 # ExecStart=/usr/bin/env python3 -m trajectory_ops.cli housekeep --lane live --bwlimit 50000 --tech-memory-mode llm --llm-endpoint http://172.28.4.3:4000/v1/chat/completions --llm-model phanrouter-PR-O-6.2-sol --llm-timeout-sec 180 --cleanup-dry-run
-# After 1 round of review & explicit owner approval, replace --cleanup-dry-run with --execute-cleanup:
+# After 1 round of review & explicit owner approval, replace --cleanup-dry-run with --execute-cleanup --cleanup-min-age-days 7:
 # ExecStart=/usr/bin/env python3 -m trajectory_ops.cli housekeep --lane live --bwlimit 50000 --tech-memory-mode deterministic --execute-cleanup --cleanup-min-age-days 7
 StandardOutput=journal
 StandardError=journal

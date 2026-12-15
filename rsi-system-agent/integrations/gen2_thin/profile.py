@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import math
 from pathlib import Path
@@ -44,12 +45,20 @@ SCHEMA_VERSION = "gen2-profile/v1"
 VALID_LINES = ("kaggle-live", "darvin", "rsi-research")
 STARTPOINT_MODES = ("warm", "greenfield", "resume")
 STARTPOINT_KINDS = ("clean_skeleton", "history_carryover")
+PURITY_TAGS: tuple[str, ...] = (
+    "greenfield_pure",
+    "custom_hybrid",
+    "warm_carryover",
+    "warm_stripped_clean",
+    "resume",
+)
 GPU_BORROW_MODES = ("dedicated", "cpu_dynamic_borrow")
 MAIN_ACCOUNT_NAME = "zhitaoz"
 DEFAULT_ALT_WORKER_ORIGIN = "http://127.0.0.1:8789"
 DEFAULT_ALT_WORKER_KEY_FILE = "~/.config/phanthy-local-api/api-key"
 DEFAULT_ALT_WORKER_MODEL = "claude-fable-5-2"
-ALLOWED_ALT_WORKER_MODELS = (DEFAULT_ALT_WORKER_MODEL, "claude-opus-5-5")
+KAGGLE_DEFAULT_ALT_WORKER_MODEL = "claude-opus-5-5"
+ALLOWED_ALT_WORKER_MODELS = (DEFAULT_ALT_WORKER_MODEL, KAGGLE_DEFAULT_ALT_WORKER_MODEL)
 DEFAULT_ALT_WORKER_QUOTA_URL = "http://127.0.0.1:8789/v1/quota"
 DEFAULT_ALT_WORKER_MAX_CALLS = 10
 DEFAULT_L1_MAX_CALLS = 200
@@ -94,25 +103,50 @@ CARRYOVER_MOUNT_TOKENS = (
     "baseline",
 )
 
-# Task-level empirically measured timeouts (avoid blind CLI default 600s on slow scorers like Quantum).
-TASK_TIMEOUT_TABLE: dict[str, dict[str, int]] = {
-    "google-verifiable-quantum-circuit-compilation": {"score_timeout": 1200, "delivery_timeout": 120},
-    "quantum": {"score_timeout": 1200, "delivery_timeout": 120},
-    "enveda-casmi26-molecule-id-mass-spectra": {"score_timeout": 900, "delivery_timeout": 300},
-    "enveda": {"score_timeout": 900, "delivery_timeout": 300},
-    "name-that-llm": {"score_timeout": 900, "delivery_timeout": 300},
-    "ntl": {"score_timeout": 900, "delivery_timeout": 300},
-    "obstacle270": {"score_timeout": 60, "delivery_timeout": 30},
-    "action314": {"score_timeout": 120, "delivery_timeout": 60},
-    "vop294": {"score_timeout": 120, "delivery_timeout": 60},
-    "face255": {"score_timeout": 120, "delivery_timeout": 60},
-    "asr277": {"score_timeout": 120, "delivery_timeout": 60},
-}
+# Pure-plumbing generic line defaults and bounds (Rule 0: zero competition-specific names in gen2_thin).
+TASK_TIMEOUT_TABLE: dict[str, dict[str, int]] = {}
+_REGISTERED_TASK_TIMEOUT_DEFAULTS: dict[str, dict[str, int]] = {}
 
 DEFAULT_LINE_TIMEOUTS: dict[str, dict[str, int]] = {
     "kaggle-live": {"score_timeout": 600, "delivery_timeout": 240},
     "darvin": {"score_timeout": 60, "delivery_timeout": 30},
+    "rsi-research": {"score_timeout": 600, "delivery_timeout": 240},
 }
+
+TIMEOUT_BOUNDS: dict[str, tuple[int, int]] = {
+    "score_timeout": (1, 14400),
+    "delivery_timeout": (1, 3600),
+}
+
+
+def register_task_timeout_defaults(table: Mapping[str, Mapping[str, int]]) -> None:
+    """Register ops-layer compatibility task timeouts into generic lookup (one-way ops -> thin)."""
+    validated: dict[str, dict[str, int]] = {}
+    for raw_key, vals in table.items():
+        key = str(raw_key or "").strip().casefold()
+        if not key or not isinstance(vals, Mapping):
+            continue
+        validated[key] = {
+            "score_timeout": validate_timeout_seconds(vals.get("score_timeout"), f"task_overrides.{key}.score_timeout"),
+            "delivery_timeout": validate_timeout_seconds(vals.get("delivery_timeout"), f"task_overrides.{key}.delivery_timeout"),
+        }
+    _REGISTERED_TASK_TIMEOUT_DEFAULTS.clear()
+    _REGISTERED_TASK_TIMEOUT_DEFAULTS.update(validated)
+
+
+def validate_timeout_seconds(value: Any, field: str, *, allow_none: bool = False) -> int | None:
+    """Strictly validate a timeout integer in bounds (rejects bool, float, str, <=0, out-of-range)."""
+    key = "delivery_timeout" if field.endswith("delivery_timeout") else "score_timeout"
+    min_val, max_val = TIMEOUT_BOUNDS[key]
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{field} must be an integer in [{min_val}, {max_val}]")
+    if type(value) is not int:
+        raise ValueError(f"{field} must be an integer")
+    if value < min_val or value > max_val:
+        raise ValueError(f"{field} must be in [{min_val}, {max_val}], got {value}")
+    return value
 
 _REQUIRED_TOP_KEYS = frozenset({
     "schema_version",
@@ -315,15 +349,70 @@ _SECRET_FIELD_SUBSTRINGS = (
 )
 
 
-def resolve_task_timeouts(competition_or_board: str, line: str = "kaggle-live") -> dict[str, int]:
-    """Return empirically measured score/delivery timeouts for a competition or Darvin board."""
+def _normalize_timeout_line(line: str | None) -> str:
+    low = str(line or "kaggle-live").strip().lower()
+    if low == "kaggle":
+        return "kaggle-live"
+    if low in DEFAULT_LINE_TIMEOUTS:
+        return low
+    return "kaggle-live"
+
+
+def _lookup_timeout_table(
+    competition_or_board: str,
+    table: Mapping[str, Mapping[str, int]] | None,
+) -> dict[str, Any] | None:
+    if not table:
+        return None
     key = str(competition_or_board or "").strip().casefold()
-    if key in TASK_TIMEOUT_TABLE:
-        return dict(TASK_TIMEOUT_TABLE[key])
-    for known, values in TASK_TIMEOUT_TABLE.items():
+    if not key:
+        return None
+    norm_map = {str(k).strip().casefold(): v for k, v in table.items() if str(k).strip() and isinstance(v, Mapping)}
+    if key in norm_map:
+        return dict(norm_map[key])
+    for known in sorted(norm_map.keys(), key=len, reverse=True):
         if known in key:
-            return dict(values)
-    return dict(DEFAULT_LINE_TIMEOUTS.get(line, DEFAULT_LINE_TIMEOUTS["kaggle-live"]))
+            return dict(norm_map[known])
+    return None
+
+
+def resolve_task_timeouts(
+    competition_or_board: str,
+    line: str = "kaggle-live",
+    *,
+    task_overrides: Mapping[str, Mapping[str, int]] | None = None,
+    task_defaults: Mapping[str, Any] | None = None,
+    explicit: Mapping[str, Any] | None = None,
+    frozen: Mapping[str, Any] | None = None,
+) -> dict[str, int]:
+    """Resolve per-field score_timeout/delivery_timeout with strict fail-closed validation.
+
+    Per-field precedence (only None/missing falls through; invalid non-None raises ValueError):
+      explicit > frozen (resume fallback for omitted fields) > task_defaults > task_overrides > line defaults
+    """
+    eff_line = _normalize_timeout_line(line)
+    line_defaults = DEFAULT_LINE_TIMEOUTS[eff_line]
+    table = task_overrides if task_overrides is not None else (
+        _REGISTERED_TASK_TIMEOUT_DEFAULTS if _REGISTERED_TASK_TIMEOUT_DEFAULTS else TASK_TIMEOUT_TABLE
+    )
+    compat_row = _lookup_timeout_table(competition_or_board, table)
+
+    resolved: dict[str, int] = {}
+    for field in ("score_timeout", "delivery_timeout"):
+        chosen: int | None = None
+        for layer_name, mapping in (
+            ("timing_budget", explicit),
+            ("frozen_policy", frozen),
+            ("task_defaults", task_defaults),
+            ("task_overrides", compat_row),
+        ):
+            if isinstance(mapping, Mapping) and field in mapping and mapping[field] is not None:
+                chosen = validate_timeout_seconds(mapping[field], f"{layer_name}.{field}")
+                break
+        if chosen is None:
+            chosen = int(line_defaults[field])
+        resolved[field] = chosen
+    return resolved
 
 
 def is_carryover_mount(mount_key: str, source_path: str | Path) -> bool:
@@ -512,8 +601,13 @@ def validate_submission_accounts(
     }
 
 
-def compute_purity_tag(startpoint: dict[str, Any]) -> tuple[str, list[str]]:
-    """Compute authoritative purity_tag and any hybrid/downgrade warnings from normalized startpoint."""
+def compute_purity_tag(
+    startpoint: dict[str, Any],
+    *,
+    memory: dict[str, Any] | None = None,
+    has_memory_sources: bool | None = None,
+) -> tuple[str, list[str]]:
+    """Compute authoritative purity_tag and any hybrid/downgrade warnings after full memory normalization."""
     mode = startpoint["mode"]
     warnings: list[str] = []
     if mode == "resume":
@@ -525,6 +619,11 @@ def compute_purity_tag(startpoint: dict[str, Any]) -> tuple[str, list[str]]:
         (startpoint["startpoint_path"] or startpoint["startpoint_id"])
         and startpoint.get("startpoint_kind") != "clean_skeleton"
     )
+    has_mem = (
+        bool(has_memory_sources)
+        if has_memory_sources is not None
+        else bool(isinstance(memory, dict) and memory.get("sources"))
+    )
     isolated = bool(startpoint["isolate_cache"])
 
     if mode == "greenfield":
@@ -535,6 +634,8 @@ def compute_purity_tag(startpoint: dict[str, Any]) -> tuple[str, list[str]]:
             tainted.append("dev_brief_next_attached")
         if has_hist_startpoint:
             tainted.append("historical_startpoint_attached")
+        if has_mem:
+            tainted.append("memory_sources_attached")
         if not isolated:
             tainted.append("isolate_cache=false")
         if not tainted:
@@ -546,7 +647,7 @@ def compute_purity_tag(startpoint: dict[str, Any]) -> tuple[str, list[str]]:
         return "custom_hybrid", warnings
 
     # mode == "warm"
-    if not has_tree and not has_brief_next and not has_hist_startpoint and isolated:
+    if not has_tree and not has_brief_next and not has_hist_startpoint and not has_mem and isolated:
         warnings.append(
             "warm mode has all historical carryover items detached and isolate_cache=true; tagged 'warm_stripped_clean'"
         )
@@ -591,7 +692,13 @@ def _without_retired_alt_worker_caps(alt):
     return cleaned
 
 
-def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
+def parse_profile(
+    raw: dict[str, Any],
+    *,
+    task_timeout_overrides: Mapping[str, Mapping[str, int]] | None = None,
+    task_defaults: Mapping[str, Any] | None = None,
+    frozen_timeouts: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Strictly parse, validate, and normalize a gen2-profile/v1 document (fail-closed)."""
     doc = dict(_require_dict(raw, "profile"))
     for key in ("network", "network_research"):
@@ -705,9 +812,6 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         "isolate_cache": isolate_cache,
         "public_data_allowlist": public_data_allowlist,
     }
-    purity_tag, sp_warnings = compute_purity_tag(startpoint)
-    startpoint["purity_tag"] = purity_tag
-    profile_warnings.extend(sp_warnings)
 
     # 3. resources
     raw_res = _require_dict(doc["resources"], "resources")
@@ -839,13 +943,20 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     early_finish = _opt_str(raw_tb.get("early_finish"), "timing_budget.early_finish") or "allow"
     if early_finish not in EARLY_FINISH_MODES:
         raise ValueError(f"timing_budget.early_finish must be one of {EARLY_FINISH_MODES}, got {early_finish!r}")
-    default_timeouts = resolve_task_timeouts(comp, line)
-    score_timeout = _opt_int(raw_tb.get("score_timeout"), "timing_budget.score_timeout", min_val=1)
-    if score_timeout is None:
-        score_timeout = default_timeouts["score_timeout"]
-    delivery_timeout = _opt_int(raw_tb.get("delivery_timeout"), "timing_budget.delivery_timeout", min_val=1)
-    if delivery_timeout is None:
-        delivery_timeout = default_timeouts["delivery_timeout"]
+    resolved_timeouts = resolve_task_timeouts(
+        comp,
+        line,
+        task_overrides=task_timeout_overrides,
+        task_defaults=task_defaults,
+        explicit={
+            k: raw_tb[k]
+            for k in ("score_timeout", "delivery_timeout")
+            if k in raw_tb
+        },
+        frozen=frozen_timeouts,
+    )
+    score_timeout = resolved_timeouts["score_timeout"]
+    delivery_timeout = resolved_timeouts["delivery_timeout"]
     eval_concurrency = _require_int(
         raw_tb.get("eval_concurrency", 2 if line == "kaggle-live" else 1),
         "timing_budget.eval_concurrency",
@@ -1053,7 +1164,12 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     alt_auth_header = _opt_str(raw_alt.get("auth_header"), "alt_worker.auth_header") or "x-api-key"
     if alt_auth_header not in ("x-api-key", "bearer"):
         raise ValueError("alt_worker.auth_header must be 'x-api-key' or 'bearer'")
-    alt_model = _opt_str(raw_alt.get("model"), "alt_worker.model") or DEFAULT_ALT_WORKER_MODEL
+    default_alt_model = (
+        KAGGLE_DEFAULT_ALT_WORKER_MODEL
+        if (line == "kaggle-live" and alt_enabled and is_live_mode and not raw_alt.get("accepted_upstream_models"))
+        else DEFAULT_ALT_WORKER_MODEL
+    )
+    alt_model = _opt_str(raw_alt.get("model"), "alt_worker.model") or default_alt_model
     if alt_model not in ALLOWED_ALT_WORKER_MODELS:
         raise ValueError(
             f"alt_worker.model is locked to controlled Phanthy models {ALLOWED_ALT_WORKER_MODELS!r} (never AGY/custom), got {alt_model!r}"
@@ -1365,8 +1481,9 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
         extra["memory_bindings"] = bindings
         if "memory_tree_path" in doc:
             extra["memory_tree_path"] = _require_str(doc["memory_tree_path"], "memory_tree_path")
-        if memory["sources"] and startpoint["mode"] == "greenfield":
-            purity_tag = startpoint["purity_tag"] = "custom_hybrid"
+    purity_tag, sp_warnings = compute_purity_tag(startpoint, memory=memory)
+    startpoint["purity_tag"] = purity_tag
+    profile_warnings.extend(sp_warnings)
     if "context" in doc:
         extra["context"] = normalize_context(doc["context"])
     if "save_assets" in raw_pr:
@@ -1418,7 +1535,13 @@ def parse_profile(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def load_profile(path: str | Path) -> dict[str, Any]:
+def load_profile(
+    path: str | Path,
+    *,
+    task_timeout_overrides: Mapping[str, Mapping[str, int]] | None = None,
+    task_defaults: Mapping[str, Any] | None = None,
+    frozen_timeouts: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"profile file not found: {p}")
@@ -1426,7 +1549,12 @@ def load_profile(path: str | Path) -> dict[str, Any]:
         raw = json.loads(p.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise ValueError(f"invalid JSON in profile {p}: {exc}") from None
-    return parse_profile(raw)
+    return parse_profile(
+        raw,
+        task_timeout_overrides=task_timeout_overrides,
+        task_defaults=task_defaults,
+        frozen_timeouts=frozen_timeouts,
+    )
 
 
 def redact_policy_for_output(obj: Any) -> Any:

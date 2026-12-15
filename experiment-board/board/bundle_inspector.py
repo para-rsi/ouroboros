@@ -8,8 +8,10 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from board.config import resolve_default_skills_dir
 from board.gen2 import _is_within_root, _read_json_safe, discover_gen2_run_dirs, resolve_gen2_run_dir_fast
 from board.launcher.memory import resolve_memory_plan
+from board.tree_handoff import resolve_u_local_dir_state, u_local_part_revoked
 
 MAX_BUNDLE_FILE_BYTES = 262144  # 256 KB hard cap
 MAX_SCAN_DEPTH = 4
@@ -453,8 +455,6 @@ def _build_run_sections(
     for extra_rel in (
         "work/NOTES.md",
         "trajectory/NOTES.md",
-        "u-local/DEV_BRIEF_NEXT.md",
-        "u-local/TREE_NEXT.md",
     ):
         cand = run_dir / extra_rel
         if cand.is_file():
@@ -463,6 +463,20 @@ def _build_run_sections(
                     run_doc_candidates.append(cand)
             except OSError:
                 pass
+
+    u_state = resolve_u_local_dir_state(run_dir / "u-local")
+    if u_state["ok"] and u_state["payload_dir"] is not None:
+        u_payload = Path(u_state["payload_dir"])
+        for fname, part_key in (("DEV_BRIEF_NEXT.md", "brief"), ("TREE_NEXT.md", "tree")):
+            if u_local_part_revoked(u_state["publish_state"], part_key):
+                continue
+            cand = u_payload / fname
+            if cand.is_file() and not cand.is_symlink():
+                try:
+                    if _is_within_root(cand.resolve(strict=True), run_dir):
+                        run_doc_candidates.append(cand)
+                except OSError:
+                    pass
 
     run_doc_items: List[Dict[str, Any]] = []
     seen_rel: Set[str] = set()
@@ -674,7 +688,7 @@ def _resolve_launcher_sections(
     launcher_mgr: Any,
     *,
     gen2_runs: Sequence[Dict[str, Any]],
-    default_skills_dir: Path,
+    default_skills_dir: Optional[Path] = None,
     target_id: str,
     startpoint_id: Optional[str] = None,
     default_skills: Optional[bool] = None,
@@ -805,10 +819,15 @@ def _resolve_launcher_sections(
                     })
                     root_map[sec_id] = (sk_p, [sk_p], None)
 
-    # When no operator override exists, follow each runner's frozen default.
-    if default_skills_dir == Path("/mnt/zt/disk4/runtimes/rsi-skills-2.0.0"):
-        version = "2.0.2" if target["line"] == "kaggle" else "2.0.1"
-        default_skills_dir = default_skills_dir.parent / f"rsi-skills-{version}" / "skills"
+    # Resolve methodology skills directory by business line, honoring explicit override or resume-frozen path.
+    frozen_skills_raw = target.get("frozen_skills_dir") or (
+        sp.get("frozen_skills_dir") if isinstance(sp, dict) else None
+    )
+    default_skills_dir = resolve_default_skills_dir(
+        target["line"],
+        override=default_skills_dir,
+        frozen_dir=Path(str(frozen_skills_raw)) if frozen_skills_raw else None,
+    )
 
     # 1. Default methodology skills pack
     if eff_default_skills:
@@ -1111,7 +1130,7 @@ def inspect_launcher_bundle(
     launcher_mgr: Any,
     *,
     gen2_runs: Sequence[Dict[str, Any]],
-    default_skills_dir: Path,
+    default_skills_dir: Optional[Path] = None,
     target_id: str,
     startpoint_id: Optional[str] = None,
     default_skills: Optional[bool] = None,
@@ -1141,7 +1160,7 @@ def inspect_launcher_bundle(
         default_skills_dir = _root_map["skills"][0]
     skills_detected: List[str] = []
     skills_sec = next((s for s in sections if s.get("id") == "skills" and s.get("enabled")), None)
-    if skills_sec is not None and default_skills_dir.is_dir():
+    if skills_sec is not None and default_skills_dir is not None and default_skills_dir.is_dir():
         for it in skills_sec.get("items") or []:
             if str(it.get("name") or "").lower() == "skill.md":
                 sp = (default_skills_dir / it["rel_path"]).resolve()
@@ -1182,7 +1201,7 @@ def read_launcher_bundle_file(
     launcher_mgr: Any,
     *,
     gen2_runs: Sequence[Dict[str, Any]],
-    default_skills_dir: Path,
+    default_skills_dir: Optional[Path] = None,
     target_id: str,
     section_id: str,
     rel_path: str,

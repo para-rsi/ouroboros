@@ -31,40 +31,6 @@ def _wait_for(predicate, timeout: float = 10.0) -> None:
     raise AssertionError("condition timed out")
 
 
-def test_eval_submit_first_empty_queue_returns_objective_facts(tmp_path):
-    work = tmp_path / "work"
-    work.mkdir()
-    (work / "cand.py").write_text("v = 1\n", encoding="utf-8")
-
-    release = tmp_path / "release"
-    gate = (
-        f"import pathlib, time\n"
-        f"while not pathlib.Path({str(release)!r}).exists(): time.sleep(0.02)\n"
-        f"print('{{\"dev_score\": 0.5}}')\n"
-    )
-    queue = EvalQueue(
-        tmp_path / "host",
-        work,
-        ("score", 5, 42),
-        time.time() + 60,
-        [("score", 15, lambda *_: [sys.executable, "-c", gate])],
-        concurrency=1,
-    )
-    try:
-        receipt = queue.submit({"artifact": "cand.py", "entry": "cand.py", "note": "first"})
-        assert receipt["state"] == "queued"
-        assert receipt["deduplicated"] is False
-        assert receipt["queued_count"] == 1
-        assert receipt["running_count"] == 0
-        assert receipt["max_concurrent"] == 1
-        assert receipt["last_completed_eval_seconds"] is None
-        release.touch()
-        _wait_for(lambda: queue.status(receipt["eval_id"])["state"] == "scored")
-    finally:
-        release.touch()
-        queue.close()
-
-
 def test_eval_submit_counts_running_and_queued_including_deduplicated(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
@@ -86,6 +52,12 @@ def test_eval_submit_counts_running_and_queued_including_deduplicated(tmp_path):
     )
     try:
         r1 = queue.submit({"artifact": "cand.py", "entry": "cand.py", "note": "c1"})
+        assert r1["state"] == "queued"
+        assert r1["deduplicated"] is False
+        assert r1["queued_count"] == 1
+        assert r1["running_count"] == 0
+        assert r1["max_concurrent"] == 1
+        assert r1["last_completed_eval_seconds"] is None
         _wait_for(lambda: queue.status(r1["eval_id"])["state"] == "running")
 
         (work / "cand.py").write_text("v = 2\n", encoding="utf-8")

@@ -448,42 +448,55 @@ def test_item128_p0_enveda_write_ban_p1_2_greenfield_p1_6_dr_lock_p1_7_alt_worke
     assert parsed_prof["alt_worker"]["accepted_upstream_models"] == ["claude-opus-5-5"]
 
 
-def test_ntl_route_b_releases_only_the_legacy_default_online_ban():
-    task = {
+def test_disabled_contract_or_rules_never_auto_authorized_by_competition_name():
+    # Original unmigrated NTL-shaped banned contract & rules MUST stay forbidden regardless of name/round_id/reason/pool.
+    banned_task = {
         "competition": "name-that-llm",
         "round_id": "ntl-oot15-v2.1",
+        "type": "type_c",
         "platform_submissions_disabled": True,
         "online_submit_allowed": False,
         "enable_platform": False,
-        "platform_submissions_disabled_reason": gen2_run._NTL_LEGACY_SUBMISSION_REASON,
+        "platform_submissions_disabled_reason": (
+            "Default online_submit=false for ntl-oot15-v2; requires explicit owner approval before enabling lilac1996."
+        ),
     }
-    rules = f"# Rules\n{gen2_run._NTL_LEGACY_WRITE_RULE}\nKeep the ruler unchanged.\n"
+    banned_rules = (
+        "# Rules\n"
+        "- **Online Submission Default**: `enable_platform=false` / `online_submit_allowed=false` by default in this "
+        "task contract (do not attempt platform writes until explicitly authorized by owner).\n"
+        "Keep the ruler unchanged.\n"
+    )
     profile = {
         "line": "kaggle-live",
         "startpoint": {"mode": "warm"},
         "submission": {"effective_enabled": True, "accounts": ["aodiwang"]},
     }
-    assert gen2_run._contract_forbids_platform_submission(task, profile=profile, rules_text=rules) is None
-    assert gen2_run._without_ntl_legacy_write_rule(rules) == "# Rules\nKeep the ruler unchanged.\n"
-    greenfield = {**profile, "startpoint": {"mode": "greenfield"}}
-    assert gen2_run._contract_forbids_platform_submission(task, profile=greenfield, rules_text=rules) is None
-
-    assert gen2_run._contract_forbids_platform_submission(task, rules_text=rules)
-    resume = {**profile, "startpoint": {"mode": "resume"}}
-    assert gen2_run._contract_forbids_platform_submission(task, profile=resume, rules_text=rules)
-    empty = {**profile, "submission": {"effective_enabled": True, "accounts": []}}
-    assert gen2_run._contract_forbids_platform_submission(task, profile=empty, rules_text=rules)
+    assert gen2_run._contract_forbids_platform_submission(banned_task, profile=profile, rules_text=banned_rules)
     assert gen2_run._contract_forbids_platform_submission(
-        {**task, "platform_submissions_disabled_reason": "operator paused online writes"}, profile=profile,
+        banned_task, profile={**profile, "startpoint": {"mode": "greenfield"}}, rules_text=banned_rules,
+    )
+    # Even if contract flags are cleared, write-ban prose in rules.md still fails closed.
+    migrated_task = {
+        "competition": "name-that-llm",
+        "round_id": "ntl-oot15-v2.1",
+        "type": "type_c",
+        "platform_submissions_disabled": False,
+        "online_submit_allowed": True,
+        "enable_platform": True,
+    }
+    assert gen2_run._contract_forbids_platform_submission(migrated_task, profile=profile, rules_text=banned_rules)
+    # Migrated contract + clean rules allows submissions under explicit profile authorization (and still respects profile ban).
+    clean_rules = "# Rules\nKeep the ruler unchanged.\n"
+    assert gen2_run._contract_forbids_platform_submission(migrated_task, profile=profile, rules_text=clean_rules) is None
+    assert gen2_run._contract_forbids_platform_submission(
+        migrated_task,
+        profile={**profile, "submission": {**profile["submission"], "platform_submissions_disabled": True}},
+        rules_text=clean_rules,
     )
     assert gen2_run._contract_forbids_platform_submission(
-        {**task, "competition": "enveda"}, profile=profile,
+        {**migrated_task, "workspace_snapshot": "snap-1"}, profile=profile, rules_text=clean_rules,
     )
-    assert gen2_run._contract_forbids_platform_submission(
-        task, profile=profile, rules_text=rules + "Platform submission disabled.",
-    )
-    profile["submission"]["platform_submissions_disabled"] = True
-    assert gen2_run._contract_forbids_platform_submission(task, profile=profile, rules_text=rules)
 
 
 def test_ntl_route_b_uses_ordered_pool_and_rejects_unavailable_accounts(tmp_path, monkeypatch):

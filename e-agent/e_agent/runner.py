@@ -740,13 +740,7 @@ def run_e_agent_session(
     if env_file is not None:
         mounted_for_rule0.append(env_file)
     if alert is not None:
-        ev = alert.get("evidence", {})
-        for key in ("t0_promotion_path", "candidate_artifacts_root"):
-            if isinstance(ev.get(key), str) and ev[key]:
-                mounted_for_rule0.append(ev[key])
-        for p in ev.get("eval_receipts_paths") or []:
-            if isinstance(p, str) and p:
-                mounted_for_rule0.append(p)
+        mounted_for_rule0.extend(_extract_alert_evidence_paths(alert))
 
     enforce_lane_policy(
         lane,
@@ -757,32 +751,10 @@ def run_e_agent_session(
 
     resolved_env_file, parsed_env_file, is_explicit_env_file = _resolve_env_file_plan(cmd_template, env_file)
 
-    resolved_specs: list[Path] = []
-    seen_specs: set[str] = set()
-    for raw_spec in spec_paths:
-        p = Path(raw_spec).expanduser().resolve()
-        if not p.exists():
-            raise FileNotFoundError(f"Spec path does not exist: {p}")
-        if str(p) not in seen_specs:
-            seen_specs.add(str(p))
-            resolved_specs.append(p)
-
-    resolved_ro: list[Path] = []
-    seen_ro: set[str] = set()
-    for raw_ro in read_only_paths:
-        p = Path(raw_ro).expanduser().resolve()
-        if not p.exists():
-            raise FileNotFoundError(f"Read-only path does not exist: {p}")
-        if str(p) not in seen_ro:
-            seen_ro.add(str(p))
-            resolved_ro.append(p)
-
-    all_ro: list[Path] = []
-    seen_all_ro: set[str] = set()
-    for p in (*resolved_specs, *resolved_ro):
-        if str(p) not in seen_all_ro:
-            seen_all_ro.add(str(p))
-            all_ro.append(p)
+    resolved_specs = _dedup_resolved_paths(spec_paths, require_exists=True, missing_label="Spec path")
+    resolved_ro = _dedup_resolved_paths(read_only_paths, require_exists=True, missing_label="Read-only path")
+    all_ro = _dedup_resolved_paths((*resolved_specs, *resolved_ro))
+    seen_specs = {str(p) for p in resolved_specs}
     extra_ro_for_bootstrap = [p for p in resolved_ro if str(p) not in seen_specs]
 
     resolved_locks = [Path(raw_lk).expanduser().resolve() for raw_lk in protect_locks]
@@ -1186,6 +1158,12 @@ def run_e_agent_session(
             "observed_cost": observed_cost,
         }
 
+    def _best_effort_observed_cost() -> float | None:
+        try:
+            return _extract_observed_cost_usd(resolved_out, None)
+        except Exception:
+            return None
+
     timed_out_after_deliverables = False
     if timed_out:
         try:
@@ -1194,11 +1172,7 @@ def run_e_agent_session(
         except BudgetExceededError:
             raise
         except (ContractError, AnchorLeakageError, OverfitGuardError, OSError, UnicodeDecodeError, ValueError) as exc:
-            best_effort_cost: float | None = None
-            try:
-                best_effort_cost = _extract_observed_cost_usd(resolved_out, None)
-            except Exception:
-                best_effort_cost = None
+            best_effort_cost = _best_effort_observed_cost()
             redacted_exc = _redact_text(str(exc), sensitive_values)
             _write_receipt(
                 "timeout",
@@ -1210,15 +1184,10 @@ def run_e_agent_session(
                 f"E Agent timed out after {timeout_sec}s (out_dir={resolved_out}; deliverables incomplete/invalid: {redacted_exc})"
             ) from exc
     elif returncode != 0:
-        best_effort_cost_fail: float | None = None
-        try:
-            best_effort_cost_fail = _extract_observed_cost_usd(resolved_out, None)
-        except Exception:
-            best_effort_cost_fail = None
         _write_receipt(
             "failed",
             timed_out_value=False,
-            observed_cost_usd_value=best_effort_cost_fail,
+            observed_cost_usd_value=_best_effort_observed_cost(),
         )
         redacted_stderr_head = redacted_stderr[:300]
         raise AgentExecutionError(
@@ -1333,7 +1302,29 @@ def _load_sidecar_state(sidecar_path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _collect_evidence_read_only_paths(alert: dict[str, Any]) -> list[Path]:
+def _dedup_resolved_paths(
+    paths: Sequence[Path | str],
+    *,
+    require_exists: bool = False,
+    only_existing: bool = False,
+    missing_label: str = "Path",
+) -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for raw in paths:
+        p = Path(raw).expanduser().resolve()
+        if require_exists and not p.exists():
+            raise FileNotFoundError(f"{missing_label} does not exist: {p}")
+        if only_existing and not p.exists():
+            continue
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _extract_alert_evidence_paths(alert: dict[str, Any]) -> list[str]:
     ev = alert.get("evidence") or {}
     candidates: list[str] = []
     for key in ("t0_promotion_path", "candidate_artifacts_root"):
@@ -1343,15 +1334,11 @@ def _collect_evidence_read_only_paths(alert: dict[str, Any]) -> list[Path]:
     for item in ev.get("eval_receipts_paths") or []:
         if isinstance(item, str) and item.strip():
             candidates.append(item.strip())
-    seen: set[str] = set()
-    existing: list[Path] = []
-    for raw in candidates:
-        p = Path(raw).expanduser().resolve()
-        s = str(p)
-        if s not in seen and p.exists():
-            seen.add(s)
-            existing.append(p)
-    return existing
+    return candidates
+
+
+def _collect_evidence_read_only_paths(alert: dict[str, Any]) -> list[Path]:
+    return _dedup_resolved_paths(_extract_alert_evidence_paths(alert), only_existing=True)
 
 
 _NON_RETRYABLE_ERRORS = (
@@ -1520,13 +1507,7 @@ def consume_alerts(
 
                 try:
                     ev_paths = _collect_evidence_read_only_paths(alert_doc)
-                    merged_ro: list[Path] = []
-                    seen_ro: set[str] = set()
-                    for raw_p in [*read_only_paths, *ev_paths]:
-                        rp = Path(raw_p).expanduser().resolve()
-                        if str(rp) not in seen_ro:
-                            seen_ro.add(str(rp))
-                            merged_ro.append(rp)
+                    merged_ro = _dedup_resolved_paths([*read_only_paths, *ev_paths])
 
                     run_res = run_e_agent_session(
                         mode="alert",

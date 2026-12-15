@@ -1,4 +1,5 @@
 """Kaggle task and fixed-prediction scoring contracts."""
+from collections.abc import Mapping
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import zipfile
 
 from gen2_harness.contracts import Evidence, Evaluator, artifact_hash, digest, local_path
@@ -16,20 +18,44 @@ from gen2_harness.gates import Deadline, ValidationLock, require
 
 from ._host import identifier, read_object
 from integrations.gen2_thin._gpu import GpuContract
+from integrations.gen2_thin.eval_queue import ALLOWED_SLICE_METRICS, ScoreSchemaError, sanitize_breakdown
+from integrations.gen2_thin.profile import validate_timeout_seconds
 
 LOCAL = Path('/mnt/zt/local')
 DIRECTIONS = {"maximize": 1, "minimize": -1}
 LIVE_FIELDS = {'web_search', 'asset_search', 'asset_request'}
 DIRECT_ZIP_TRACK_FIELDS = (
-    'status', 'score', 'num_qubits', 'toffoli_count', 'rotation_count',
+    'status', 'valid', 'score', 'num_qubits', 'toffoli_count', 'rotation_count',
     'worst_error_over_tolerance', 'repetition_factor', 'value_errors',
     'phase_errors', 'lambda_eff', 'metrics', 'resources',
 )
+DIRECT_ZIP_TRACK_METRICS = frozenset(
+    field for field in DIRECT_ZIP_TRACK_FIELDS if field not in ('status', 'valid', 'metrics', 'resources')
+) | ALLOWED_SLICE_METRICS
 DIRECT_ZIP_DELIVERY_FIELDS = (
     'valid', 'members', 'compressed_bytes', 'uncompressed_required_bytes',
     'solution_kind', 'findings', 'warnings',
 )
 _DATA_READY_OK_STATUSES = frozenset({'complete', 'completed', 'ok', 'ready'})
+CONTRACT_EVAL_TIMEOUT_FIELDS: tuple[str, ...] = ('score_timeout', 'delivery_timeout')
+
+
+def extract_contract_eval_timeouts(doc: Mapping[str, Any]) -> dict[str, int]:
+    """Strictly validate and extract per-field eval timeouts (eval_timeouts > top-level, never stage timeouts)."""
+    eval_to = doc.get('eval_timeouts')
+    extracted: dict[str, int] = {}
+    if eval_to is not None:
+        require(isinstance(eval_to, Mapping), 'eval_timeouts must be a JSON object')
+        unknown_et = sorted(set(eval_to.keys()) - set(CONTRACT_EVAL_TIMEOUT_FIELDS))
+        require(not unknown_et, f'eval_timeouts contains unknown field(s): {", ".join(unknown_et)}')
+        for field_name in CONTRACT_EVAL_TIMEOUT_FIELDS:
+            if field_name in eval_to and eval_to[field_name] is not None:
+                extracted[field_name] = int(validate_timeout_seconds(eval_to[field_name], f'eval_timeouts.{field_name}'))
+    for field_name in CONTRACT_EVAL_TIMEOUT_FIELDS:
+        if field_name in doc and doc[field_name] is not None:
+            validated = int(validate_timeout_seconds(doc[field_name], field_name))
+            extracted.setdefault(field_name, validated)
+    return extracted
 
 
 def check_data_ready_sentinel(sentinel_path: str | None) -> tuple[bool, str | None]:
@@ -67,65 +93,95 @@ def validate_zip_file(path: Path) -> Path:
     return candidate
 
 
-def _sanitize_direct_zip_breakdown(scored: dict) -> dict | None:
-    """Keep strictly aggregate non-leaky per-salt / per-track metrics from a direct_zip scorer."""
+def _sanitize_direct_zip_breakdown(
+    scored: dict,
+    *,
+    extra_metrics=(),
+    allowed_salts=None,
+) -> dict | None:
+    """Keep strictly aggregate non-leaky per-salt / per-track or flat top-level metrics from a direct_zip scorer."""
+    allowed = DIRECT_ZIP_TRACK_METRICS | frozenset(str(m) for m in (extra_metrics or ()) if isinstance(m, str))
     samples = scored.get('samples')
-    if isinstance(samples, list) and samples:
-        cleaned_samples = []
+    if isinstance(samples, list) and samples and allowed_salts:
+        normalized_samples = []
         for entry in samples[:32]:
             if not isinstance(entry, dict):
                 continue
             item = {}
             if 'salt' in entry:
-                item['salt'] = str(entry['salt'])[:64]
+                item['salt'] = entry['salt']
             if isinstance(entry.get('valid'), bool):
                 item['valid'] = entry['valid']
-            score = entry.get('score')
-            if type(score) in (int, float) and isfinite(score):
-                item['score'] = float(score)
-            tracks = {}
-            for key, value in entry.items():
-                if key in ('salt', 'valid', 'score') or not isinstance(value, dict):
-                    continue
-                if len(str(key)) > 64:
-                    continue
-                kept = {}
-                for field in DIRECT_ZIP_TRACK_FIELDS:
-                    if field not in value:
-                        continue
-                    v = value[field]
-                    if v is None or isinstance(v, (bool, int, str)):
-                        kept[field] = v
-                    elif isinstance(v, float) and isfinite(v):
-                        kept[field] = v
-                    elif isinstance(v, dict):
-                        sub = {
-                            str(sk): sv for sk, sv in v.items()
-                            if isinstance(sk, str) and (sv is None or isinstance(sv, (bool, int, str)) or (isinstance(sv, float) and isfinite(sv)))
-                        }
-                        if sub:
-                            kept[field] = sub
-                if kept:
-                    tracks[str(key)] = kept
+            if 'score' in entry:
+                item['score'] = entry['score']
+            tracks = {
+                str(key): value
+                for key, value in entry.items()
+                if key not in ('salt', 'valid', 'score') and isinstance(value, dict)
+            }
             if tracks:
                 item['tracks'] = tracks
             if item:
-                cleaned_samples.append(item)
-        if cleaned_samples:
-            return {'samples': cleaned_samples}
+                normalized_samples.append(item)
+        if normalized_samples:
+            cleaned = sanitize_breakdown(
+                {'samples': normalized_samples},
+                allowed_metrics=allowed,
+                allowed_salts=allowed_salts,
+            )
+            if cleaned is not None:
+                return cleaned
     raw_breakdown = scored.get('breakdown')
     if isinstance(raw_breakdown, dict) and raw_breakdown:
-        clean = {}
-        for key, value in raw_breakdown.items():
-            if not isinstance(key, str) or len(key) > 64:
-                continue
-            if value is None or isinstance(value, (bool, int, str)):
-                clean[key] = value
-            elif isinstance(value, float) and isfinite(value):
-                clean[key] = value
-        if clean:
-            return clean
+        # Fallback breakdown only permits flat allowlisted scalar aggregates; never nested samples.
+        return sanitize_breakdown(raw_breakdown, allowed_metrics=allowed, allowed_salts=None)
     return None
+
+
+def task_allowed_telemetry_salts(task_or_binding) -> tuple[str, ...]:
+    """Return contract-approved scalar salt identifiers for aggregate direct_zip breakdown telemetry."""
+    if task_or_binding is None:
+        return ()
+    raw_salts = None
+    schema = getattr(task_or_binding, 'schema', None)
+    if isinstance(schema, DirectZipSchema):
+        raw_salts = schema.document.get('salts')
+    task = getattr(task_or_binding, 'task', task_or_binding)
+    if raw_salts is None and getattr(task, 'type', None) == 'direct_zip':
+        cfg = getattr(task, 'direct_zip', None)
+        if isinstance(cfg, dict):
+            raw_salts = cfg.get('salts')
+    if not isinstance(raw_salts, (list, tuple)):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_salts:
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int):
+            norm = str(raw)
+        elif isinstance(raw, str):
+            norm = raw.strip()
+        else:
+            continue
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def task_allowed_telemetry_metrics(task: 'KaggleTask | None') -> tuple[str, ...]:
+    """Return adapter-authorized extra aggregate metric keys for Host eval telemetry."""
+    if task is None:
+        return ()
+    metrics: set[str] = set()
+    if task.type == 'direct_zip':
+        metrics.update(DIRECT_ZIP_TRACK_METRICS - ALLOWED_SLICE_METRICS)
+        cfg = task.direct_zip if isinstance(task.direct_zip, dict) else {}
+        extra = cfg.get('allowed_breakdown_metrics')
+        if isinstance(extra, (list, tuple)):
+            metrics.update(str(m) for m in extra if isinstance(m, str) and m.strip())
+    return tuple(sorted(metrics))
 
 
 def utc_epoch(value):
@@ -201,6 +257,9 @@ class KaggleTask:
     readonly: dict | None = None
     type_c: dict | None = None
     timeouts: dict | None = None
+    eval_timeouts: dict | None = None
+    score_timeout: int | None = None
+    delivery_timeout: int | None = None
     min_effect: float = 0.000001
     expose_val_residuals: bool = False
     full_test_samples: int | None = None
@@ -267,6 +326,11 @@ class KaggleTask:
         if self.type != 'direct_zip':
             require(isinstance(self.fixed_split, str) and bool(self.fixed_split.strip()),
                     'fixed split is required for csv and type_c tasks')
+        extract_contract_eval_timeouts({
+            'eval_timeouts': self.eval_timeouts,
+            'score_timeout': self.score_timeout,
+            'delivery_timeout': self.delivery_timeout,
+        })
         self.accounts
         self.gpu_contract
 
@@ -547,17 +611,31 @@ class TaskBinding:
                     except ValueError:
                         pass
                 raise ValueError(f'direct_zip scorer failed (rc={done.returncode}): {reason or "invalid candidate"}')
-            scored = read_object(out_json, 'direct_zip scorer output')
-        require(scored.get('valid') is not False, 'direct_zip candidate failed verification')
+            try:
+                scored = read_object(out_json, 'direct_zip scorer output')
+            except (OSError, ValueError):
+                raise ScoreSchemaError('invalid direct_zip score output') from None
+        if scored.get('valid') is False:
+            raise ValueError('direct_zip candidate failed verification')
         dev_score = scored.get('dev_score')
-        require(type(dev_score) in (int, float) and isfinite(dev_score), 'invalid development score')
+        if type(dev_score) not in (int, float) or not isfinite(dev_score):
+            raise ScoreSchemaError('invalid development score')
         proxy = scored.get('proxy_score')
         if proxy is not None and (type(proxy) not in (int, float) or not isfinite(proxy)):
-            proxy = None
+            raise ScoreSchemaError('invalid proxy score')
         result = {'dev_score': float(dev_score), 'proxy_score': float(proxy) if proxy is not None else None}
         if isinstance(scored.get('samples'), list) and scored['samples']:
             result['sample_count'] = len(scored['samples'])
-        breakdown = _sanitize_direct_zip_breakdown(scored)
+        extra_metrics = ()
+        if isinstance(self.task.direct_zip, dict):
+            raw_extra = self.task.direct_zip.get('allowed_breakdown_metrics')
+            if isinstance(raw_extra, (list, tuple)):
+                extra_metrics = tuple(str(m) for m in raw_extra if isinstance(m, str))
+        breakdown = _sanitize_direct_zip_breakdown(
+            scored,
+            extra_metrics=extra_metrics,
+            allowed_salts=task_allowed_telemetry_salts(self),
+        )
         if breakdown is not None:
             result['breakdown'] = breakdown
         return result
@@ -607,10 +685,19 @@ class TaskBinding:
                                   cwd=self.root, env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8',
                                                       'CUDA_VISIBLE_DEVICES': '', 'OMP_NUM_THREADS': '1'},
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
-            scored = json.loads(done.stdout)
-            require(type(scored['dev_score']) in (int, float) and isfinite(scored['dev_score']),
-                    'invalid development score')
-            return Evidence(target=scored['dev_score'], proxy=scored.get('proxy_score'), exact=parent is not None,
+            try:
+                scored = json.loads(done.stdout)
+            except ValueError:
+                raise ScoreSchemaError('invalid score output') from None
+            if not isinstance(scored, dict):
+                raise ScoreSchemaError('invalid score output')
+            dev_score = scored.get('dev_score')
+            if type(dev_score) not in (int, float) or not isfinite(dev_score):
+                raise ScoreSchemaError('invalid development score')
+            proxy = scored.get('proxy_score')
+            if proxy is not None and (type(proxy) not in (int, float) or not isfinite(proxy)):
+                raise ScoreSchemaError('invalid proxy score')
+            return Evidence(target=dev_score, proxy=proxy, exact=parent is not None,
                             ruler='development' if parent else None,
                             parent_sha256=artifact_hash(parent) if parent else None)
 

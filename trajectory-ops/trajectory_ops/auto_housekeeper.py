@@ -27,14 +27,17 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime
-import fcntl
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import stat
+import subprocess
+import sys
 import time
 from typing import Any, Callable, Iterator
 
@@ -45,19 +48,31 @@ from .common import (
     DEFAULT_STATE_ROOT,
     assert_confined_to,
     atomic_write_json,
+    bounded_file_lock,
     ensure_private_dir,
     extract_darvin_judge_config,
     file_lock,
     infer_lane,
+    norm_abs_path_str,
+    parse_exit_fact_protocol,
     paths_overlap,
+    publish_lock_path,
     read_json_object,
     sha256_file,
+    validate_exit_fact,
     validate_lane,
+    validate_launch_context,
     validate_no_symlink_ancestors,
     validate_single_segment,
     verify_run_sealed_exit,
 )
-from .note_synthesizer import resolve_llm_runtime_config
+from .post_run_ledger import (
+    publish_state_block_reason,
+    read_publish_state,
+    readonly_shared_lock,
+    resolve_u_local_generation,
+    resolve_u_local_root_for_artifact,
+)
 from .receipts import inspect_darvin_receipts, inspect_run_receipts, resolve_resumed_from_chain
 from .redactor import (
     ChainRedactionContext,
@@ -80,9 +95,14 @@ from .sidecar import (
     run_sidecar_archive,
 )
 from .u_local import (
+    _extract_judge_target_slug,
+    compute_expected_v2_prior_sources_digest,
     compute_external_receipt_fingerprint,
     discover_protected_darvin_online_receipt,
+    ensure_shared_u_local_candidate,
+    is_v2_save_assets_authorized,
     run_u_local,
+    verify_u_local_candidate_certification,
 )
 
 HOUSEKEEPER_STATUS_SCHEMA_VERSION = "stage-b-housekeeper-status-v1"
@@ -122,29 +142,20 @@ def validate_cleanup_min_age_days(min_age_days: float) -> float:
 
 
 @contextmanager
-def nonblocking_file_lock(lock_path: Path, *, confined_root: Path | None = None) -> Iterator[bool]:
+def nonblocking_file_lock(
+    lock_path: Path,
+    *,
+    confined_root: Path | None = None,
+    chmod_parent: bool = True,
+) -> Iterator[bool]:
     """Acquire non-blocking exclusive `flock` (`LOCK_EX | LOCK_NB`). Yields True if acquired, False if busy."""
-    lp = Path(lock_path)
-    ensure_private_dir(lp.parent, confined_root=confined_root)
-    if confined_root is not None:
-        assert_confined_to(lp, confined_root, allow_missing_leaf=True)
-    fd = os.open(lp, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    acquired = False
-    try:
-        os.fchmod(fd, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
-        except BlockingIOError:
-            acquired = False
+    with bounded_file_lock(
+        lock_path,
+        timeout_sec=0.0,
+        confined_root=confined_root,
+        chmod_parent=chmod_parent,
+    ) as acquired:
         yield acquired
-    finally:
-        if acquired:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        os.close(fd)
 
 
 def _append_audit_jsonl(
@@ -308,6 +319,33 @@ def _mount_overlaps_path(mount_sources: set[str], target_path: str | None) -> bo
     return False
 
 
+def _is_published_handoff_mount(mount_source: str, run_path_raw: str) -> bool:
+    """Return True ONLY when `mount_source` targets `<run_path>/u-local...` or `<run_path>/DEV_BRIEF_NEXT.md` (BASE-P1-2)."""
+    mn = os.path.normpath(mount_source)
+    rn = os.path.normpath(run_path_raw)
+    u_local_p = os.path.normpath(os.path.join(rn, "u-local"))
+    u_local_pref = u_local_p.rstrip("/") + "/"
+    brief_p = os.path.normpath(os.path.join(rn, "DEV_BRIEF_NEXT.md"))
+    return mn == u_local_p or mn.startswith(u_local_pref) or mn == brief_p
+
+
+def _mount_overlaps_run_body(mount_sources: set[str], run_path_raw: str | None) -> bool:
+    """Return True when any active container mount overlaps `run_path` body (excluding successor handoff mounts)."""
+    if not run_path_raw or not mount_sources:
+        return False
+    rn = os.path.normpath(run_path_raw)
+    rp = rn.rstrip("/") + "/"
+    for ms in mount_sources:
+        mn = os.path.normpath(ms)
+        mp = mn.rstrip("/") + "/"
+        if not (rn == mn or rn.startswith(mp) or mn.startswith(rp)):
+            continue
+        if _is_published_handoff_mount(mn, rn):
+            continue
+        return True
+    return False
+
+
 def discover_active_protected_run_ids(
     *,
     state_root: Path = DEFAULT_STATE_ROOT,
@@ -438,7 +476,9 @@ def discover_active_protected_run_ids(
             _add_protect(rid, "active_worker_container")
             continue
 
-        mount_active = _mount_overlaps_path(host_mounts, scratch_raw) or _mount_overlaps_path(host_mounts, run_path_raw)
+        mount_active = _mount_overlaps_path(host_mounts, scratch_raw) or _mount_overlaps_run_body(
+            host_mounts, run_path_raw
+        )
         if mount_active:
             _add_protect(rid, "active_worker_container_mount")
             continue
@@ -601,15 +641,16 @@ def resolve_run_explicit_memory_policy(
                 if isinstance(tp, str) and tp.strip():
                     p = Path(tp.strip())
                     if p.name == "TREE_NEXT.md" and p.parent.is_dir() and not p.parent.is_symlink():
-                        if p.parent not in prior_dirs:
-                            prior_dirs.append(p.parent)
-                            if p.parent.parent not in allowed_roots:
-                                allowed_roots.append(p.parent.parent)
+                        owner_u = resolve_u_local_root_for_artifact(p)
+                        if owner_u not in prior_dirs:
+                            prior_dirs.append(owner_u)
+                            if owner_u.parent not in allowed_roots:
+                                allowed_roots.append(owner_u.parent)
                         continue
                 rid_b = b.get("run_id")
                 if isinstance(rid_b, str) and rid_b.strip():
                     cand_u = Path(u_local_root) / rid_b.strip()
-                    if (cand_u / "U_REPORT.json").is_file() and not cand_u.is_symlink() and cand_u not in prior_dirs:
+                    if resolve_u_local_generation(cand_u, allow_legacy_flat=True)["ok"] and cand_u not in prior_dirs:
                         prior_dirs.append(cand_u)
         elif isinstance(memory_cfg, dict):
             for s in memory_cfg.get("sources") or []:
@@ -622,7 +663,7 @@ def resolve_run_explicit_memory_policy(
                 if not sid:
                     continue
                 cand_u = Path(u_local_root) / sid
-                if (cand_u / "U_REPORT.json").is_file() and not cand_u.is_symlink() and cand_u not in prior_dirs:
+                if resolve_u_local_generation(cand_u, allow_legacy_flat=True)["ok"] and cand_u not in prior_dirs:
                     prior_dirs.append(cand_u)
 
     explicit_auto_u_local: bool | None = None
@@ -659,7 +700,7 @@ def find_prior_u_local_dir(
     chain = resolve_resumed_from_chain(run_id, state_root=state_root)
     for anc in reversed(chain[:-1]):
         cand_dir = u_local_root / anc
-        if (cand_dir / "U_REPORT.json").is_file() and not cand_dir.is_symlink():
+        if resolve_u_local_generation(cand_dir, allow_legacy_flat=True)["ok"]:
             return cand_dir
 
     cur_state = state_root / run_id
@@ -678,7 +719,7 @@ def find_prior_u_local_dir(
         if not sib.is_dir() or sib.is_symlink() or sib.name == run_id or sib.name.startswith("_"):
             continue
         u_dir = u_local_root / sib.name
-        if not (u_dir / "U_REPORT.json").is_file() or u_dir.is_symlink():
+        if not resolve_u_local_generation(u_dir, allow_legacy_flat=True)["ok"]:
             continue
         try:
             s_run = read_json_object(sib / "RUN.json")
@@ -1663,13 +1704,17 @@ def evaluate_and_emit_ruler_alerts_for_run(
         return []
 
     alert_lane, alert_task = _resolve_alert_lane_and_task(judge_doc, housekeeper_lane)
-    t0p_path = Path(u_local_dir) / "T0_PROMOTION.json"
+    u_root = Path(u_local_dir)
     t0_promo: dict[str, Any] | None = None
-    if t0p_path.is_file() and not t0p_path.is_symlink():
-        try:
-            t0_promo = read_json_object(t0p_path)
-        except Exception:
-            t0_promo = None
+    with readonly_shared_lock(publish_lock_path(u_root)):
+        gen_alert = resolve_u_local_generation(u_root, allow_legacy_flat=True)
+        payload_alert = Path(gen_alert["payload_dir"]) if (gen_alert["ok"] and gen_alert["payload_dir"] is not None) else u_root
+        t0p_path = payload_alert / "T0_PROMOTION.json"
+        if t0p_path.is_file() and not t0p_path.is_symlink():
+            try:
+                t0_promo = read_json_object(t0p_path)
+            except Exception:
+                t0_promo = None
 
     darvin_online_path = (
         discover_protected_darvin_online_receipt(run_id, state_root=state_root)
@@ -1886,24 +1931,488 @@ def _needs_late_receipt_reprojection(
         state_root=state_root,
         lane=lane,
     )
-    u_report_path = Path(target_u_dir) / "U_REPORT.json"
-    if not u_report_path.is_file() or u_report_path.is_symlink():
-        return False, fp["digest"]
-    try:
-        urep = read_json_object(u_report_path)
-    except Exception:
-        return False, fp["digest"]
+    t_root = Path(target_u_dir)
+    with readonly_shared_lock(publish_lock_path(t_root)):
+        gen_reproj = resolve_u_local_generation(t_root, allow_legacy_flat=True)
+        if not gen_reproj["ok"] or gen_reproj["payload_dir"] is None:
+            return False, fp["digest"]
+        u_report_path = Path(gen_reproj["payload_dir"]) / "U_REPORT.json"
+        if not u_report_path.is_file() or u_report_path.is_symlink():
+            return False, fp["digest"]
+        try:
+            urep = read_json_object(u_report_path)
+            u_mtime = u_report_path.stat().st_mtime
+        except Exception:
+            return False, fp["digest"]
 
-    recorded_digest = urep.get("external_receipt_digest")
+    recorded_digest = urep.get("settlement_receipt_digest") or urep.get("external_receipt_digest")
     if isinstance(recorded_digest, str) and len(recorded_digest) == 64:
         return (fp["digest"] != recorded_digest), fp["digest"]
 
     # Backwards-compatible fallback for pre-Item-193 U_REPORT.json without external_receipt_digest
-    try:
-        u_mtime = u_report_path.stat().st_mtime
-    except OSError:
-        return False, fp["digest"]
     return (fp["max_mtime_epoch"] > u_mtime + 1.0), fp["digest"]
+
+
+_LEGACY_SCHEME_A_EFFECTIVE_MODES: frozenset[str] = frozenset(
+    {"deterministic", "llm", "fallback_deterministic_or_host_only"}
+)
+
+
+def _is_nonempty_regular_file(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size > 0
+
+
+def _inspect_existing_legacy_u_local(
+    u_dir: Path,
+    *,
+    run_id: str,
+    lane: str,
+    task: str,
+    tech_memory_mode: str,
+) -> dict[str, Any]:
+    """Read-only identity & artifact integrity check for an existing legacy U-Local directory.
+
+    Distinguishes certified ``agent_done`` from already-processed ``legacy_scheme_a_done``
+    (never falsely promotes legacy deterministic/llm results to agent) and treats missing,
+    corrupt, mismatched, or blocked outputs as incomplete.
+    """
+    empty: dict[str, Any] = {
+        "has_any_payload": False,
+        "corrupt_or_incomplete": False,
+        "has_u_report": False,
+        "agent_done": False,
+        "legacy_scheme_a_done": False,
+        "complete_for_mode": False,
+        "payload_dir": None,
+    }
+    if not u_dir.is_dir() or u_dir.is_symlink():
+        return empty
+    try:
+        has_entries = any(
+            p.name != "PUBLISH_STATE.json" and not p.name.startswith(".")
+            for p in u_dir.iterdir()
+        )
+    except OSError:
+        return {**empty, "has_any_payload": True, "corrupt_or_incomplete": True}
+    if not has_entries:
+        return empty
+
+    with readonly_shared_lock(publish_lock_path(u_dir)):
+        gen = resolve_u_local_generation(u_dir, allow_legacy_flat=True)
+        if not gen["ok"] or gen["payload_dir"] is None:
+            return {**empty, "has_any_payload": True, "corrupt_or_incomplete": True}
+        payload_dir = Path(gen["payload_dir"])
+        u_report_p = payload_dir / "U_REPORT.json"
+        if not _is_nonempty_regular_file(u_report_p):
+            return {**empty, "has_any_payload": True, "corrupt_or_incomplete": True, "payload_dir": payload_dir}
+        try:
+            urep = read_json_object(u_report_p)
+        except Exception:
+            return {**empty, "has_any_payload": True, "corrupt_or_incomplete": True, "payload_dir": payload_dir}
+
+        rep_lane = urep.get("lane")
+        rep_task = urep.get("task")
+        identity_ok = (
+            urep.get("run_id") == run_id
+            and (not isinstance(rep_lane, str) or not rep_lane or rep_lane == lane)
+            and (not isinstance(rep_task, str) or not rep_task or not task or rep_task == task)
+            and urep.get("status") in ("ok", "degraded")
+        )
+        has_brief = _is_nonempty_regular_file(payload_dir / "DEV_BRIEF_NEXT.md")
+        has_tree = _is_nonempty_regular_file(payload_dir / "TREE_NEXT.md")
+        t0_p = payload_dir / "T0_PROMOTION.json"
+        t0_ok = True
+        if t0_p.exists() or t0_p.is_symlink():
+            if not _is_nonempty_regular_file(t0_p):
+                t0_ok = False
+            else:
+                try:
+                    read_json_object(t0_p)
+                except Exception:
+                    t0_ok = False
+        host_only_valid = bool(identity_ok and has_brief and has_tree and t0_ok)
+        if not host_only_valid:
+            return {
+                **empty,
+                "has_any_payload": True,
+                "corrupt_or_incomplete": True,
+                "has_u_report": True,
+                "payload_dir": payload_dir,
+            }
+
+        tm_json_p = payload_dir / "TECH_MEMORY.json"
+        bundle_man_p = payload_dir / "readonly_notes_bundle/BUNDLE_MANIFEST.json"
+        scheme_a_files_ok = False
+        tm_present = tm_json_p.exists() or tm_json_p.is_symlink()
+        if tm_present:
+            if _is_nonempty_regular_file(tm_json_p) and _is_nonempty_regular_file(bundle_man_p):
+                try:
+                    read_json_object(tm_json_p)
+                    read_json_object(bundle_man_p)
+                    scheme_a_files_ok = True
+                except Exception:
+                    scheme_a_files_ok = False
+            if not scheme_a_files_ok:
+                return {
+                    **empty,
+                    "has_any_payload": True,
+                    "corrupt_or_incomplete": True,
+                    "has_u_report": True,
+                    "payload_dir": payload_dir,
+                }
+
+        tm_sum = urep.get("tech_memory_summary")
+        mode_eff = tm_sum.get("mode_effective") if isinstance(tm_sum, dict) else None
+        agent_gate = urep.get("agent_tree_verification")
+        agent_done = bool(
+            isinstance(tm_sum, dict)
+            and mode_eff == "agent"
+            and isinstance(agent_gate, dict)
+            and agent_gate.get("ok") is True
+            and has_tree
+        )
+        legacy_scheme_a_done = bool(
+            scheme_a_files_ok
+            and isinstance(tm_sum, dict)
+            and mode_eff in _LEGACY_SCHEME_A_EFFECTIVE_MODES
+        )
+        tm_fallback_done = bool(
+            isinstance(tm_sum, dict)
+            and tm_sum.get("fallback_used") is True
+            and tm_sum.get("mode_requested") == tech_memory_mode
+        )
+        off_done = tech_memory_mode == "off"
+        complete_for_mode = bool(agent_done or legacy_scheme_a_done or tm_fallback_done or off_done)
+        return {
+            "has_any_payload": True,
+            "corrupt_or_incomplete": False,
+            "has_u_report": True,
+            "agent_done": agent_done,
+            "legacy_scheme_a_done": legacy_scheme_a_done,
+            "complete_for_mode": complete_for_mode,
+            "payload_dir": payload_dir,
+        }
+
+
+LEGACY_HOOK_STOP_WINDOW_SEC: float = 360.0
+LEGACY_STAGING_QUIET_SEC: float = 30.0
+
+
+def discover_authorized_v2_launch_attempt(
+    *,
+    run_id: str,
+    run_path: Path,
+    state_dir: Path,
+    run_doc: dict[str, Any],
+    judge_doc: dict[str, Any],
+    lane: str,
+) -> dict[str, Any]:
+    """Discover an unambiguous, authorized v2 launch context under `<run_dir>.meta/<attempt_id>/u_local_launch.json`.
+
+    Never selects by directory mtime. Rejects pending_start/start_unknown/failed/ambiguous/non-writable attempts.
+    """
+    meta_root = run_path.parent / f"{run_path.name}.meta"
+    if not meta_root.is_dir() or meta_root.is_symlink():
+        return {"kind": "legacy"}
+
+    task = str(judge_doc.get("task") or "")
+    judge_slug = _extract_judge_target_slug(judge_doc)
+    wexit = run_doc.get("writer_exited_at")
+
+    # Collect authoritative attempt_id hint from RUN.json / LAUNCH_POLICY.json / RUN_MANIFEST.json if present
+    hinted_attempt_id: str | None = None
+    for cand_p in (
+        state_dir / "RUN.json",
+        state_dir / "LAUNCH_POLICY.json",
+        state_dir / "host" / "LAUNCH_POLICY.json",
+        run_path / "RUN_MANIFEST.json",
+    ):
+        if cand_p.is_file() and not cand_p.is_symlink():
+            try:
+                d = read_json_object(cand_p)
+                aid_val = d.get("attempt_id")
+                if isinstance(aid_val, str) and aid_val.strip():
+                    hinted_attempt_id = aid_val.strip()
+                    break
+            except Exception:
+                pass
+
+    saw_any_v2_launch_file = False
+    authorized_candidates: list[dict[str, Any]] = []
+    rejected_reasons: list[str] = []
+
+    for sub in sorted(meta_root.iterdir(), key=lambda p: p.name):
+        if not sub.is_dir() or sub.is_symlink() or sub.name.startswith("."):
+            continue
+        lc_p = sub / "u_local_launch.json"
+        if not lc_p.exists():
+            continue
+        saw_any_v2_launch_file = True
+        if lc_p.is_symlink() or not lc_p.is_file():
+            rejected_reasons.append("launch_context_symlink_or_nonfile")
+            continue
+        try:
+            lc_doc = read_json_object(lc_p)
+        except Exception:
+            rejected_reasons.append("launch_context_invalid_json")
+            continue
+        lc_ok, lc_err, lc_digest = validate_launch_context(
+            lc_doc,
+            expected_run_id=run_id,
+            expected_lane=lane,
+            expected_task=task,
+            expected_run_dir=run_path,
+            require_authorized_status=True,
+        )
+        if not lc_ok or lc_digest is None:
+            rejected_reasons.append(str(lc_err or "launch_context_invalid"))
+            continue
+        if lc_doc.get("attempt_id") != sub.name:
+            rejected_reasons.append("attempt_dir_name_mismatch")
+            continue
+        lc_slug = str(lc_doc.get("target_slug") or "").strip().lower()
+        if judge_slug and lc_slug and judge_slug != lc_slug:
+            rejected_reasons.append("target_slug_mismatch")
+            continue
+
+        # NEW-P0-1 / NEW-P1-4: Mandatory same-attempt successful exit fact with explicit generation_protocol!
+        ef_p = sub / "u_local_exit.json"
+        if not ef_p.exists():
+            rejected_reasons.append("missing_exit_fact")
+            continue
+        if ef_p.is_symlink() or not ef_p.is_file():
+            rejected_reasons.append("exit_fact_symlink_or_nonfile")
+            continue
+        try:
+            raw_ef = read_json_object(ef_p)
+        except Exception:
+            rejected_reasons.append("exit_fact_invalid_json")
+            continue
+        ef_proto = parse_exit_fact_protocol(raw_ef)
+        ef_ok, ef_err = validate_exit_fact(
+            raw_ef,
+            expected_run_id=run_id,
+            expected_attempt_id=sub.name,
+            expected_launch_cfg_digest=lc_digest,
+            expected_run_dir=run_path,
+            expected_writer_exited_at=wexit,
+            allowed_protocols=frozenset({"shared_v2", "legacy"}),
+        )
+        if not ef_ok:
+            rejected_reasons.append(str(ef_err or "exit_fact_invalid"))
+            continue
+        ef_doc: dict[str, Any] = raw_ef
+
+        # Also check post_run_receipt.json if present: non-completed status must not be authorized
+        pr_p = sub / "post_run_receipt.json"
+        if pr_p.is_file() and not pr_p.is_symlink():
+            try:
+                pr_doc = read_json_object(pr_p)
+                if pr_doc.get("status") not in (None, "completed"):
+                    rejected_reasons.append(f"post_run_receipt_status:{pr_doc.get('status')}")
+                    continue
+            except Exception:
+                pass
+
+        authorized_candidates.append(
+            {
+                "attempt_id": sub.name,
+                "meta_dir": sub,
+                "launch_context": lc_doc,
+                "launch_cfg_digest": lc_digest,
+                "exit_fact": ef_doc,
+                "generation_protocol": ef_proto,
+            }
+        )
+
+    if not saw_any_v2_launch_file:
+        return {"kind": "legacy"}
+
+    if not authorized_candidates:
+        return {"kind": "v2_unauthorized", "reasons": rejected_reasons}
+
+    chosen: dict[str, Any] | None = None
+    if len(authorized_candidates) == 1:
+        chosen = authorized_candidates[0]
+    else:
+        # Authoritative tie-breakers ONLY (never mtime!)
+        if hinted_attempt_id is not None:
+            matched = [c for c in authorized_candidates if c["attempt_id"] == hinted_attempt_id]
+            if len(matched) == 1:
+                chosen = matched[0]
+        if chosen is None:
+            return {"kind": "v2_ambiguous", "candidate_count": len(authorized_candidates)}
+
+    lc = chosen["launch_context"]
+    if lc.get("auto_u_local") is not True:
+        return {"kind": "v2_auto_disabled", "attempt_id": chosen["attempt_id"]}
+
+    chosen_proto = str(chosen.get("generation_protocol") or "unknown")
+    if chosen_proto == "legacy":
+        return {
+            "kind": "v2_legacy_cli",
+            "attempt_id": chosen["attempt_id"],
+            "meta_dir": chosen["meta_dir"],
+            "meta_root": meta_root,
+            "launch_context": lc,
+            "launch_cfg_digest": chosen["launch_cfg_digest"],
+            "exit_fact": chosen["exit_fact"],
+            "generation_protocol": "legacy",
+        }
+    if chosen_proto != "shared_v2":
+        return {"kind": "v2_unauthorized", "reasons": [f"unsupported_generation_protocol:{chosen_proto}"]}
+
+    expected_gen_lock = meta_root / ".u-local.gen.lock"
+    expected_cand_dir = chosen["meta_dir"] / "u-local-candidate"
+    raw_gl = lc.get("gen_lock_path")
+    raw_cd = lc.get("candidate_dir")
+    if (
+        not isinstance(raw_gl, str)
+        or norm_abs_path_str(raw_gl) != norm_abs_path_str(expected_gen_lock)
+        or not isinstance(raw_cd, str)
+        or norm_abs_path_str(raw_cd) != norm_abs_path_str(expected_cand_dir)
+    ):
+        return {"kind": "v2_unauthorized", "reasons": ["invalid_lock_or_candidate_path"]}
+
+    if expected_gen_lock.is_symlink() or expected_cand_dir.is_symlink():
+        return {"kind": "v2_unauthorized", "reasons": ["symlink_lock_or_candidate"]}
+
+    # Require writable shared candidate & lock parent before housekeeper may preemptively generate (v2 §2.3)
+    if not (os.access(meta_root, os.W_OK | os.X_OK) and os.access(chosen["meta_dir"], os.W_OK | os.X_OK)):
+        return {"kind": "v2_candidate_not_writable", "attempt_id": chosen["attempt_id"]}
+    if expected_cand_dir.exists() and not os.access(expected_cand_dir, os.W_OK | os.X_OK):
+        return {"kind": "v2_candidate_not_writable", "attempt_id": chosen["attempt_id"]}
+    if expected_gen_lock.exists() and not os.access(expected_gen_lock, os.R_OK | os.W_OK):
+        return {"kind": "v2_candidate_not_writable", "attempt_id": chosen["attempt_id"]}
+
+    return {
+        "kind": "v2_ready",
+        "attempt_id": chosen["attempt_id"],
+        "meta_dir": chosen["meta_dir"],
+        "meta_root": meta_root,
+        "gen_lock_path": expected_gen_lock,
+        "candidate_dir": expected_cand_dir,
+        "launch_context": lc,
+        "launch_cfg_digest": chosen["launch_cfg_digest"],
+        "exit_fact": chosen["exit_fact"],
+        "generation_protocol": "shared_v2",
+    }
+
+
+def _check_legacy_hook_quiescence(
+    *,
+    run_id: str,
+    run_path: Path,
+    run_doc: dict[str, Any],
+    active_cmdlines: list[str],
+    now_epoch: float,
+) -> tuple[bool, str | None]:
+    """Check whether a legacy run's post_run_hook has finished (v2 §2.4).
+
+    Prefers per-attempt `post_run_receipt.json`; otherwise waits out the 360s stop window and confirms
+    no active hook process and no actively-written staging directories without deleting old staging evidence.
+    """
+    meta_root = run_path.parent / f"{run_path.name}.meta"
+    if not meta_root.is_dir() or meta_root.is_symlink():
+        return True, None
+
+    hook_attempts: list[Path] = []
+    for sub in sorted(meta_root.iterdir(), key=lambda p: p.name):
+        if not sub.is_dir() or sub.is_symlink() or sub.name.startswith("."):
+            continue
+        if (sub / "post_run_hook.py").is_file() and not (sub / "post_run_hook.py").is_symlink():
+            hook_attempts.append(sub)
+    if not hook_attempts:
+        return True, None
+
+    # If any hook attempt has an active process running right now, wait!
+    for cmd in active_cmdlines:
+        if "post_run_hook.py" in cmd and (run_id in cmd or str(meta_root) in cmd):
+            return False, "legacy_hook_process_active"
+
+    # Prefer authoritative post_run_receipt.json when all hook attempts have one
+    pending_attempts: list[Path] = []
+    for att_dir in hook_attempts:
+        rec_p = att_dir / "post_run_receipt.json"
+        if rec_p.is_file() and not rec_p.is_symlink():
+            try:
+                rec_doc = read_json_object(rec_p)
+                if str(rec_doc.get("run_id") or "") == run_id:
+                    continue
+            except Exception:
+                pass
+        pending_attempts.append(att_dir)
+
+    if not pending_attempts:
+        return True, "legacy_post_run_receipt_verified"
+
+    wexit = run_doc.get("writer_exited_at")
+    if isinstance(wexit, (int, float)) and not isinstance(wexit, bool) and math.isfinite(float(wexit)):
+        if (now_epoch - float(wexit)) < LEGACY_HOOK_STOP_WINDOW_SEC:
+            return False, "legacy_hook_within_360s_window"
+
+    # Check staging directories in meta attempt dirs and run_path: only block if actively being modified!
+    staging_candidates: list[Path] = []
+    for att_dir in pending_attempts:
+        for pat in ("u-local-stage-*", ".staging_ulocal_*"):
+            staging_candidates.extend(att_dir.glob(pat))
+    if run_path.is_dir() and not run_path.is_symlink():
+        for pat in (".u-local.tmp.*", ".u-local.old.*", ".staging_ulocal_*"):
+            staging_candidates.extend(run_path.glob(pat))
+
+    for st_p in staging_candidates:
+        if st_p.is_symlink():
+            continue
+        try:
+            latest_mtime = st_p.stat().st_mtime
+            if st_p.is_dir():
+                for child in st_p.iterdir():
+                    try:
+                        cm = child.lstat().st_mtime
+                        if cm > latest_mtime:
+                            latest_mtime = cm
+                    except OSError:
+                        pass
+            if (now_epoch - latest_mtime) < LEGACY_STAGING_QUIET_SEC:
+                return False, "legacy_staging_still_writing"
+        except OSError:
+            continue
+
+    # Stale staging from exited hook past 360s window: do NOT delete old staging, do NOT permanently block!
+    return True, "legacy_stale_staging_quiesced"
+
+
+def _inspect_source_revocations(
+    *,
+    run_path: Path,
+    candidate_dir: Path | None,
+) -> dict[str, Any]:
+    """Strictly read-only inspection of source revocation flags under shared locks (NEW-P1-3)."""
+    combined = {
+        "revoked": False,
+        "tree_revoked": False,
+        "assets_revoked": False,
+        "pending_cancelled": False,
+        "invalid_state_file": False,
+    }
+    sources: list[tuple[Path, Path]] = []
+    run_u_dir = run_path / "u-local"
+    if run_u_dir.is_dir() and not run_u_dir.is_symlink():
+        sources.append((run_u_dir, publish_lock_path(run_u_dir)))
+    if candidate_dir is not None and candidate_dir.is_dir() and not candidate_dir.is_symlink():
+        sources.append((candidate_dir, publish_lock_path(candidate_dir)))
+
+    for sdir, slock in sources:
+        with readonly_shared_lock(slock):
+            ps = read_publish_state(sdir)
+        for k in combined:
+            if ps.get(k):
+                combined[k] = True
+    return combined
 
 
 def _is_u_local_dir_referenced_by_active_run(
@@ -1914,30 +2423,44 @@ def _is_u_local_dir_referenced_by_active_run(
     protected_ids: set[str],
     active_cmdlines: list[str],
     active_mount_sources: set[str],
+    run_path: Path | None = None,
 ) -> bool:
-    """Detect whether any active running round mounts or references `target_u_dir` as its input snapshot."""
-    target_norm = os.path.normpath(str(target_u_dir))
-    target_prefix = target_norm.rstrip("/") + "/"
-    rel_marker = f"u_local/{run_id}"
+    """Detect whether any active running round mounts or references EITHER lake `target_u_dir` OR `run_path/u-local` / `DEV_BRIEF_NEXT.md`."""
+    watched_norms: list[tuple[str, str]] = []
+    t_norm = os.path.normpath(str(target_u_dir))
+    watched_norms.append((t_norm, t_norm.rstrip("/") + "/"))
+    if run_path is not None and str(run_path):
+        ru_norm = os.path.normpath(str(Path(run_path) / "u-local"))
+        watched_norms.append((ru_norm, ru_norm.rstrip("/") + "/"))
+        rb_norm = os.path.normpath(str(Path(run_path) / "DEV_BRIEF_NEXT.md"))
+        watched_norms.append((rb_norm, rb_norm.rstrip("/") + "/"))
+
+    rel_markers = (f"u_local/{run_id}", f"{run_id}/u-local", f"{run_id}/DEV_BRIEF_NEXT.md")
 
     for cmd in active_cmdlines:
-        if target_norm in cmd or rel_marker in cmd:
+        if any(wn in cmd for wn, _ in watched_norms) or any(rm in cmd for rm in rel_markers):
             return True
 
-    if _mount_overlaps_path(active_mount_sources, target_norm):
-        return True
+    for wn, _ in watched_norms:
+        if _mount_overlaps_path(active_mount_sources, wn):
+            return True
 
     def _path_matches(val: Any) -> bool:
         if not isinstance(val, str) or not val.strip():
             return False
         pn = os.path.normpath(val.strip())
-        return pn == target_norm or pn.startswith(target_prefix) or target_norm.startswith(pn.rstrip("/") + "/")
+        pn_pref = pn.rstrip("/") + "/"
+        for wn, wpref in watched_norms:
+            if pn == wn or pn.startswith(wpref) or wn.startswith(pn_pref):
+                return True
+        return False
 
     for active_rid in protected_ids:
         if active_rid == run_id:
             continue
         adir = Path(state_root) / active_rid
-        for fname in ("JUDGE.json", "RUN.json"):
+        active_run_path: Path | None = None
+        for fname in ("JUDGE.json", "RUN.json", "LAUNCH_POLICY.json"):
             fp = adir / fname
             if not fp.is_file() or fp.is_symlink():
                 continue
@@ -1945,6 +2468,8 @@ def _is_u_local_dir_referenced_by_active_run(
                 doc = read_json_object(fp)
             except Exception:
                 continue
+            if fname == "RUN.json" and isinstance(doc.get("run_path"), str) and doc["run_path"]:
+                active_run_path = Path(doc["run_path"])
             if fname == "JUDGE.json":
                 for sec_key in ("kaggle", "darvin", "research"):
                     sec = doc.get(sec_key)
@@ -1958,12 +2483,39 @@ def _is_u_local_dir_referenced_by_active_run(
                 rf = doc.get("resumed_from")
                 if isinstance(rf, dict) and str(rf.get("prior_run_id") or "") == run_id:
                     return True
-                for key in ("prior_u_local_dir", "u_local_dir", "tree_path", "brief_path"):
+                for key in ("prior_u_local_dir", "u_local_dir", "tree_path", "brief_path", "memory_tree_path"):
                     if _path_matches(doc.get(key)):
                         return True
                 if isinstance(doc.get("readonly"), dict):
                     if any(_path_matches(v) for v in doc["readonly"].values()):
                         return True
+                mb = doc.get("memory_bindings")
+                if isinstance(mb, list):
+                    for row in mb:
+                        if isinstance(row, dict):
+                            if str(row.get("run_id") or "") == run_id:
+                                return True
+                            for k in ("tree_path", "brief_path", "u_local_dir"):
+                                if _path_matches(row.get(k)):
+                                    return True
+        if active_run_path is not None and active_run_path.is_dir() and not active_run_path.is_symlink():
+            rm_p = active_run_path / "RUN_MANIFEST.json"
+            if rm_p.is_file() and not rm_p.is_symlink():
+                try:
+                    rm_doc = read_json_object(rm_p)
+                    for key in ("memory_tree_path", "tree_path"):
+                        if _path_matches(rm_doc.get(key)):
+                            return True
+                    mb = rm_doc.get("memory_bindings")
+                    if isinstance(mb, list):
+                        for row in mb:
+                            if isinstance(row, dict) and (
+                                str(row.get("run_id") or "") == run_id
+                                or any(_path_matches(row.get(k)) for k in ("tree_path", "brief_path", "u_local_dir"))
+                            ):
+                                return True
+                except Exception:
+                    pass
 
     return False
 
@@ -2079,6 +2631,7 @@ def run_housekeeper_tick(
         active_mount_sources: set[str] = set(prot_info.get("_active_mount_sources") or ())
 
         if run_u_local_enabled:
+            eff_now_for_u_local = float(now_epoch) if now_epoch is not None else time.time()
             for rec in discovered:
                 if rec.run_id in protected_ids or rec.status != "verified_exited":
                     continue
@@ -2091,85 +2644,53 @@ def run_housekeeper_tick(
                 sealed_ok, _ = verify_run_sealed_exit(state_dir, rdoc, jdoc)
                 if not sealed_ok:
                     continue
+                raw_run_path = rdoc.get("run_path")
+                has_run_path = isinstance(raw_run_path, str) and bool(raw_run_path.strip())
+                run_path = Path(str(raw_run_path or ""))
+                run_u_dir = run_path / "u-local"
                 target_u_dir = eff_u_local_root / rec.run_id
-                u_report_p = target_u_dir / "U_REPORT.json"
-                has_existing_u_report = u_report_p.is_file() and not u_report_p.is_symlink()
-                already_scheme_a = (
-                    has_existing_u_report
-                    and (target_u_dir / "TECH_MEMORY.json").is_file()
-                    and (target_u_dir / "readonly_notes_bundle/BUNDLE_MANIFEST.json").is_file()
+                with readonly_shared_lock(publish_lock_path(target_u_dir)):
+                    target_gen = resolve_u_local_generation(target_u_dir, allow_legacy_flat=True)
+                target_payload = (
+                    Path(target_gen["payload_dir"])
+                    if (target_gen["ok"] and target_gen["payload_dir"] is not None)
+                    else target_u_dir
                 )
+                u_report_p = target_payload / "U_REPORT.json"
+                has_existing_u_report = bool(target_gen["ok"] and u_report_p.is_file() and not u_report_p.is_symlink())
                 is_reprojection = False
-                isolated_reprojection = False
-                effective_out_dir = target_u_dir
-                reproj_rev: str | None = None
                 receipt_digest: str | None = None
+                existing_is_agent = False
+                existing_u_dir: Path | None = None
 
-                if has_existing_u_report:
-                    try:
-                        existing_urep = read_json_object(u_report_p)
-                    except Exception:
-                        existing_urep = {}
-                    tm_sum = existing_urep.get("tech_memory_summary")
-                    tm_fallback_done = bool(
-                        isinstance(tm_sum, dict)
-                        and tm_sum.get("fallback_used") is True
-                        and tm_sum.get("mode_requested") == tech_memory_mode
-                    )
-                    agent_gate = existing_urep.get("agent_tree_verification")
-                    agent_done = bool(
-                        isinstance(tm_sum, dict)
-                        and tm_sum.get("mode_effective") == "agent"
-                        and isinstance(agent_gate, dict)
-                        and agent_gate.get("ok") is True
-                        and (target_u_dir / "TREE_NEXT.md").is_file()
-                    )
-                    already_complete = bool(
-                        agent_done or tm_fallback_done or tech_memory_mode == "off"
-                        or (already_scheme_a and tech_memory_mode != "agent")
-                    )
-                    needs_reproj, receipt_digest = _needs_late_receipt_reprojection(
-                        target_u_dir,
-                        state_dir=state_dir,
-                        run_doc=rdoc,
-                        judge_doc=jdoc,
-                        state_root=state_root,
-                        lane=lane,
-                    )
-                    if already_complete and not needs_reproj:
+                v2_info = discover_authorized_v2_launch_attempt(
+                    run_id=rec.run_id,
+                    run_path=run_path,
+                    state_dir=state_dir,
+                    run_doc=rdoc,
+                    judge_doc=jdoc,
+                    lane=lane,
+                )
+                v2_kind = str(v2_info.get("kind") or "legacy")
+                cand_dir_hint = v2_info.get("candidate_dir") if v2_kind == "v2_ready" else None
+
+                # Single revocation authority: strictly read-only inspection (zero cross-dir revocation sync!)
+                src_rev_state = _inspect_source_revocations(
+                    run_path=run_path,
+                    candidate_dir=cand_dir_hint,
+                )
+                dst_pub_state = read_publish_state(target_u_dir) if target_u_dir.is_dir() else {}
+                if (
+                    publish_state_block_reason(src_rev_state, check_tree_revoked=True, check_pending_cancelled=True) is not None
+                    or publish_state_block_reason(dst_pub_state, check_tree_revoked=True, check_pending_cancelled=True) is not None
+                ):
+                    if v2_kind == "v2_ready":
+                        with readonly_shared_lock(publish_lock_path(run_u_dir)):
+                            if resolve_u_local_generation(run_u_dir, allow_legacy_flat=True)["ok"]:
+                                alert_candidate_dirs.append((rec.run_id, run_u_dir))
+                    elif has_existing_u_report:
                         alert_candidate_dirs.append((rec.run_id, target_u_dir))
-                        continue
-                    is_reprojection = bool(needs_reproj)
-                    reproj_rev = (
-                        f"rev_{receipt_digest[:12]}"
-                        if is_reprojection
-                        else f"rev_{receipt_digest[:12]}_{tech_memory_mode}"
-                    )
-                    # Item #193 P1 #4: Protect ANY existing target_u_dir (Host-only OR Scheme A) mounted by an active round!
-                    if _is_u_local_dir_referenced_by_active_run(
-                        rec.run_id,
-                        target_u_dir,
-                        state_root=state_root,
-                        protected_ids=protected_ids,
-                        active_cmdlines=active_cmdlines,
-                        active_mount_sources=active_mount_sources,
-                    ):
-                        isolated_reprojection = True
-                        effective_out_dir = eff_u_local_root / "_reprojections" / rec.run_id / reproj_rev
-                        # Idempotent check: skip if this exact isolated revision was already projected (0 per-tick loop!)
-                        iso_rep_p = effective_out_dir / "U_REPORT.json"
-                        if iso_rep_p.is_file() and not iso_rep_p.is_symlink():
-                            try:
-                                iso_doc = read_json_object(iso_rep_p)
-                                iso_tm = iso_doc.get("tech_memory_summary")
-                                iso_mode_ok = is_reprojection or (
-                                    isinstance(iso_tm, dict) and iso_tm.get("mode_requested") == tech_memory_mode
-                                )
-                                if iso_doc.get("external_receipt_digest") == receipt_digest and iso_mode_ok:
-                                    alert_candidate_dirs.append((rec.run_id, effective_out_dir))
-                                    continue
-                            except Exception:
-                                pass
+                    continue
 
                 explicit_policy = resolve_run_explicit_memory_policy(
                     rec.run_id,
@@ -2178,11 +2699,422 @@ def run_housekeeper_tick(
                 )
                 if explicit_policy["explicit_auto_u_local"] is False:
                     continue
-                if explicit_policy["explicit_memory"]:
-                    prior_dirs_for_run: list[Path] = list(explicit_policy["prior_u_local_dirs"])
+
+                # Non-authorized / disabled / ambiguous / non-writable v2 attempts MUST fail-closed (0 model calls!)
+                if v2_kind in ("v2_unauthorized", "v2_ambiguous", "v2_auto_disabled", "v2_candidate_not_writable"):
+                    continue
+
+                # Item #431 v2 §5 single publication surface:
+                # Housekeeper NEVER writes v2 lake mirrors, NEVER writes `_reprojections/LATEST.json`,
+                # and NEVER expands permissions (never chmods `run_dir`).
+                # When an authorized sealed v2 run has an interrupted hook or stale external receipt,
+                # Housekeeper delegates to the existing authorized publisher (`meta_dir/post_run_hook.py`
+                # with existing launch/exit credentials and version-binding guard when present, or the
+                # shared `ensure_shared_u_local_candidate(..., publish_run_dir=run_path, non_blocking=True)`
+                # entrypoint) under `.u-local.gen.lock` + `.u-local.publish.lock`.
+                if v2_kind == "v2_ready":
+                    lc = v2_info["launch_context"]
+                    v2_task = str(jdoc.get("task") or "")
+                    v2_mode = str(lc["tech_memory_mode"])
+                    v2_prior_dirs = [Path(p) for p in lc["prior_u_local_dirs"]]
+                    v2_prior_roots = tuple(
+                        {p.parent.parent for p in v2_prior_dirs if p.parent.parent != p} | {eff_u_local_root}
+                    )
+                    v2_cand_save_assets = is_v2_save_assets_authorized(lc, lane=lane, task=v2_task)
+                    v2_allow_assets = bool(v2_cand_save_assets and not src_rev_state.get("assets_revoked"))
+
+                    cur_ext_fp = compute_external_receipt_fingerprint(
+                        state_dir,
+                        rdoc,
+                        jdoc,
+                        state_root=state_root,
+                        lane=lane,
+                    )
+                    receipt_digest = str(cur_ext_fp["digest"])
+                    ruler_rep_v2 = backtrack_run_eval_rulers(rec.run_id, state_root=state_root)
+                    expected_ruler_v2 = ruler_rep_v2.get("current_ruler_id")
+                    expected_jdig_v2 = ruler_rep_v2.get("source_judge_digest")
+                    _, exp_prior_digest = compute_expected_v2_prior_sources_digest(
+                        run_id=rec.run_id,
+                        run_path=run_path,
+                        state_root=state_root,
+                        lane=lane,
+                        task=v2_task,
+                        launch_context=lc,
+                        expected_ruler_id=expected_ruler_v2,
+                        allowed_prior_roots=v2_prior_roots,
+                        fallback_root=eff_u_local_root,
+                    )
+
+                    with readonly_shared_lock(publish_lock_path(run_u_dir)):
+                        run_u_gen = resolve_u_local_generation(run_u_dir, allow_legacy_flat=True)
+                        run_cert = (
+                            verify_u_local_candidate_certification(
+                                run_u_dir,
+                                run_id=rec.run_id,
+                                state_root=state_root,
+                                expected_lane=lane,
+                                expected_task=v2_task,
+                                expected_mode=v2_mode,
+                                launch_context=lc,
+                                exit_fact=v2_info["exit_fact"],
+                                expected_prior_sources_digest=exp_prior_digest,
+                                expected_external_receipt_digest=receipt_digest,
+                                expected_ruler_id=expected_ruler_v2,
+                                expected_judge_digest=expected_jdig_v2,
+                                expected_save_assets=v2_cand_save_assets,
+                                require_v2=True,
+                                require_exit_fact=True,
+                                check_tree_revoked=True,
+                                check_pending_cancelled=True,
+                            )
+                            if run_u_gen["ok"]
+                            else {"ok": False, "receipt_stale": False, "reasons": [str(run_u_gen.get("error_code") or "no_published_generation")]}
+                        )
+
+                    if run_cert["ok"]:
+                        alert_candidate_dirs.append((rec.run_id, run_u_dir))
+                        continue
+
+                    stale_only = bool(
+                        run_cert.get("receipt_stale") and run_cert.get("reasons") == ["external_receipt_digest_stale"]
+                    )
+                    if dry_run:
+                        u_local_runs_planned.append(
+                            {
+                                "run_id": rec.run_id,
+                                "attempt_id": v2_info["attempt_id"],
+                                "explicit_prior_mode": bool(lc["explicit_prior_mode"]),
+                                "prior_count": len(v2_prior_dirs),
+                                "action": (
+                                    "would_republish_late_receipt"
+                                    if stale_only
+                                    else "would_recover_v2_publish"
+                                ),
+                            }
+                        )
+                        if run_u_gen["ok"]:
+                            alert_candidate_dirs.append((rec.run_id, run_u_dir))
+                        continue
+
+                    # Never expand permissions or chmod run_dir: require pre-existing write access before delegating.
+                    run_writable = bool(
+                        run_path.is_dir()
+                        and not run_path.is_symlink()
+                        and os.access(run_path, os.W_OK | os.X_OK)
+                        and (
+                            not run_u_dir.exists()
+                            or (run_u_dir.is_dir() and not run_u_dir.is_symlink() and os.access(run_u_dir, os.W_OK | os.X_OK))
+                        )
+                    )
+                    if not run_writable:
+                        u_local_runs_processed.append(
+                            {
+                                "run_id": rec.run_id,
+                                "attempt_id": v2_info["attempt_id"],
+                                "generation_id": run_cert.get("generation_id"),
+                                "status": "blocked:run_dir_not_writable",
+                                "reprojected": False,
+                                "isolated_reprojection": False,
+                                "adopted_from_candidate": False,
+                            }
+                        )
+                        if run_u_gen["ok"]:
+                            alert_candidate_dirs.append((rec.run_id, run_u_dir))
+                        continue
+
+                    meta_dir_v2 = Path(v2_info["meta_dir"])
+                    hook_script = meta_dir_v2 / "post_run_hook.py"
+                    pre_gen_id = run_cert.get("generation_id")
+                    if hook_script.is_file() and not hook_script.is_symlink():
+                        hook_env = {
+                            **os.environ,
+                            "PYTHONDONTWRITEBYTECODE": "1",
+                            "RSI_POST_RUN_HOOK_REUSE_EXIT_FACT": "1",
+                            "RSI_POST_RUN_HOOK_NON_BLOCKING": "1",
+                        }
+                        try:
+                            hproc = subprocess.run(
+                                [sys.executable, "-B", str(hook_script)],
+                                env=hook_env,
+                                capture_output=True,
+                                text=True,
+                                timeout=240.0,
+                                check=False,
+                                shell=False,
+                            )
+                            h_stdout = (hproc.stdout or "").strip()
+                        except Exception as exc:
+                            hproc = None
+                            h_stdout = ""
+                            h_err = f"error:{type(exc).__name__}"
+                        else:
+                            h_err = None
+
+                        hook_lock_busy = False
+                        if h_stdout:
+                            try:
+                                h_out_doc = json.loads(h_stdout[h_stdout.find("{"):]) if "{" in h_stdout else {}
+                            except Exception:
+                                h_out_doc = {}
+                            hook_lock_busy = bool(
+                                (isinstance(h_out_doc, dict) and (h_out_doc.get("lock_busy") is True or h_out_doc.get("status") == "skipped_in_progress"))
+                                or '"lock_busy": true' in h_stdout
+                                or '"status": "skipped_in_progress"' in h_stdout
+                            )
+
+                        if h_err is not None:
+                            u_local_runs_processed.append(
+                                {
+                                    "run_id": rec.run_id,
+                                    "attempt_id": v2_info["attempt_id"],
+                                    "generation_id": pre_gen_id,
+                                    "status": h_err,
+                                    "reprojected": False,
+                                    "delegated_to_hook": True,
+                                }
+                            )
+                        elif hook_lock_busy:
+                            u_local_runs_processed.append(
+                                {
+                                    "run_id": rec.run_id,
+                                    "attempt_id": v2_info["attempt_id"],
+                                    "generation_id": pre_gen_id,
+                                    "status": "skipped_in_progress",
+                                    "reprojected": False,
+                                    "delegated_to_hook": True,
+                                }
+                            )
+                        else:
+                            rcpt_p = meta_dir_v2 / "post_run_receipt.json"
+                            rcpt_doc = (
+                                read_json_object(rcpt_p)
+                                if (rcpt_p.is_file() and not rcpt_p.is_symlink())
+                                else {}
+                            )
+                            sum_st = str(((rcpt_doc.get("summary") or {}).get("status")) or "")
+                            post_rec_dig: str | None = None
+                            with readonly_shared_lock(publish_lock_path(run_u_dir)):
+                                post_gen = resolve_u_local_generation(run_u_dir, allow_legacy_flat=True)
+                                if post_gen["ok"] and post_gen["payload_dir"] is not None:
+                                    post_urep_p = Path(post_gen["payload_dir"]) / "U_REPORT.json"
+                                    if post_urep_p.is_file() and not post_urep_p.is_symlink():
+                                        try:
+                                            post_urep = read_json_object(post_urep_p)
+                                            post_rec_dig = post_urep.get("settlement_receipt_digest") or post_urep.get("external_receipt_digest")
+                                        except Exception:
+                                            post_rec_dig = None
+                            post_gen_id = post_gen.get("generation_id") or rcpt_doc.get("generation_id")
+                            refreshed = bool(
+                                post_gen["ok"]
+                                and post_rec_dig == receipt_digest
+                                and (not stale_only or post_gen_id != pre_gen_id)
+                            )
+                            if (
+                                hproc is not None
+                                and hproc.returncode == 0
+                                and sum_st in ("ok", "degraded")
+                                and not refreshed
+                            ):
+                                # Hook exited 0 without refreshing generation/receipt (e.g. older hook swallowed lock_busy)
+                                u_local_runs_processed.append(
+                                    {
+                                        "run_id": rec.run_id,
+                                        "attempt_id": v2_info["attempt_id"],
+                                        "generation_id": pre_gen_id,
+                                        "status": "skipped_in_progress",
+                                        "reprojected": False,
+                                        "isolated_reprojection": False,
+                                        "adopted_from_candidate": False,
+                                        "delegated_to_hook": True,
+                                    }
+                                )
+                            else:
+                                ok_pub = bool(
+                                    refreshed
+                                    and (
+                                        sum_st in ("ok", "degraded")
+                                        or (hproc is not None and hproc.returncode == 0 and not sum_st)
+                                    )
+                                )
+                                did_reproj = bool(ok_pub and stale_only)
+                                if did_reproj:
+                                    u_local_reprojected_count += 1
+                                u_local_runs_processed.append(
+                                    {
+                                        "run_id": rec.run_id,
+                                        "attempt_id": v2_info["attempt_id"],
+                                        "generation_id": post_gen_id,
+                                        "status": sum_st or ("ok" if ok_pub else f"rc={hproc.returncode if hproc else 'err'}"),
+                                        "reprojected": did_reproj,
+                                        "isolated_reprojection": False,
+                                        "adopted_from_candidate": bool(rcpt_doc.get("reused_candidate")),
+                                        "delegated_to_hook": True,
+                                    }
+                                )
+                            if post_gen["ok"]:
+                                alert_candidate_dirs.append((rec.run_id, run_u_dir))
+                        continue
+
+                    # Direct authorized publisher path (when no post_run_hook.py script is present in meta_dir):
+                    # reuses the exact same launch_context, exit_fact, .u-local.gen.lock (LOCK_NB), and .u-local.publish.lock.
+                    darvin_online_p = (
+                        discover_protected_darvin_online_receipt(rec.run_id, state_root=state_root)
+                        if v2_task == "darvin"
+                        else None
+                    )
+                    cand_res = ensure_shared_u_local_candidate(
+                        run_id=rec.run_id,
+                        candidate_dir=v2_info["candidate_dir"],
+                        gen_lock_path=v2_info["gen_lock_path"],
+                        state_root=state_root,
+                        launch_context=lc,
+                        exit_fact=v2_info["exit_fact"],
+                        blocking_timeout_sec=None,
+                        non_blocking=True,
+                        allowed_prior_roots=v2_prior_roots,
+                        darvin_online_receipt_path=darvin_online_p,
+                        publish_run_dir=run_path,
+                        publish_handoff_dir=meta_dir_v2,
+                    )
+                    if cand_res.get("lock_busy"):
+                        u_local_runs_processed.append(
+                            {
+                                "run_id": rec.run_id,
+                                "attempt_id": v2_info["attempt_id"],
+                                "generation_id": run_cert.get("generation_id"),
+                                "status": "skipped_in_progress",
+                                "reprojected": False,
+                                "isolated_reprojection": False,
+                                "adopted_from_candidate": False,
+                            }
+                        )
+                        continue
+                    pres = cand_res.get("publish_result") if isinstance(cand_res.get("publish_result"), dict) else {}
+                    if cand_res.get("status") in ("ok", "degraded") and pres.get("ok") is True:
+                        did_reproj = bool(stale_only or cand_res.get("settlement_reprojected"))
+                        if did_reproj:
+                            u_local_reprojected_count += 1
+                        u_local_runs_processed.append(
+                            {
+                                "run_id": rec.run_id,
+                                "attempt_id": v2_info["attempt_id"],
+                                "generation_id": pres.get("generation_id") or cand_res.get("generation_id"),
+                                "status": str(cand_res.get("status") or "ok"),
+                                "reprojected": did_reproj,
+                                "isolated_reprojection": False,
+                                "adopted_from_candidate": bool(cand_res.get("reused_candidate")),
+                            }
+                        )
+                        alert_candidate_dirs.append((rec.run_id, run_u_dir))
+                    else:
+                        ec = pres.get("error_code") or cand_res.get("blocked_reason") or cand_res.get("status") or "v2_publish_failed"
+                        u_local_runs_processed.append(
+                            {
+                                "run_id": rec.run_id,
+                                "attempt_id": v2_info["attempt_id"],
+                                "generation_id": run_cert.get("generation_id"),
+                                "status": f"blocked:{ec}",
+                                "reprojected": False,
+                                "isolated_reprojection": False,
+                                "adopted_from_candidate": False,
+                            }
+                        )
+                        if run_u_gen["ok"]:
+                            alert_candidate_dirs.append((rec.run_id, run_u_dir))
+                    continue
+
+                # Legacy run path (`v2_kind in ("legacy", "v2_legacy_cli")`):
+                # Recognize verifiable completed legacy outputs in lake `target_u_dir` OR `run_dir/u-local`
+                # (mode switches never re-run already-processed legacy Scheme A / agent runs while receipt is unchanged;
+                # never falsely promotes legacy Scheme A to `existing_is_agent`; corrupt/mismatched/late-receipt still runs).
+                legacy_task = str(jdoc.get("task") or "")
+                target_info = _inspect_existing_legacy_u_local(
+                    target_u_dir,
+                    run_id=rec.run_id,
+                    lane=lane,
+                    task=legacy_task,
+                    tech_memory_mode=tech_memory_mode,
+                )
+                run_info = (
+                    _inspect_existing_legacy_u_local(
+                        run_u_dir,
+                        run_id=rec.run_id,
+                        lane=lane,
+                        task=legacy_task,
+                        tech_memory_mode=tech_memory_mode,
+                    )
+                    if (has_run_path and run_u_dir != target_u_dir)
+                    else {"has_any_payload": False, "corrupt_or_incomplete": False, "has_u_report": False, "agent_done": False, "legacy_scheme_a_done": False, "complete_for_mode": False, "payload_dir": None}
+                )
+                chosen_info: dict[str, Any] | None = None
+                if not target_info["corrupt_or_incomplete"]:
+                    if target_info["complete_for_mode"]:
+                        existing_u_dir = target_u_dir
+                        chosen_info = target_info
+                    elif (not target_info["has_any_payload"]) and run_info["complete_for_mode"]:
+                        existing_u_dir = run_u_dir
+                        chosen_info = run_info
+                    elif target_info["has_u_report"]:
+                        existing_u_dir = target_u_dir
+                        chosen_info = target_info
+
+                if existing_u_dir is not None and chosen_info is not None:
+                    existing_is_agent = bool(chosen_info["agent_done"])
+                    already_complete = bool(chosen_info["complete_for_mode"])
+                    needs_reproj, receipt_digest = _needs_late_receipt_reprojection(
+                        existing_u_dir,
+                        state_dir=state_dir,
+                        run_doc=rdoc,
+                        judge_doc=jdoc,
+                        state_root=state_root,
+                        lane=lane,
+                    )
+                    if already_complete and not needs_reproj:
+                        alert_candidate_dirs.append((rec.run_id, existing_u_dir))
+                        continue
+                    is_reprojection = bool(needs_reproj)
+
+                quiescent, quiesce_reason = _check_legacy_hook_quiescence(
+                    run_id=rec.run_id,
+                    run_path=run_path,
+                    run_doc=rdoc,
+                    active_cmdlines=active_cmdlines,
+                    now_epoch=eff_now_for_u_local,
+                )
+                if not quiescent:
+                    u_local_runs_processed.append(
+                        {
+                            "run_id": rec.run_id,
+                            "status": "skipped_legacy_hook_active",
+                            "reason": quiesce_reason,
+                            "reprojected": False,
+                            "isolated_reprojection": False,
+                        }
+                    )
+                    continue
+
+                v2_legacy_lc = v2_info.get("launch_context") if v2_kind == "v2_legacy_cli" else None
+                if isinstance(v2_legacy_lc, dict) and v2_legacy_lc.get("explicit_prior_mode") is True:
+                    prior_dirs_for_run = [Path(p) for p in v2_legacy_lc.get("prior_u_local_dirs") or []]
+                    prior_dir = prior_dirs_for_run[0] if len(prior_dirs_for_run) == 1 else None
+                    prior_rid = prior_dirs_for_run[0].name if prior_dirs_for_run else None
+                    eff_prior_roots = tuple(
+                        {p.parent.parent for p in prior_dirs_for_run if p.parent.parent != p} | {eff_u_local_root}
+                    )
+                    legacy_explicit_prior = True
+                    legacy_frozen_tree = (
+                        Path(v2_legacy_lc["frozen_tree_path"]) if v2_legacy_lc.get("frozen_tree_path") else None
+                    )
+                    legacy_save_assets = v2_legacy_lc.get("save_assets")
+                elif explicit_policy["explicit_memory"]:
+                    prior_dirs_for_run = list(explicit_policy["prior_u_local_dirs"])
                     prior_dir = prior_dirs_for_run[0] if len(prior_dirs_for_run) == 1 else None
                     prior_rid = prior_dirs_for_run[0].name if prior_dirs_for_run else None
                     eff_prior_roots = tuple(explicit_policy["allowed_prior_roots"])
+                    legacy_explicit_prior = True
+                    legacy_frozen_tree = explicit_policy["frozen_tree_path"]
+                    legacy_save_assets = explicit_policy["explicit_save_assets"]
                 else:
                     prior_dir = find_prior_u_local_dir(
                         rec.run_id,
@@ -2193,37 +3125,35 @@ def run_housekeeper_tick(
                     prior_dirs_for_run = [prior_dir] if prior_dir is not None else []
                     prior_rid = prior_dir.name if prior_dir is not None else None
                     eff_prior_roots = (eff_u_local_root,)
+                    legacy_explicit_prior = False
+                    legacy_frozen_tree = explicit_policy["frozen_tree_path"]
+                    legacy_save_assets = explicit_policy["explicit_save_assets"]
                 if dry_run:
-                    if is_reprojection:
-                        action_label = (
-                            "would_reproject_late_receipt_isolated"
-                            if isolated_reprojection
-                            else "would_reproject_late_receipt"
-                        )
-                    elif isolated_reprojection:
-                        action_label = "would_upgrade_scheme_a_isolated"
-                    else:
-                        action_label = "would_run_scheme_a_u_local"
+                    action_label = "would_reproject_late_receipt" if is_reprojection else "would_run_scheme_a_u_local"
                     plan_entry: dict[str, Any] = {
                         "run_id": rec.run_id,
                         "prior_run_id": prior_rid,
-                        "explicit_prior_mode": bool(explicit_policy["explicit_memory"]),
+                        "explicit_prior_mode": legacy_explicit_prior,
                         "prior_count": len(prior_dirs_for_run),
                         "action": action_label,
                     }
-                    if reproj_rev is not None:
-                        plan_entry["reprojection_rev"] = reproj_rev
                     u_local_runs_planned.append(plan_entry)
-                    if has_existing_u_report:
-                        alert_candidate_dirs.append((rec.run_id, target_u_dir))
+                    if existing_u_dir is not None:
+                        alert_candidate_dirs.append((rec.run_id, existing_u_dir))
                     continue
 
                 try:
-                    eff_llm_endpoint, eff_llm_model, eff_llm_timeout = resolve_llm_runtime_config(
-                        llm_endpoint=llm_endpoint,
-                        llm_model=llm_model,
-                        llm_timeout_sec=llm_timeout_sec,
-                    )
+                    eff_mode_legacy = "agent" if (is_reprojection and existing_is_agent) else tech_memory_mode
+                    if eff_mode_legacy not in ("agent", "off"):
+                        from .note_synthesizer import resolve_llm_runtime_config
+
+                        eff_llm_endpoint, eff_llm_model, eff_llm_timeout = resolve_llm_runtime_config(
+                            llm_endpoint=llm_endpoint,
+                            llm_model=llm_model,
+                            llm_timeout_sec=llm_timeout_sec,
+                        )
+                    else:
+                        eff_llm_endpoint, eff_llm_model, eff_llm_timeout = None, None, llm_timeout_sec
                     darvin_online_p = (
                         discover_protected_darvin_online_receipt(rec.run_id, state_root=state_root)
                         if str(jdoc.get("task") or "") == "darvin"
@@ -2231,55 +3161,37 @@ def run_housekeeper_tick(
                     )
                     urep = run_u_local(
                         rec.run_id,
-                        output_dir=effective_out_dir,
+                        output_dir=target_u_dir,
                         state_root=state_root,
                         expected_lane=lane,
                         darvin_online_receipt_path=darvin_online_p,
-                        tech_memory_mode=tech_memory_mode,
+                        tech_memory_mode=eff_mode_legacy,
                         llm_endpoint=eff_llm_endpoint,
                         llm_model=eff_llm_model,
                         llm_timeout_sec=eff_llm_timeout,
                         prior_u_local_dirs=prior_dirs_for_run,
                         allowed_prior_roots=eff_prior_roots,
-                        explicit_prior_mode=bool(explicit_policy["explicit_memory"]),
-                        frozen_tree_path=explicit_policy["frozen_tree_path"],
-                        save_assets=explicit_policy["explicit_save_assets"],
+                        explicit_prior_mode=legacy_explicit_prior,
+                        frozen_tree_path=legacy_frozen_tree,
+                        save_assets=legacy_save_assets,
+                        reproject_from_dir=existing_u_dir if (is_reprojection and existing_is_agent) else None,
                     )
                     proc_entry: dict[str, Any] = {
                         "run_id": rec.run_id,
                         "status": urep.get("status"),
                         "prior_run_id": prior_rid,
+                        "generation_id": urep.get("generation_id"),
                         "t0_promotion_action": urep.get("t0_promotion_action"),
                         "reprojected": is_reprojection,
-                        "isolated_reprojection": isolated_reprojection,
+                        "isolated_reprojection": False,
                     }
-                    if reproj_rev is not None:
-                        proc_entry["reprojection_rev"] = reproj_rev
+                    if urep.get("reprojection_kind") is not None:
+                        proc_entry["reprojection_kind"] = urep.get("reprojection_kind")
                     u_local_runs_processed.append(proc_entry)
                     if urep.get("status") in ("ok", "degraded"):
                         if is_reprojection:
                             u_local_reprojected_count += 1
-                        # Item #193 P1 #2: Keep `_reprojections/<run_id>/LATEST.json` synchronized for the newest
-                        # isolated re-projection (and clear stale pointer on in-place refresh).
-                        reproj_ptr = eff_u_local_root / "_reprojections" / rec.run_id / "LATEST.json"
-                        if isolated_reprojection and reproj_rev is not None:
-                            ensure_private_dir(reproj_ptr.parent, confined_root=eff_u_local_root)
-                            atomic_write_json(
-                                reproj_ptr,
-                                {
-                                    "schema": "stage-b-reprojection-latest-v1",
-                                    "run_id": rec.run_id,
-                                    "reprojection_rev": reproj_rev,
-                                    "external_receipt_digest": urep.get("external_receipt_digest") or receipt_digest,
-                                    "t0_promotion_action": urep.get("t0_promotion_action"),
-                                    "updated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                },
-                                mode=0o600,
-                                confined_root=reproj_ptr.parent,
-                            )
-                        elif not isolated_reprojection and reproj_ptr.is_file() and not reproj_ptr.is_symlink():
-                            reproj_ptr.unlink(missing_ok=True)
-                        alert_candidate_dirs.append((rec.run_id, effective_out_dir))
+                        alert_candidate_dirs.append((rec.run_id, target_u_dir))
                     else:
                         errors.append(
                             {

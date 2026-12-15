@@ -751,3 +751,44 @@ def test_automatic_asset_profile_overrides_preserve_whitelist(tmp_path, monkeypa
     local_only = gen2_run.resolve_launch_controls(args)
     assert local_only["automatic_asset_rules"]["allow_remote_fetch"] is False
     assert local_only["automatic_asset_rules"]["remote_cache_dir"] == str(tmp_path)
+
+
+def test_declarative_require_published_before_and_ntl_cutoff_protection(tmp_path):
+    # 1. Generic competition can declaratively require published_before without competition hardcoding
+    pol_req_missing = {"automatic": {"enabled": True, "require_published_before": True, "classes": {"model": {}}}}
+    d_missing = tmp_path / "req_missing"
+    d_missing.mkdir()
+    r_missing = Round(d_missing, policy=pol_req_missing)
+    r_missing.add()
+    with pytest.raises(AssetDeferred, match="asset_cutoff_missing"):
+        r_missing.request()
+
+    # 2. When published_before is provided alongside require_published_before, earlier passes and later fails closed
+    pol_req_ok = {
+        "automatic": {
+            "enabled": True,
+            "require_published_before": True,
+            "classes": {"model": {"published_before": "2026-10-14T13:15:00Z"}},
+        }
+    }
+    d_ok = tmp_path / "req_ok"
+    d_ok.mkdir()
+    r_ok = Round(d_ok, policy=pol_req_ok)
+    r_ok.add()
+    assert r_ok.request()["state"] == "ready"
+    d_late = tmp_path / "req_late"
+    d_late.mkdir()
+    r_late = Round(d_late, policy=pol_req_ok)
+    r_late.add()
+    r_late.metadata["lastModified"] = "2026-11-01T00:00:00Z"
+    with pytest.raises(PermissionError, match="asset_release_too_late"):
+        r_late.request()
+
+    # 3. Legacy name-that-llm protection remains fail-closed until external task packs declare require_published_before
+    d_ntl = tmp_path / "ntl_legacy"
+    d_ntl.mkdir()
+    r_ntl = Round(d_ntl)
+    r_ntl.verifier.competition = "name-that-llm"
+    r_ntl.add()
+    with pytest.raises(AssetDeferred, match="asset_cutoff_missing"):
+        r_ntl.request()

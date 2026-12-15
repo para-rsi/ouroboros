@@ -18,6 +18,7 @@ import pytest
 from board.cache import BoardStateStore
 from board.config import BoardConfig
 from board.server import ExperimentBoardHTTPServer
+from tests.helpers import http_json, running_board_server
 from tests.test_launcher import _build_fixture_env
 
 
@@ -29,15 +30,7 @@ def _http_call(
     body: Optional[bytes] = None,
     headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any], Dict[str, str]]:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(f"{base}{path}", data=body, headers=headers or {}, method=method)
-    try:
-        with opener.open(req, timeout=5) as resp:
-            hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            return resp.status, json.loads(resp.read().decode("utf-8")), hdrs
-    except urllib.error.HTTPError as exc:
-        hdrs = {k.lower(): v for k, v in exc.headers.items()}
-        return exc.code, json.loads(exc.read().decode("utf-8")), hdrs
+    return http_json(base, path, method=method, raw_body=body, headers=headers, timeout=5)
 
 
 def test_p1_2_p2_2_loopback_host_whitelist_security_headers_malformed_origin_and_nonloopback_503(tmp_path: Path) -> None:
@@ -63,12 +56,8 @@ def test_p1_2_p2_2_loopback_host_whitelist_security_headers_malformed_origin_and
         cockpit_fetcher=lambda _u, _t: None,
         launcher_manager=fx["mgr"],
     )
-    srv = ExperimentBoardHTTPServer(("127.0.0.1", 0), store_lb, cfg_lb.web_dir)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    t.start()
-    base = f"http://127.0.0.1:{port}"
-    try:
+    with running_board_server(store_lb, cfg_lb.web_dir) as (srv, base, _opener):
+        port = srv.server_address[1]
         # Valid Host -> 200 + clickjacking defense headers
         st, doc, hdrs = _http_call(base, "GET", "/api/launcher/auth")
         assert st == 200 and doc["loopback_only"] is True
@@ -97,10 +86,6 @@ def test_p1_2_p2_2_loopback_host_whitelist_security_headers_malformed_origin_and
             headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:notaport"},
         )
         assert st_orig == 403 and d_orig["error"] == "origin_invalid"
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        t.join(timeout=3)
 
     # Non-loopback without token configured -> 503 on GET /api/launcher/catalog & jobs
     cfg_pub = BoardConfig(
@@ -126,19 +111,11 @@ def test_p1_2_p2_2_loopback_host_whitelist_security_headers_malformed_origin_and
         cockpit_fetcher=lambda _u, _t: None,
         launcher_manager=fx["mgr"],
     )
-    srv_p = ExperimentBoardHTTPServer(("0.0.0.0", 0), store_pub, cfg_pub.web_dir)
-    tp = threading.Thread(target=srv_p.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    tp.start()
-    try:
-        base_p = f"http://127.0.0.1:{srv_p.server_address[1]}"
+    with running_board_server(store_pub, cfg_pub.web_dir, host="0.0.0.0") as (_srv_p, base_p, _opener_p):
         st_c, d_c, _ = _http_call(base_p, "GET", "/api/launcher/catalog")
         assert st_c == 503 and d_c["error"] == "operator_auth_not_configured"
         st_a, d_a, _ = _http_call(base_p, "GET", "/api/launcher/auth")
         assert st_a == 200 and d_a["auth_required"] is True
-    finally:
-        srv_p.shutdown()
-        srv_p.server_close()
-        tp.join(timeout=3)
 
     # IPv6 address_family selection (P2-2)
     try:

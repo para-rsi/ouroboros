@@ -224,9 +224,9 @@ function getHostSockPath(): string {
 	return process.env.GEN2_HOST_SOCK || "/run/rsi/host.sock";
 }
 
-function hostSocketCall(operation: string, data: Record<string, unknown> = {}, timeoutMs = 1200): Promise<any | null> {
+export function hostSocketCall(operation: string, data: Record<string, unknown> = {}, timeoutMs = 1200): Promise<any | null> {
 	const sockPath = getHostSockPath();
-	if (!fs.existsSync(sockPath)) return Promise.resolve(null);
+	if (!sockPath || !fs.existsSync(sockPath)) return Promise.resolve(null);
 	return new Promise((resolve) => {
 		let settled = false;
 		const finish = (val: any | null) => {
@@ -235,6 +235,13 @@ function hostSocketCall(operation: string, data: Record<string, unknown> = {}, t
 			clearTimeout(timer);
 			sock.destroy();
 			resolve(val);
+		};
+		const finishJson = (raw: string) => {
+			try {
+				finish(JSON.parse(raw));
+			} catch {
+				finish(null);
+			}
 		};
 		const sock = net.createConnection({ path: sockPath });
 		const timer = setTimeout(() => finish(null), timeoutMs);
@@ -251,15 +258,17 @@ function hostSocketCall(operation: string, data: Record<string, unknown> = {}, t
 			buf += chunk.toString("utf-8");
 			const nl = buf.indexOf("\n");
 			if (nl !== -1) {
-				try {
-					finish(JSON.parse(buf.slice(0, nl)));
-				} catch {
-					finish(null);
-				}
+				finishJson(buf.slice(0, nl));
 			}
 		});
 		sock.on("error", () => finish(null));
-		sock.on("end", () => finish(null));
+		sock.on("end", () => {
+			if (!settled && buf.trim()) {
+				finishJson(buf.trim());
+			} else {
+				finish(null);
+			}
+		});
 	});
 }
 
@@ -293,73 +302,55 @@ function readTailChars(filePath: string, maxChars: number, maxBytes = MAX_EXCERP
 	}
 }
 
-function readFalsifiedLedger(falsifiedPath = "/work/FALSIFIED.md", maxChars = MAX_FALSIFIED_CHARS, maxBytes = MAX_EXCERPT_BYTES): string {
-	return readTailChars(falsifiedPath, maxChars, maxBytes);
-}
-
-function readNotesTail(notesPath = "/work/NOTES.md", maxChars = MAX_NOTES_CHARS, maxBytes = MAX_EXCERPT_BYTES): string {
-	return readTailChars(notesPath, maxChars, maxBytes);
+function readActiveJobsLine(
+	root: string,
+	label: string,
+	formatActive: (meta: Record<string, unknown>, dirName: string) => string | null,
+): string | null {
+	try {
+		if (!fs.existsSync(root)) return null;
+		const entries = fs.readdirSync(root, { withFileTypes: true });
+		const active: string[] = [];
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const metaPath = path.join(root, entry.name, "meta.json");
+			if (!fs.existsSync(metaPath)) continue;
+			try {
+				const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+				if (meta && typeof meta === "object") {
+					const formatted = formatActive(meta as Record<string, unknown>, entry.name);
+					if (formatted) active.push(formatted);
+				}
+			} catch {
+				// ignore malformed meta.json
+			}
+		}
+		if (active.length === 0) return null;
+		const shown = active.slice(0, 6);
+		const extra = active.length > shown.length ? ` +${active.length - shown.length} more` : "";
+		return `- Active ${label} (${active.length}): ${shown.join(", ")}${extra}`;
+	} catch {
+		return null;
+	}
 }
 
 function readActiveSubagentsLine(): string | null {
 	const root = process.env.GEN2_SUBAGENTS_DIR || "/scratch/subagents";
-	try {
-		if (!fs.existsSync(root)) return null;
-		const entries = fs.readdirSync(root, { withFileTypes: true });
-		const active: string[] = [];
-		for (const entry of entries) {
-			if (!entry.isDirectory()) continue;
-			const metaPath = path.join(root, entry.name, "meta.json");
-			if (!fs.existsSync(metaPath)) continue;
-			try {
-				const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
-				if (meta && typeof meta === "object" && (meta.status === "running" || meta.slot_held === true)) {
-					const jid = String(meta.job_id || entry.name);
-					const agent = typeof meta.agent === "string" ? meta.agent : "subagent";
-					const turns = typeof meta.turns === "number" ? meta.turns : 0;
-					const lastTool = typeof meta.last_tool === "string" && meta.last_tool ? `, last=${meta.last_tool}` : "";
-					active.push(`${jid}(${agent}, turns=${turns}${lastTool})`);
-				}
-			} catch {
-				// ignore malformed meta.json
-			}
-		}
-		if (active.length === 0) return null;
-		const shown = active.slice(0, 6);
-		const extra = active.length > shown.length ? ` +${active.length - shown.length} more` : "";
-		return `- Active subagents (${active.length}): ${shown.join(", ")}${extra}`;
-	} catch {
-		return null;
-	}
+	return readActiveJobsLine(root, "subagents", (meta, dirName) => {
+		if (meta.status !== "running" && meta.slot_held !== true) return null;
+		const jid = String(meta.job_id || dirName);
+		const agent = typeof meta.agent === "string" ? meta.agent : "subagent";
+		const turns = typeof meta.turns === "number" ? meta.turns : 0;
+		const lastTool = typeof meta.last_tool === "string" && meta.last_tool ? `, last=${meta.last_tool}` : "";
+		return `${jid}(${agent}, turns=${turns}${lastTool})`;
+	});
 }
 
 function readActiveBgJobsLine(): string | null {
 	const root = process.env.GEN2_BG_JOBS_DIR || "/scratch/bg-jobs";
-	try {
-		if (!fs.existsSync(root)) return null;
-		const entries = fs.readdirSync(root, { withFileTypes: true });
-		const active: string[] = [];
-		for (const entry of entries) {
-			if (!entry.isDirectory()) continue;
-			const metaPath = path.join(root, entry.name, "meta.json");
-			if (!fs.existsSync(metaPath)) continue;
-			try {
-				const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
-				if (meta && typeof meta === "object" && meta.status === "running") {
-					const jid = String(meta.job_id || entry.name);
-					active.push(jid);
-				}
-			} catch {
-				// ignore malformed meta.json
-			}
-		}
-		if (active.length === 0) return null;
-		const shown = active.slice(0, 6);
-		const extra = active.length > shown.length ? ` +${active.length - shown.length} more` : "";
-		return `- Active bg jobs (${active.length}): ${shown.join(", ")}${extra}`;
-	} catch {
-		return null;
-	}
+	return readActiveJobsLine(root, "bg jobs", (meta, dirName) =>
+		meta.status === "running" ? String(meta.job_id || dirName) : null,
+	);
 }
 
 async function buildPreservedStateBlock(budget?: CompactionBudget): Promise<string> {
@@ -462,7 +453,7 @@ async function buildPreservedStateBlock(budget?: CompactionBudget): Promise<stri
 	let remainingExcerptBytes = MAX_EXCERPT_BYTES;
 	if (hasFalsified && falsifiedBudgetChars >= 32) {
 		const falsifiedByteCap = hasNotes ? Math.min(500, remainingExcerptBytes) : remainingExcerptBytes;
-		const falsifiedLedger = readFalsifiedLedger(falsifiedPath, falsifiedBudgetChars, falsifiedByteCap);
+		const falsifiedLedger = readTailChars(falsifiedPath, falsifiedBudgetChars, falsifiedByteCap);
 		if (falsifiedLedger) {
 			const block = `${falsifiedHeading}${falsifiedLedger}${fenceClose}`;
 			if (Array.from(block).length <= remainingChars) {
@@ -476,7 +467,7 @@ async function buildPreservedStateBlock(budget?: CompactionBudget): Promise<stri
 	if (hasNotes && notesBudgetChars >= 32 && remainingExcerptBytes >= 32) {
 		const notesMaxChars = Math.min(notesBudgetChars, Math.max(0, remainingChars - notesOverhead));
 		if (notesMaxChars >= 32) {
-			const notesTail = readNotesTail(notesPath, notesMaxChars, remainingExcerptBytes);
+			const notesTail = readTailChars(notesPath, notesMaxChars, remainingExcerptBytes);
 			if (notesTail) {
 				const block = `${notesHeading}${notesTail}${fenceClose}`;
 				if (Array.from(block).length <= remainingChars) {
@@ -536,6 +527,14 @@ export default function (pi: ExtensionAPI) {
 			},
 		];
 
+		const snapshotOnlyCompaction = () => ({
+			compaction: {
+				summary: preservedSnapshot,
+				firstKeptEntryId,
+				tokensBefore,
+			},
+		});
+
 		try {
 			const response = await ctx.modelRegistry.complete(
 				model,
@@ -554,13 +553,7 @@ export default function (pi: ExtensionAPI) {
 				.trim();
 			const summaryBody = stripPreviousSnapshot(rawSummaryBody);
 			if (!summaryBody) {
-				return {
-					compaction: {
-						summary: preservedSnapshot,
-						firstKeptEntryId,
-						tokensBefore,
-					},
-				};
+				return snapshotOnlyCompaction();
 			}
 
 			const snapshotLen = Array.from(preservedSnapshot).length;
@@ -579,13 +572,7 @@ export default function (pi: ExtensionAPI) {
 			};
 		} catch {
 			// Deterministic fallback: still preserve run state, /work/FALSIFIED.md, and /work/NOTES.md.
-			return {
-				compaction: {
-					summary: preservedSnapshot,
-					firstKeptEntryId,
-					tokensBefore,
-				},
-			};
+			return snapshotOnlyCompaction();
 		}
 	});
 }

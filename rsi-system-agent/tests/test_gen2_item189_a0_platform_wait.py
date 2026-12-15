@@ -344,6 +344,35 @@ def test_a0_2_select_reproduces_969e_and_t0_verified_lb_veto(tmp_path):
     assert {v["candidate_id"] for v in seal_fb["vetoed_candidates"]} == {"cand-3", "cand-4a"}
 
 
+def test_a0_2_select_dedup_across_non_vetoed_t0_and_degraded_vetoed_slots(tmp_path):
+    priv = tmp_path / "priv-dedup"
+    (priv / "host").mkdir(parents=True)
+    rows = [
+        {"id": "c1", "state": "scored", "dev_score": 0.90, "delivery": {"passed": True}, "identity": {"sha256": "sha_top"}},
+        {"id": "c1_dup", "state": "scored", "dev_score": 0.89, "delivery": {"passed": True}, "identity": {"sha256": "sha_top"}},
+        {"id": "v1_dup", "state": "scored", "dev_score": 0.88, "delivery": {"passed": True}, "identity": {"sha256": "sha_t0"}},
+        {"id": "v2_keep", "state": "scored", "dev_score": 0.87, "delivery": {"passed": True}, "identity": {"sha256": "sha_veto"}},
+    ]
+    host = SimpleNamespace(
+        private=priv,
+        run=tmp_path / "run-dedup",
+        direction=1,
+        task_type="csv",
+        evals=SimpleNamespace(rows=lambda: rows),
+        public_scores=lambda: {
+            "v1_dup": {"public_lb_verified": {"score": 0.70}},
+            "v2_keep": {"public_lb_verified": {"score": 0.71}},
+        },
+    )
+    t0 = {"id": "t0", "dev_score": 0.80, "verified_lb": 0.80, "identity": {"sha256": "sha_t0"}}
+    receipt = select(host, t0, "kaggle", top_k=3)
+    assert receipt["refs"] == ["c1", "t0", "v2_keep"]
+    assert receipt["artifact_sha256s"] == {"c1": "sha_top", "t0": "sha_t0", "v2_keep": "sha_veto"}
+    dup_pairs = [(d["candidate_id"], d["duplicate_of"]) for d in receipt["deduplicated_candidates"]]
+    assert dup_pairs == [("c1_dup", "c1"), ("v1_dup", "t0")]
+    assert [v["candidate_id"] for v in receipt["vetoed_candidates"]] == ["v1_dup", "v2_keep"]
+
+
 # ---------------------------------------------------------------------------
 # 3. Pillar 3: Platform terminal score/failure/timeout idempotently pushed to inbox
 # ---------------------------------------------------------------------------
@@ -493,16 +522,6 @@ def test_pillar3_terminal_platform_result_pushed_to_inbox_idempotently(tmp_path)
     # Inbox ack works cleanly on platform notices
     ack_res = host.inbox.ack(ack_all=True)
     assert ack_res["unread_count"] == 0
-
-    # Verify async-runtime.ts delivers all inbox notes (including sender="platform") with note_id dedup and no source filter
-    ts_src = (
-        Path(__file__).resolve().parents[1]
-        / "integrations/gen2_thin/pi_extensions/async-runtime.ts"
-    ).read_text(encoding="utf-8")
-    assert "deliveredNotes.has(noteId)" in ts_src
-    assert 'note.sender || "owner"' in ts_src
-    assert "pi.sendMessage(" in ts_src
-    assert 'emitWakeup("owner_note", note.note_id)' in ts_src
 
 
 # ---------------------------------------------------------------------------

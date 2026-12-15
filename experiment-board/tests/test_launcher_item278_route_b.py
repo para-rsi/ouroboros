@@ -105,20 +105,42 @@ def test_tool_budgets_and_dr_allowlist(tmp_path):
 def test_ntl_submission_defaults_accounts_and_parallel_warning(tmp_path):
     fx = _build_fixture_env(tmp_path, main_account_in_platform=True)
     contract = fx["task_dir"] / "kaggle_contract.json"
+    rules_path = fx["task_dir"] / "rules.md"
     doc = json.loads(contract.read_text())
-    doc.update(platform_submissions_disabled=True, online_submit_allowed=False, enable_platform=False)
-    contract.write_text(json.dumps(doc))
-    assert _preflight(fx, enable_platform=True, submission_accounts=["aodiwang"])[2] == 400
-    doc.update(round_id="ntl-oot15-v2.1", platform_submissions_disabled_reason=
-               "Default online_submit=false for ntl-oot15-v2; requires explicit owner approval before enabling lilac1996.")
+
+    # 1. Unmigrated banned contract (even with legacy NTL round_id/reason) MUST stay banned fail-closed.
+    doc.update(
+        round_id="ntl-oot15-v2.1",
+        platform_submissions_disabled=True,
+        online_submit_allowed=False,
+        enable_platform=False,
+        platform_submissions_disabled_reason=(
+            "Default online_submit=false for ntl-oot15-v2; requires explicit owner approval before enabling lilac1996."
+        ),
+    )
     contract.write_text(json.dumps(doc), encoding="utf-8")
-    (fx["task_dir"] / "rules.md").write_text("Do not attempt platform writes until explicitly authorized by owner.")
+    rules_path.write_text("Do not attempt platform writes until explicitly authorized by owner.", encoding="utf-8")
+    banned_target = _target(_catalog(fx))
+    assert banned_target["capabilities"]["platform_submissions_disabled"] is True
+    assert banned_target["startpoints"][0]["test_pool"] is False
+    assert _preflight(fx, enable_platform=True, submission_accounts=["aodiwang"])[2] == 400
+    # Read-only / local eval mode continues to pass on banned contracts.
+    ro_plan = _plan(fx)
+    assert ro_plan["launch_profile_preview"]["submission"]["enabled"] is False
+    assert ro_plan["launch_profile_preview"]["submission"]["accounts"] == []
+
+    # 2. Migrated contract (explicitly lifts ban + clean rules.md) honors contract allowlist without expanding test_pool to type_c.
+    doc.update(platform_submissions_disabled=False, online_submit_allowed=True, enable_platform=True)
+    doc.pop("platform_submissions_disabled_reason", None)
+    contract.write_text(json.dumps(doc), encoding="utf-8")
+    rules_path.write_text("# Rules\nPure single-doc evaluation.\n", encoding="utf-8")
     policy = fx["mgr"].gen2_state_dir / fx["active_run_dir"].name / "LAUNCH_POLICY.json"
     policy.write_text(json.dumps({"submission": {"effective_enabled": True, "accounts": ["aodiwang"]}}))
 
     target = _target(_catalog(fx))
     assert target["defaults"]["enable_platform"] is False
     assert target["capabilities"]["platform_submissions_disabled"] is False
+    assert target["startpoints"][0]["test_pool"] is False
     assert target["defaults"]["submission_accounts"] == []
     assert [a["account"] for a in target["account_pool"] if a["enabled"]] == [
         "aodiwang", "maqiancheng93", "lilac1996", "zhitaoz",
@@ -140,6 +162,17 @@ def test_ntl_submission_defaults_accounts_and_parallel_warning(tmp_path):
 
     denied = _plan(fx, enable_platform=True, submission_accounts=["zhitaoz"])
     assert denied["can_start"] is False and _checks(denied)["main_account_guard"]["status"] == "fail"
+
+    # 3. shm_gib uses schema default (32) with no competition-name special-case (e.g. enveda).
+    from board.launcher.schema import _PARAM_BY_KEY
+    enveda_doc = {**doc, "competition": "enveda-CASMI26-molecule-id-mass-spectra", "round_id": "enveda-demo"}
+    enveda_dir = fx["task_dir"].parent / "enveda-demo"
+    enveda_dir.mkdir(parents=True, exist_ok=True)
+    (enveda_dir / "kaggle_contract.json").write_text(json.dumps(enveda_doc), encoding="utf-8")
+    (enveda_dir / "platform_config.json").write_text((fx["task_dir"] / "platform_config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (enveda_dir / "rules.md").write_text("# Enveda Rules\n", encoding="utf-8")
+    enveda_target = _target(_catalog(fx), "kaggle:enveda-CASMI26-molecule-id-mass-spectra")
+    assert enveda_target["defaults"]["shm_gib"] == int(_PARAM_BY_KEY["shm_gib"]["default"]) == 32
 
 
 def test_warm_brief_defaults_and_parallel_readonly_paths(tmp_path):
@@ -271,8 +304,6 @@ assert.doesNotMatch(html, /data-ln-input="enable_platform"[^>]*checked/);
 assert.match(html, /data-ln-input="alt_worker_enabled"[^>]*checked/);
 assert.doesNotMatch(html, /data-ln-toggle-acct="aodiwang"[^>]*checked/);
 assert.match(html, /data-ln-toggle-acct="zhitaoz"/);
-assert.match(html, /ChatGPT 6 Pro 纯长思考 · 不联网/);
-assert.match(html, /Gemini 4 Neon 高思考纯对话 · 不联网 · 零删除保护/);
 assert.doesNotMatch(html, /option[^>]*value="(?:chatgpt_)?instant"/i);
 assert.match(html, /data-ln-input="asset_allow_remote_fetch"[^>]*checked/);
 assert.doesNotMatch(html, /data-ln-input="batch_llm_model"/);

@@ -17,8 +17,14 @@ from gen2_harness.contracts import artifact_hash, digest
 from integrations.gen2_ops._host import read_object, write_object
 from integrations.gen2_ops.kaggle_account import KaggleProcess, _sdk, _submissions
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge, PlatformUnavailable
-from integrations.gen2_ops.kaggle_task import DirectZipSchema, KaggleTask
-from integrations.gen2_thin.eval_queue import build_eval_telemetry
+from integrations.gen2_ops.kaggle_task import (
+    DirectZipSchema,
+    KaggleTask,
+    task_allowed_telemetry_metrics,
+    task_allowed_telemetry_salts,
+)
+from integrations.gen2_thin.eval_queue import EvalQueue, build_eval_telemetry
+from integrations.gen2_thin.service import Host
 from integrations.gen2_thin.platform import (
     Submissions,
     check_deployment_parity,
@@ -255,8 +261,18 @@ def test_direct_zip_contract_score_delivery_and_judge_job(tmp_path, monkeypatch,
     assert scored["dev_score"] == pytest.approx(33.508)
     assert scored["sample_count"] == 1
     assert scored["breakdown"]["samples"][0]["tracks"]["dqi"]["phase_errors"] == 0
-    telemetry = build_eval_telemetry(scored, eval_wall_sec=1.2)
+    # Without explicit allowed_salts authorization, build_eval_telemetry refuses sample breakdown (fail-closed)
+    assert "breakdown" not in build_eval_telemetry(scored, eval_wall_sec=1.2)
+    telemetry = build_eval_telemetry(
+        scored,
+        eval_wall_sec=1.2,
+        telemetry_config={
+            "allowed_metrics": task_allowed_telemetry_metrics(binding.task),
+            "allowed_salts": task_allowed_telemetry_salts(binding),
+        },
+    )
     assert telemetry["breakdown"]["samples"][0]["salt"] == "2"
+    assert telemetry["breakdown"]["samples"][0]["tracks"]["dqi"]["phase_errors"] == 0
 
     gen2_run.judge_job(private, cid, "delivery")
     delivery = json.loads(capsys.readouterr().out)
@@ -926,98 +942,120 @@ def test_fix5_realistic_zip_upload_timeout_and_pre_create_claim_release(tmp_path
     assert len([op for op, _ in plat_amb.calls if op == "submit"]) == 1
 
 
-def test_fix6_quantum_replay_and_score_dev_reject_nonzero_dqi_phase_errors(tmp_path):
-    import importlib.util
-    import subprocess
+@pytest.mark.parametrize(
+    "scorer_payload,scorer_rc,expected_state,expected_error,expect_salt",
+    [
+        # F1: breakdown.samples with dict salt & unapproved container/duplicate salts must never leak
+        (
+            {"valid": True, "dev_score": 0.8, "breakdown": {"samples": [{"salt": {"y_true": "SENTINEL_TRUTH", "oof": 0.72}, "score": 0.72}]}},
+            0, "scored", None, None,
+        ),
+        (
+            {"valid": True, "dev_score": 0.8, "samples": [{"salt": ["SENTINEL_TRUTH"], "valid": True, "score": 0.72}, {"salt": "row_SENTINEL_ROW", "valid": True, "score": 0.5}]},
+            0, "scored", None, None,
+        ),
+        (
+            {"valid": True, "dev_score": 0.8, "samples": [{"salt": "2", "valid": True, "score": 0.91}, {"salt": "2", "valid": True, "score": 0.12}]},
+            0, "scored", None, None,
+        ),
+        # Valid authorized salt preserves aggregate breakdown while stripping sensitive track keys
+        (
+            {"valid": True, "dev_score": 33.6, "samples": [{"salt": "2", "valid": True, "score": 33.6, "invsqrt": {"status": "PASS", "score": 10.0, "y_true": "SENTINEL_TRUTH"}}]},
+            0, "scored", None, "2",
+        ),
+        # F9: invalid dev_score / proxy_score / non-JSON from real --judge-job score subprocess -> score_schema_error
+        ({"valid": True, "dev_score": "SENTINEL_SECRET"}, 0, "error", "score_schema_error", None),
+        ({"valid": True, "dev_score": 0.8, "proxy_score": "SENTINEL_SECRET"}, 0, "error", "score_schema_error", None),
+        ("not-json SENTINEL_SECRET", 0, "error", "score_schema_error", None),
+        # Runtime candidate rejection & non-zero scorer exit (including rc=65) stay score_failed
+        ({"valid": False, "dev_score": None, "reason": "SENTINEL_PRIVATE"}, 0, "error", "score_failed", None),
+        ({"valid": False, "reason": "SENTINEL_PRIVATE"}, 65, "error", "score_failed", None),
+    ],
+)
+def test_direct_zip_real_judge_subprocess_f1_isolation_and_f9_schema_classification(
+    tmp_path, scorer_payload, scorer_rc, expected_state, expected_error, expect_salt
+):
+    import os
+    import time
 
-    qroot = Path.home() / ".local/state/gen2-tasks/quantum-r12"
-    replay_path = qroot / "t0" / "replay.py"
-    if not replay_path.is_file():
-        pytest.skip("quantum-r12 local private validation root not present on this host")
-
-    # Copy replay.py into tmp_path BEFORE importing so Python never creates __pycache__ inside frozen t0/!
-    t0_copy = tmp_path / "t0"
-    t0_copy.mkdir()
-    replay_copy = t0_copy / "replay.py"
-    replay_copy.write_text(replay_path.read_text(encoding="utf-8"), encoding="utf-8")
-
-    spec = importlib.util.spec_from_file_location("quantum_r12_replay", replay_copy)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    ref_keys = ("invsqrt", "dqi", "dfthcsos")
-    good_row = {
-        "invsqrt": {"status": "PASS", "score": 60109.76},
-        "dqi": {"status": "PASS", "score": 3.05e11, "phase_errors": 0, "value_errors": 8},
-        "dfthcsos": {"status": "PASS", "score": 1.2e8},
-    }
-    assert mod.evaluate_salt_validity(good_row, ref_keys) == (True, None)
-
-    bad_phase_row = {
-        **good_row,
-        "dqi": {"status": "PASS", "score": 3.05e11, "phase_errors": 1, "value_errors": 0},
-    }
-    assert mod.evaluate_salt_validity(bad_phase_row, ref_keys) == (False, "dqi_phase_errors_nonzero")
-
-    missing_phase_row = {
-        **good_row,
-        "dqi": {"status": "PASS", "score": 3.05e11},
-    }
-    assert mod.evaluate_salt_validity(missing_phase_row, ref_keys) == (False, "dqi_phase_errors_nonzero")
-
-    # Subprocess end-to-end test of replay.py with a synthetic mock bundle returning PASS + phase_errors=1 vs 0
-    bundle = tmp_path / "mock_bundle"
-    for sub in ("kickmix", "kickmix13", "verifiers/invsqrt", "verifiers/dqi", "verifiers/dfthcsos"):
-        (bundle / sub).mkdir(parents=True)
-    (bundle / "kickmix" / "kickmix.py").write_text(
-        "class Circuit:\n    @staticmethod\n    def from_file(p, format='kmb'): return str(p)\n",
+    binding = fixture_direct_zip_binding(tmp_path)
+    scorer_path = binding.root / binding.task.scorer_entrypoint
+    scorer_path.write_text(
+        "import argparse, json, sys\n"
+        "from pathlib import Path\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--candidate', type=Path, required=True)\n"
+        "ap.add_argument('--output', type=Path, required=True)\n"
+        "args = ap.parse_args()\n"
+        "sys.stderr.write('SENTINEL_LOG /private/truth.csv\\n')\n"
+        f"raw = {scorer_payload!r}\n"
+        "args.output.write_text(raw if isinstance(raw, str) else json.dumps(raw), encoding='utf-8')\n"
+        f"raise SystemExit({scorer_rc})\n",
         encoding="utf-8",
     )
-    (bundle / "verifiers/invsqrt/verify_submission_invsqrt.py").write_text(
-        "class ProblemSpecInvSqrt:\n    @staticmethod\n    def for_n_p(n): return n\n"
-        "def verify(c, spec, max_workers=1, salt='2'): return {'status': 'PASS', 'score': 60000.0}\n",
-        encoding="utf-8",
-    )
-    (bundle / "verifiers/dfthcsos/__init__.py").write_text("", encoding="utf-8")
-    (bundle / "verifiers/dfthcsos/verify.py").write_text(
-        "def verify(path, shots_per_address=64, salt='2'): return {'status': 'PASS', 'score': 1.0e8}\n",
-        encoding="utf-8",
-    )
-    (bundle / "verifiers/dqi/verify_submission_dqi.py").write_text(
-        "import os\nclass ProblemSpecDQI:\n    @staticmethod\n    def benchmark_instance(): return 1\n"
-        "def verify(c, spec, max_workers=1, salt='2'):\n"
-        "    return {'status': 'PASS', 'score': 3.0e11, 'phase_errors': int(os.environ.get('TEST_PHASE_ERRORS', '0'))}\n",
-        encoding="utf-8",
-    )
-    write_object(t0_copy / "runtime.json", {
-        "official_bundle": str(bundle),
-        "reference": {"invsqrt": 2076774.23, "dqi": 2.44e13, "dfthcsos": 3.35e9},
-        "development_salts": ["2"],
-    })
-    archive = make_zip(tmp_path / "cand.zip", {
-        "invsqrt.kmb": b"x", "dqi.kmb": b"y", "dfthcsos/submission.npz": b"z",
-    })
-    out_bad = tmp_path / "out_bad.json"
-    env_bad = {**__import__("os").environ, "TEST_PHASE_ERRORS": "2"}
-    rc_bad = subprocess.run(
-        [sys.executable, "-B", str(t0_copy / "replay.py"), "--archive", str(archive), "--output", str(out_bad)],
-        env=env_bad, capture_output=True, text=True,
-    ).returncode
-    assert rc_bad == 1
-    bad_doc = read_object(out_bad, "replay bad output")
-    assert bad_doc["valid"] is False
-    assert bad_doc["dev_score"] is None
-    assert bad_doc["reason"] == "dqi_phase_errors_nonzero"
+    lock_path = binding.root / "VALIDATION_LOCK.json"
+    lock_doc = read_object(lock_path, "lock")
+    lock_doc["sha256"][binding.task.scorer_entrypoint] = digest(scorer_path)
+    write_object(lock_path, lock_doc)
+    os.chmod(binding.root, 0o700)
 
-    out_ok = tmp_path / "out_ok.json"
-    env_ok = {**__import__("os").environ, "TEST_PHASE_ERRORS": "0"}
-    rc_ok = subprocess.run(
-        [sys.executable, "-B", str(t0_copy / "replay.py"), "--archive", str(archive), "--output", str(out_ok)],
-        env=env_ok, capture_output=True, text=True,
-    ).returncode
-    assert rc_ok == 0
-    ok_doc = read_object(out_ok, "replay ok output")
-    assert ok_doc["valid"] is True
-    assert ok_doc["dev_score"] > 0
+    run_dir = tmp_path / "run"
+    work_dir = run_dir / "work"
+    priv_dir = tmp_path / "run_priv"
+    work_dir.mkdir(parents=True)
+    priv_dir.mkdir(parents=True)
+    os.chmod(priv_dir, 0o700)
+    (priv_dir / "host").mkdir(mode=0o700)
+    make_zip(work_dir / "cand.zip", {"invsqrt.kmb": b"1234", "dqi.kmb": b"5678"})
+    write_object(priv_dir / "JUDGE.json", {"task": "kaggle", "kaggle": asdict(binding.task), "platform": {}})
+
+    gen2_run_py = REPO / "scripts" / "gen2_run.py"
+    stages = [
+        (
+            "score",
+            20,
+            lambda row, _: [sys.executable, "-B", str(gen2_run_py), "--judge-job", str(priv_dir), row["id"], "score"],
+        )
+    ]
+    queue = EvalQueue(
+        priv_dir / "host",
+        work_dir,
+        ("quantum_metric", "3salts", 2),
+        time.time() + 120,
+        stages,
+        concurrency=1,
+        telemetry_config={
+            "expose_val_residuals": False,
+            "allowed_metrics": task_allowed_telemetry_metrics(binding.task),
+            "allowed_salts": task_allowed_telemetry_salts(binding),
+        },
+    )
+    try:
+        cid = queue.submit({"artifact": "cand.zip", "entry": "cand.zip"})["eval_id"]
+        deadline = time.time() + 20
+        row = queue.status(cid)
+        while row["state"] in ("queued", "running") and time.time() < deadline:
+            time.sleep(0.05)
+            row = queue.status(cid)
+        submit_stub = Submissions(priv_dir, queue, time.time() + 60, time.time() + 120, fixture=True)
+        host = Host(run_dir, priv_dir, queue, submit_stub, None, time.time() + 120, 1, live=False)
+        public = host.dispatch("eval.status", {"id": cid})
+        assert public["state"] == expected_state
+        assert public.get("error") == expected_error
+        if expected_state == "error":
+            assert public.get("dev_score") is None
+            assert public.get("proxy_score") is None
+        dumped = json.dumps(public)
+        for sentinel in ("SENTINEL_TRUTH", "SENTINEL_ROW", "SENTINEL_SECRET", "SENTINEL_PRIVATE", "SENTINEL_LOG", "/private/truth.csv"):
+            assert sentinel not in dumped
+        breakdown = (public.get("telemetry") or {}).get("breakdown")
+        if expect_salt is None:
+            assert breakdown is None
+        else:
+            assert breakdown["samples"][0]["salt"] == expect_salt
+            assert breakdown["samples"][0]["tracks"]["invsqrt"]["score"] == pytest.approx(10.0)
+    finally:
+        queue.close()
+
 
 

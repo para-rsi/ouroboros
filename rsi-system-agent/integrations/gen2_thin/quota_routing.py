@@ -17,11 +17,12 @@ import math
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
+
+from ._host import write_object
 
 POOL_PERSONAL = "personal"
 POOL_RSI_API = "rsi_api"
@@ -120,8 +121,16 @@ POOL_MODEL_MAP: dict[str, dict[str, str]] = {
 
 _MODEL_ALIASES: dict[str, str] = {
     "phanrouter-pr-o-6.2-sol": "gpt-6.2-sol",
+    "pr-o-6.2-sol": "gpt-6.2-sol",
     "phanrouter-deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-1017",
     "deepseek-v4-1-flash-261017": "deepseek-v4.1-flash-1017",
+}
+
+CUSTOM_MODEL_ALLOWED_ROUTE_MODES: dict[str, tuple[str, ...]] = {
+    ROLE_DIRECTOR: (ROUTE_MODE_RSI_ONLY, ROUTE_MODE_PERSONAL_ONLY),
+    ROLE_SUBAGENT: (ROUTE_MODE_RSI_ONLY, ROUTE_MODE_PERSONAL_ONLY),
+    ROLE_VISUAL_JUDGE: (ROUTE_MODE_RSI_ONLY, ROUTE_MODE_PERSONAL_ONLY),
+    ROLE_ALT_WORKER: (),
 }
 
 # Authoritative Role x Canonical Model -> Allowed Route Modes (exact UI & backend truth table)
@@ -184,7 +193,8 @@ ROLE_COMPAT_MATRIX: dict[str, dict[str, tuple[str, ...]]] = {
     },
 }
 
-_AGY_FORBIDDEN_RE = re.compile(r"(?:antigravity|\bagy\b|agy[-_]|[-_]agy)", re.IGNORECASE)
+AGY_FORBIDDEN_PATTERN = r"(?:antigravity|\bagy\b|agy[-_/]|[-_/]agy)"
+_AGY_FORBIDDEN_RE = re.compile(AGY_FORBIDDEN_PATTERN, re.IGNORECASE)
 _EXPLICIT_QUOTA_EXHAUSTED_RE = re.compile(
     r"(?:insufficient_quota|insufficient_credits|budget\s+has\s+been\s+exceeded|"
     r"exceeded\s+your\s+current\s+quota|credit\s+balance\s+is\s+too\s+low|"
@@ -263,15 +273,15 @@ def allowed_route_modes(role: str, model: str) -> tuple[str, ...]:
     if role_key not in ROLE_COMPAT_MATRIX:
         raise ValueError(f"unsupported routing role: {role_key!r}")
     canon = canonical_model_id(model)
+    if not canon:
+        return ()
     table = ROLE_COMPAT_MATRIX[role_key]
     if canon in table:
         return table[canon]
-    # Custom non-matrix models (e.g. local/private gateway models) are permitted only on rsi_only / personal_only.
-    if role_key == ROLE_ALT_WORKER:
+    if canon in POOL_MODEL_MAP:
         return ()
-    if role_key == ROLE_VISUAL_JUDGE:
-        return (ROUTE_MODE_RSI_ONLY, ROUTE_MODE_PERSONAL_ONLY)
-    return (ROUTE_MODE_RSI_ONLY, ROUTE_MODE_PERSONAL_ONLY)
+    # Custom non-matrix models (e.g. local/private gateway models) are permitted only on existing single-pool routes, excluding alt_worker.
+    return CUSTOM_MODEL_ALLOWED_ROUTE_MODES[role_key]
 
 
 def default_route_mode_for(role: str, model: str) -> str:
@@ -511,6 +521,13 @@ def _parse_iso_epoch(raw: Any) -> float | None:
     return dt.timestamp()
 
 
+def _finite_numeric(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
 def _parse_phanthy_quota_payload(doc: Any, *, fetched_at: float) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise ValueError("invalid quota response payload")
@@ -526,29 +543,31 @@ def _parse_phanthy_quota_payload(doc: Any, *, fetched_at: float) -> dict[str, An
     raw_top_wk = doc.get("window_kind")
     top_window_kind = str(raw_top_wk).strip().lower() if isinstance(raw_top_wk, str) and raw_top_wk.strip() else None
 
+    valid_bucket_count = 0
     env_quotas = doc.get("environment_quotas")
     if isinstance(env_quotas, dict) and env_quotas:
         for name, info in env_quotas.items():
             if not isinstance(info, dict):
                 continue
-            rem_raw = info.get("remaining_credits")
-            if not isinstance(rem_raw, (int, float)) or isinstance(rem_raw, bool):
-                continue
-            rem = max(0, int(rem_raw))
-            tot_raw = info.get("total_credits")
-            tot = max(0, int(tot_raw)) if isinstance(tot_raw, (int, float)) and not isinstance(tot_raw, bool) else rem
-            used_raw = info.get("used_credits")
-            used = max(0, int(used_raw)) if isinstance(used_raw, (int, float)) and not isinstance(used_raw, bool) else max(0, tot - rem)
-            r_str = info.get("resets_at") if isinstance(info.get("resets_at"), str) else None
-            r_ep = _parse_iso_epoch(r_str)
             wk_raw = info.get("window_kind")
             wk = str(wk_raw).strip().lower() if isinstance(wk_raw, str) and wk_raw.strip() else None
             if wk:
                 window_kinds.append(wk)
+            r_str = info.get("resets_at") if isinstance(info.get("resets_at"), str) else None
+            r_ep = _parse_iso_epoch(r_str)
             if r_str and resets_at is None:
                 resets_at = r_str
             if r_ep is not None:
                 resets_epochs.append(r_ep)
+            rem_num = _finite_numeric(info.get("remaining_credits"))
+            if rem_num is None:
+                continue
+            valid_bucket_count += 1
+            rem = max(0, int(rem_num))
+            tot_num = _finite_numeric(info.get("total_credits"))
+            tot = max(0, int(tot_num)) if tot_num is not None else rem
+            used_num = _finite_numeric(info.get("used_credits"))
+            used = max(0, int(used_num)) if used_num is not None else max(0, tot - rem)
             pools_simple[str(name)] = rem
             pools_detail[str(name)] = {
                 "remaining_credits": rem,
@@ -560,39 +579,61 @@ def _parse_phanthy_quota_payload(doc: Any, *, fetched_at: float) -> dict[str, An
             total_remaining += rem
             total_credits += tot
             used_credits += used
-    elif isinstance(doc.get("total_remaining_credits"), (int, float)) and not isinstance(doc.get("total_remaining_credits"), bool):
-        total_remaining = max(0, int(doc["total_remaining_credits"]))
-        raw_tot = doc.get("total_credits") if doc.get("total_credits") is not None else doc.get("total_limit_credits")
-        total_credits = max(total_remaining, int(raw_tot)) if isinstance(raw_tot, (int, float)) and not isinstance(raw_tot, bool) else total_remaining
-        used_credits = max(0, total_credits - total_remaining)
-        raw_pools = doc.get("pools")
-        if isinstance(raw_pools, dict):
-            for k, v in raw_pools.items():
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    pools_simple[str(k)] = int(v)
+
+    has_valid_credits = valid_bucket_count > 0
+    if not has_valid_credits:
         r_str = doc.get("resets_at") if isinstance(doc.get("resets_at"), str) else None
-        resets_at = r_str
+        if r_str and resets_at is None:
+            resets_at = r_str
         ep = _parse_iso_epoch(r_str)
         if ep is not None:
             resets_epochs.append(ep)
-    elif isinstance(doc.get("remaining_credits"), (int, float)) and not isinstance(doc.get("remaining_credits"), bool):
-        total_remaining = max(0, int(doc["remaining_credits"]))
-        raw_tot = doc.get("total_credits") if doc.get("total_credits") is not None else doc.get("total_limit_credits")
-        total_credits = max(total_remaining, int(raw_tot)) if isinstance(raw_tot, (int, float)) and not isinstance(raw_tot, bool) else total_remaining
-        used_credits = max(0, total_credits - total_remaining)
-    else:
-        raise ValueError("quota response missing credit fields")
 
-    if top_window_kind is None:
-        if "monthly" in window_kinds:
-            top_window_kind = "monthly"
-        elif window_kinds:
-            top_window_kind = window_kinds[0]
+        top_tot_rem = _finite_numeric(doc.get("total_remaining_credits"))
+        top_balance = top_tot_rem if top_tot_rem is not None else _finite_numeric(doc.get("remaining_credits"))
+        if top_balance is not None:
+            has_valid_credits = True
+            total_remaining = max(0, int(top_balance))
+            raw_tot = doc.get("total_credits") if doc.get("total_credits") is not None else doc.get("total_limit_credits")
+            tot_num = _finite_numeric(raw_tot)
+            total_credits = max(total_remaining, int(tot_num)) if tot_num is not None else total_remaining
+            used_credits = max(0, total_credits - total_remaining)
+            if top_tot_rem is not None and isinstance(doc.get("pools"), dict):
+                for k, v in doc["pools"].items():
+                    v_num = _finite_numeric(v)
+                    if v_num is not None:
+                        pools_simple[str(k)] = int(v_num)
+
+    wk_candidates = [w for w in (top_window_kind, *window_kinds) if w]
+    if "monthly" in wk_candidates:
+        resolved_window_kind: str | None = "monthly"
+    elif wk_candidates:
+        resolved_window_kind = wk_candidates[0]
+    else:
+        resolved_window_kind = None
+
+    if not has_valid_credits:
+        return {
+            "available": None,
+            "quota_state": "unknown",
+            "window_kind": resolved_window_kind,
+            "total_remaining_credits": None,
+            "total_credits": None,
+            "used_credits": None,
+            "utilization_pct": None,
+            "pools": {},
+            "buckets": {},
+            "resets_at": resets_at,
+            "resets_at_epoch": min(resets_epochs) if resets_epochs else None,
+            "fetched_at": round(fetched_at, 3),
+            "error": "quota_missing_credit_fields",
+        }
 
     util_pct = round(min(100.0, max(0.0, (used_credits / total_credits) * 100.0)), 1) if total_credits > 0 else 0.0
     return {
         "available": True,
-        "window_kind": top_window_kind,
+        "quota_state": "ok",
+        "window_kind": resolved_window_kind,
         "total_remaining_credits": total_remaining,
         "total_credits": total_credits,
         "used_credits": used_credits,
@@ -658,18 +699,8 @@ def _read_pacing_anchor(path: Path) -> dict[str, Any] | None:
 def _write_pacing_anchor(path: Path, anchor: dict[str, Any]) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".rsi-pacing-", suffix=".tmp", dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(anchor, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
-            os.chmod(tmp_name, 0o600)
-            os.replace(tmp_name, path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+        write_object(path, anchor)
+        os.chmod(path, 0o600)
     except OSError:
         return
 
@@ -685,7 +716,7 @@ def evaluate_monthly_daily_pacing(
     sprint_days: int = DEFAULT_MONTHLY_SPRINT_DAYS,
 ) -> dict[str, Any] | None:
     """Compute monthly non-sprint daily pacing soft cap (CST day + resets_at anchor, 0 extra HTTP)."""
-    if not isinstance(snap, dict) or not snap.get("available"):
+    if not isinstance(snap, dict) or snap.get("available") is not True:
         return None
     if str(snap.get("window_kind") or "").strip().lower() != "monthly":
         return None
@@ -844,6 +875,7 @@ class PhanthyQuotaCache:
             err_code = f"http_{err_status}" if isinstance(err_status, int) else type(exc).__name__
             snap = {
                 "available": False,
+                "quota_state": "error",
                 "window_kind": None,
                 "total_remaining_credits": None,
                 "total_credits": None,
@@ -920,7 +952,7 @@ class PhanthyQuotaCache:
             return False, cd_reason or "personal_cooldown", snap_copy
 
         snap = self.get_quota()
-        if not snap.get("available") or snap.get("total_remaining_credits") is None:
+        if snap.get("available") is not True or snap.get("total_remaining_credits") is None:
             return False, f"personal_quota_unavailable:{snap.get('error') or 'unknown'}", snap
 
         rem = int(snap["total_remaining_credits"])

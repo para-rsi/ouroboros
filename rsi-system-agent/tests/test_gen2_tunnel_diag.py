@@ -279,18 +279,7 @@ def test_reverse_sockets_real_sshd_rebuild_and_cleanup(tmp_path):
 # 3. Runner error detail logging & remote tunnel rebuild recovery
 # ==============================================================================
 
-class _FakeProc:
-    def __init__(self, rc=0):
-        self._rc = rc
-
-    def poll(self):
-        return self._rc
-
-    def wait(self, timeout=None):
-        return self._rc
-
-    def terminate(self):
-        pass
+from tests._gen2_test_helpers import FakeProc as _FakeProc
 
 
 class _FakeRemoteDocker:

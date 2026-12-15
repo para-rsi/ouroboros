@@ -49,7 +49,14 @@ import {
   resolveActiveFocus,
   saveFocusState,
 } from "./focus.js?v=20261213-336-337";
-import { escapeHtml, shortComp } from "./format.js?v=20261213-336-337";
+import {
+  classifyPhanthyQuota,
+  computeOverviewRunningCount,
+  escapeHtml,
+  getCompRunningCount,
+  isHarvestJobActive,
+  shortComp,
+} from "./format.js?v=20261213-336-337";
 import { renderBundleDrawer, renderNotesDrawer } from "./gen2_ui.js?v=20261213-336-337";
 import {
   applyLauncherPrefill,
@@ -125,33 +132,42 @@ function fmtCreditsShort(n) {
   return String(Math.round(n));
 }
 
-function renderPhanthyQuotaPill(snap) {
+export function renderPhanthyQuotaPill(snap) {
   if (!phanthyQuotaPillEl || !phanthyQuotaValEl) return;
   phanthyQuotaPillEl.classList.remove("is-warn", "is-crit", "is-offline");
-  if (!snap || !snap.available) {
+  const q = classifyPhanthyQuota(snap);
+  const isMonthly = q.isMonthly;
+  const isDaily = q.isDaily;
+  const poolLbl = isMonthly ? "8789 月池" : (isDaily ? "8789 日池" : "8789 积分池");
+  const scopeLbl = isMonthly ? "月池合计" : (isDaily ? "日池合计" : "积分合计");
+  const resetLbl = isMonthly ? "月底重置" : (isDaily ? "次日重置" : "周期重置");
+
+  if (q.state === "error") {
     phanthyQuotaPillEl.classList.add("is-offline");
     if (phanthyQuotaLblEl) phanthyQuotaLblEl.textContent = "8789 积分池";
     phanthyQuotaValEl.textContent = "离线 / 不可达";
     if (phanthyQuotaDetailEl) phanthyQuotaDetailEl.textContent = "";
-    phanthyQuotaPillEl.title = `个人 PhanthyCode (8789) 配额不可达${snap && snap.error ? ` (${snap.error})` : ""}；双池模式将自动回退至备池。`;
+    phanthyQuotaPillEl.title = `个人 PhanthyCode (8789) 配额不可达${q.error ? ` (${q.error})` : ""}；双池模式将自动回退至备池。`;
     return;
   }
-  const wk = String(snap.window_kind || "").trim().toLowerCase();
-  const isMonthly = wk === "monthly";
-  const isDaily = wk === "daily";
-  const poolLbl = isMonthly ? "8789 月池" : (isDaily ? "8789 日池" : "8789 积分池");
-  const scopeLbl = isMonthly ? "月池合计" : (isDaily ? "日池合计" : "积分合计");
-  const resetLbl = isMonthly ? "月底重置" : (isDaily ? "次日重置" : "周期重置");
+  if (q.state === "unknown") {
+    phanthyQuotaPillEl.classList.add("is-warn");
+    if (phanthyQuotaLblEl) phanthyQuotaLblEl.textContent = poolLbl;
+    phanthyQuotaValEl.textContent = "额度未知";
+    if (phanthyQuotaDetailEl) phanthyQuotaDetailEl.textContent = "";
+    phanthyQuotaPillEl.title = `个人 PhanthyCode (8789) 额度未知（载荷缺有效数值${q.error ? `: ${q.error}` : ""}）；不可当作可用额度，双池模式将保守回退至备池。`;
+    return;
+  }
+
   if (phanthyQuotaLblEl) phanthyQuotaLblEl.textContent = poolLbl;
 
-  const rem = Number(snap.total_remaining_credits);
-  const rawLim = snap.total_credits != null ? snap.total_credits : snap.total_limit_credits;
-  const lim = Number(rawLim || 0);
-  const util = typeof snap.utilization_pct === "number" ? snap.utilization_pct.toFixed(1) : "—";
-  const reserve = Number(snap.default_reserve_credits != null ? snap.default_reserve_credits : (isMonthly ? 150000 : 8000));
+  const rem = q.remaining;
+  const lim = q.limit !== null ? q.limit : 0;
+  const util = q.utilizationPct !== null ? q.utilizationPct.toFixed(1) : "—";
+  const reserve = q.reserve;
   const warnBuf = isMonthly ? Math.max(4000, Math.round(reserve * 0.25)) : 4000;
-  const cd = snap.cloud_desktop || {};
-  const nc = snap.non_cloud || {};
+  const cd = (snap && snap.cloud_desktop) || {};
+  const nc = (snap && snap.non_cloud) || {};
   if (rem <= reserve) {
     phanthyQuotaPillEl.classList.add("is-crit");
   } else if (rem <= reserve + warnBuf) {
@@ -168,8 +184,8 @@ function renderPhanthyQuotaPill(snap) {
       : "";
     phanthyQuotaDetailEl.textContent = [cdTxt, ncTxt].filter(Boolean).join(" · ");
   }
-  const resetStr = snap.resets_at ? ` · ${resetLbl} ${snap.resets_at}` : "";
-  const dp = snap.daily_pacing && typeof snap.daily_pacing === "object" ? snap.daily_pacing : null;
+  const resetStr = snap && snap.resets_at ? ` · ${resetLbl} ${snap.resets_at}` : "";
+  const dp = snap && snap.daily_pacing && typeof snap.daily_pacing === "object" ? snap.daily_pacing : null;
   let pacingLine = "";
   if (dp) {
     if (dp.in_sprint) {
@@ -259,15 +275,6 @@ const LEGACY_STYLE_MAP = {
 };
 const FS_IDS = new Set(["s", "m", "l", "xl"]);
 const EXCLUDED_STORAGE_KEY = "rsi-board-excluded-comps";
-const MAIN_HV_ACTIVE_PHASES = new Set([
-  "queued",
-  "dataset_push",
-  "dataset_wait",
-  "kernel_push",
-  "kernel_wait",
-  "submit_pending",
-  "score_wait",
-]);
 
 function loadExcludedComps() {
   try {
@@ -423,9 +430,9 @@ function stopHarvestPoll() {
   }
 }
 
-function hasActiveHarvestJobs() {
-  const jobs = (uiState.lastOverview && uiState.lastOverview.harvest_jobs) || [];
-  return jobs.some((j) => MAIN_HV_ACTIVE_PHASES.has(j.phase));
+export function hasActiveHarvestJobs(jobsOverride = null) {
+  const jobs = Array.isArray(jobsOverride) ? jobsOverride : (uiState.lastOverview && uiState.lastOverview.harvest_jobs) || [];
+  return jobs.some((j) => isHarvestJobActive(j));
 }
 
 function scheduleHarvestPoll() {
@@ -436,7 +443,7 @@ function scheduleHarvestPoll() {
     if (!hasActiveHarvestJobs()) return;
     const prevActive = new Set(
       ((uiState.lastOverview && uiState.lastOverview.harvest_jobs) || [])
-        .filter((j) => MAIN_HV_ACTIVE_PHASES.has(j.phase))
+        .filter((j) => isHarvestJobActive(j))
         .map((j) => j.job_id)
     );
     try {
@@ -1569,7 +1576,7 @@ function updateNav(route) {
   }
 }
 
-function updateLiveDot(summary) {
+export function updateLiveDot(summary) {
   if (!liveDotEl) return;
   if (uiState.paused) {
     liveDotEl.style.background = "var(--rb-fg-3)";
@@ -1579,7 +1586,12 @@ function updateLiveDot(summary) {
   if (!summary) return;
   const hasCrit = (summary.live_critical_count ?? 0) > 0;
   const hasWarn = (summary.live_warning_count ?? 0) > 0;
-  const active = (summary.active_count ?? 0) > 0;
+  const active =
+    computeOverviewRunningCount(
+      summary,
+      uiState.lastOverview && uiState.lastOverview.runs,
+      uiState.lastOverview && uiState.lastOverview.gen2_runs
+    ) > 0;
   liveDotEl.style.background = hasCrit
     ? "var(--rb-crit-bright)"
     : hasWarn
@@ -2696,10 +2708,10 @@ function renderCompareFromCache() {
     },
     toggleArena: (slug, comps) => {
       if (!uiState.openCompareComps) {
-        const anyActive = comps.some((c) => c.active_count > 0);
+        const anyActive = comps.some((c) => getCompRunningCount(c) > 0);
         uiState.openCompareComps = new Set(
           comps
-            .filter((c, idx) => (anyActive ? c.active_count > 0 : idx === 0))
+            .filter((c, idx) => (anyActive ? getCompRunningCount(c) > 0 : idx === 0))
             .map((c) => c.competition)
         );
       }
@@ -3056,21 +3068,23 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-setInterval(() => {
-  if (uiState.paused || document.visibilityState === "hidden" || loading) return;
-  countdown -= 1;
-  if (countdown <= 0) {
-    if (isUserReadingBusy()) {
-      countdown = 3;
+if (!(typeof globalThis !== "undefined" && globalThis.__RSI_BOARD_TEST_NO_BOOT__)) {
+  setInterval(() => {
+    if (uiState.paused || document.visibilityState === "hidden" || loading) return;
+    countdown -= 1;
+    if (countdown <= 0) {
+      if (isUserReadingBusy()) {
+        countdown = 3;
+        updateStatusText();
+        return;
+      }
+      refreshNow(false);
+    } else {
       updateStatusText();
-      return;
     }
-    refreshNow(false);
-  } else {
-    updateStatusText();
-  }
-}, 1000);
+  }, 1000);
 
-initTheme();
-updateStatusText();
-refreshNow(false);
+  initTheme();
+  updateStatusText();
+  refreshNow(false);
+}

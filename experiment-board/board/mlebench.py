@@ -29,6 +29,8 @@ from board.bench_ledger import (
     infer_disk_run_arm,
     match_disk_run_to_ledger,
 )
+from board.io_utils import finite_float as _finite_float
+from board.io_utils import read_json_dict_tolerant as _read_json_file
 
 PRIMARY_MLEBENCH_SOURCE_DIR = Path("/mnt/disk1/zengzhitao/rsi-research/vendor/mle-bench")
 FALLBACK_MLEBENCH_SOURCE_DIR = Path("/mnt/disk1/zengzhitao/rsi-lab/benchmarks/sources/mle-bench")
@@ -62,28 +64,9 @@ FALLBACK_LITE_SLUGS: Tuple[str, ...] = (
     "the-icml-2013-whale-challenge-right-whale-redux",
 )
 
-_ACTIVE_STATUSES = frozenset({"running", "closeout", "crashed"})
+ACTIVE_OR_CRASHED_STATUSES = frozenset({"running", "closeout", "crashed"})
+_ACTIVE_STATUSES = ACTIVE_OR_CRASHED_STATUSES
 _SEED_SUFFIX_RE = re.compile(r"-(42|2026|\d{1,5})$")
-
-
-def _finite_float(val: Any) -> Optional[float]:
-    if isinstance(val, bool) or val is None:
-        return None
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
-
-
-def _read_json_file(path: Path) -> Optional[Dict[str, Any]]:
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
 
 
 def _read_yaml_title(config_yaml: Path, fallback: str) -> str:

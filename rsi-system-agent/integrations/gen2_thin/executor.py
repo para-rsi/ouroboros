@@ -90,46 +90,31 @@ def _first_goal_sentence(goal_text: str | None) -> str:
 
 _PRIVATE_OR_TRUNCATED_GOAL_RE = re.compile(r"zhitaoz|kaggle-pool|/home/|/mnt/|\.local/state|…|\.\.\.", re.IGNORECASE)
 _WORKER_ISOLATION_RULE = "隔离：禁止探查或泄露隐藏真值、宿主私有路径、账号标识及凭据。保留只读输入。"
-_WORKER_REDLINES = (
-    (r"zero[- ]?nist|no[- ]?nist|零\s*nist|gnps[- ]nist", "谱库（Zero NIST）：禁止使用 NIST 或其衍生谱图、标签及权重。"),
-    (r"single[- ](?:doc|passage)|\bper_row\b|纯单篇", "单篇评测：逐篇独立推理，禁止跨样本耦合。"),
-    (r"leakage|零泄[露漏]|\boot\b|禁止.*盲测", "评测隔离：禁止在评测样本上训练、拟合校准或选择阈值。"),
-    (r"zero\s+phase\s+errors?|status\s*==\s*[\"']pass[\"']", "量子交付：三条赛道均须通过验证（PASS），相位误差为零。"),
-    (r"enable_internet\s*[:=]\s*false|offline|离线", "离线交付：竞赛产物须在离线环境运行。"),
-)
-
-
-def _compact_rules_summary(rules_text: str | None, max_chars: int = 240) -> str:
-    """Select complete, predefined redlines without quoting task text."""
-    rules = [_WORKER_ISOLATION_RULE]
-    rules.extend(summary for pattern, summary in _WORKER_REDLINES if re.search(pattern, rules_text or "", re.IGNORECASE))
-    lines = []
-    for rule in rules:
-        bullet = f"- {rule}"
-        length = len(bullet) + (1 if lines else 0)
-        if length <= max_chars:
-            max_chars -= length
-            lines.append(bullet)
-    return "\n".join(lines)
 
 
 def build_subagent_short_card(
     *,
     goal_text: str | None = None,
-    rules_summary: str | None = None,
     alt_worker_name: str = "alt-worker",
     max_chars: int = 400,
 ) -> str:
     """Build a self-contained discipline card for subagents launched with --no-skills."""
     goal = f"目标：{_first_goal_sentence(goal_text)}"
-    checks = "验证：同起点同口径配对验证，用真实命令输出、文件路径与实测指标说明结果。"
+    redline = f"- {_WORKER_ISOLATION_RULE}"
+    checks = "验证：按主控与赛题口径验证，用真实命令输出、文件路径与实测指标说明结果。"
     scope = f"派工：仅执行主控委派。禁止线上提交与调用 {alt_worker_name}。受阻时回报证据。"
-    rules_ref = "完整规则见 `/inputs/gen2/OPENING.md`。"
-    fixed = f"{goal}\n核心红线：\n{checks}\n{scope}\n{rules_ref}"
-    redlines = _compact_rules_summary(rules_summary, max_chars=max_chars - len(fixed) - 1)
-    if redlines:
-        return f"{goal}\n核心红线：\n{redlines}\n{checks}\n{scope}\n{rules_ref}"
+    rules_ref = "完整赛题规则与交付要求见 `/inputs/gen2/OPENING.md`。"
+    card = f"{goal}\n核心红线：\n{redline}\n{checks}\n{scope}\n{rules_ref}"
+    if len(card) <= max_chars:
+        return card
+    compact = f"{goal}\n核心红线：\n{redline}\n{scope}\n{rules_ref}"
+    if len(compact) <= max_chars:
+        return compact
     return rules_ref if len(rules_ref) <= max_chars else ""
+
+
+def _relay_base_url(api: str) -> str:
+    return "http://127.0.0.1:17889" + ("" if api == "anthropic-messages" else "/v1")
 
 
 @dataclass(frozen=True)
@@ -161,6 +146,15 @@ class Pi:
     context: dict | None = None
 
     def __post_init__(self):
+        def _valid_worker(model, thinking, api, ctx_win, max_out) -> bool:
+            return not (
+                (model is not None and (not isinstance(model, str) or not model))
+                or (thinking is not None and thinking not in THINKING_LEVELS)
+                or (api is not None and api not in ENDPOINT)
+                or (ctx_win is not None and (type(ctx_win) is not int or ctx_win <= 0))
+                or (max_out is not None and (type(max_out) is not int or max_out <= 0))
+            )
+
         if (not self.model or self.api not in ENDPOINT or type(self.context_window) is not int
                 or type(self.max_output_tokens) is not int or not 0 < self.max_output_tokens <= self.context_window
                 or type(self.vision_input) is not bool
@@ -170,20 +164,14 @@ class Pi:
                 or not all(isinstance(m, str) and m for m in self.extra_models)
                 or not isinstance(self.extensions, tuple)
                 or not all(isinstance(e, str) and e for e in self.extensions)
-                or (self.subagent_model is not None and (not isinstance(self.subagent_model, str) or not self.subagent_model))
-                or (self.subagent_thinking is not None and self.subagent_thinking not in THINKING_LEVELS)
-                or (self.subagent_api is not None and self.subagent_api not in ENDPOINT)
-                or (self.subagent_context_window is not None and (
-                    type(self.subagent_context_window) is not int or self.subagent_context_window <= 0))
-                or (self.subagent_max_output_tokens is not None and (
-                    type(self.subagent_max_output_tokens) is not int or self.subagent_max_output_tokens <= 0))
-                or (self.alt_worker_model is not None and (not isinstance(self.alt_worker_model, str) or not self.alt_worker_model))
-                or (self.alt_worker_thinking is not None and self.alt_worker_thinking not in THINKING_LEVELS)
-                or (self.alt_worker_api is not None and self.alt_worker_api not in ENDPOINT)
-                or (self.alt_worker_context_window is not None and (
-                    type(self.alt_worker_context_window) is not int or self.alt_worker_context_window <= 0))
-                or (self.alt_worker_max_output_tokens is not None and (
-                    type(self.alt_worker_max_output_tokens) is not int or self.alt_worker_max_output_tokens <= 0))
+                or not _valid_worker(
+                    self.subagent_model, self.subagent_thinking, self.subagent_api,
+                    self.subagent_context_window, self.subagent_max_output_tokens,
+                )
+                or not _valid_worker(
+                    self.alt_worker_model, self.alt_worker_thinking, self.alt_worker_api,
+                    self.alt_worker_context_window, self.alt_worker_max_output_tokens,
+                )
                 or (self.alt_worker_max_calls is not None and (
                     type(self.alt_worker_max_calls) is not int or self.alt_worker_max_calls <= 0))
                 or (self.compaction_reserve_tokens is not None and (
@@ -256,7 +244,7 @@ class Pi:
         }
         if api != self.api:
             entry["api"] = api
-            entry["baseUrl"] = "http://127.0.0.1:17889" + ("" if api == "anthropic-messages" else "/v1")
+            entry["baseUrl"] = _relay_base_url(api)
         if api == "openai-responses":
             entry["compat"] = {"supportsMaxOutputTokens": True}
         elif api == "openai-completions" and api != self.api:
@@ -276,16 +264,15 @@ class Pi:
                 ordered.append(mid)
         return tuple(ordered)
 
-    def configure(self, public, prompt, *, write_gm_memo: bool = False, goal_text: str | None = None, rules_summary: str | None = None):
+    def configure(self, public, prompt, *, write_gm_memo: bool = False, goal_text: str | None = None):
         del write_gm_memo  # Retired in v3: superseded by Chinese Skills 2.0
         public = Path(public)
         models = [self._model_entry(mid) for mid in self.configured_models()]
-        base = "http://127.0.0.1:17889" + ("" if self.api == "anthropic-messages" else "/v1")
         write_object(public / "models.json", {"providers": {"gen2": {
-            "baseUrl": base, "api": self.api, "apiKey": "rsi-local-relay", "models": models}}})
+            "baseUrl": _relay_base_url(self.api), "api": self.api, "apiKey": "rsi-local-relay", "models": models}}})
         write_object(public / "settings.json", {"compaction": self.compaction_settings()})
         (public / "OPENING.md").write_text(prompt, encoding="utf-8")
-        profiles = self.render_agent_profiles(goal_text=goal_text, rules_summary=rules_summary)
+        profiles = self.render_agent_profiles(goal_text=goal_text)
         if profiles:
             agents_dir = public / "agents"
             agents_dir.mkdir(mode=0o755, exist_ok=True)
@@ -296,7 +283,7 @@ class Pi:
                 target.write_text(profile, encoding="utf-8")
                 target.chmod(0o444)
 
-    def render_agent_profiles(self, *, goal_text: str | None = None, rules_summary: str | None = None) -> dict[str, str]:
+    def render_agent_profiles(self, *, goal_text: str | None = None) -> dict[str, str]:
         profiles = {}
         if self.subagent_model:
             sub_api = self.model_api(self.subagent_model)
@@ -306,7 +293,6 @@ class Pi:
                 model_spec = f"{model_spec}:{sub_think}"
             short_card = build_subagent_short_card(
                 goal_text=goal_text,
-                rules_summary=rules_summary,
                 alt_worker_name=self.alt_worker_name,
             )
             profiles[f"{self.subagent_name}.md"] = (
@@ -328,16 +314,13 @@ class Pi:
             profiles[f"{self.alt_worker_name}.md"] = (
                 "---\n"
                 f"name: {self.alt_worker_name}\n"
-                f"description: Director 专属异构专家顾问（绑定 {self.alt_worker_model}，单场硬上限 {cap_note} 次；仅限选方向、破局构想或关键挑刺）\n"
+                f"description: Director 专属只读异构子代理（绑定 {self.alt_worker_model}，单场硬上限 {cap_note} 次）\n"
                 "caller_scope: director_only\n"
                 "tools: read, grep, ls\n"
                 f"model: {alt_spec}\n"
                 "---\n\n"
-                f"你是 Director 专属限次异构智囊（`{self.alt_worker_model}`，单场硬上限 {cap_note} 次，仅主控可调用）。\n"
-                "适用范围：**仅用于「选方向、破局构想或关键挑刺」**；严禁用于高频写代码、批量调参或常规工程执行。\n"
-                "默认基于 `/work/NOTES.md`、`/work/FALSIFIED.md`、数据与日志给出可证伪的高杠杆判断、盲区质疑或机制级替代方案。"
-                "若主控明确发起盲问，则仅基于题面、数据与评测口径独立推导，不依赖现役方案。"
-                "请附具体证据路径与验证判据。\n"
+                f"你是 Director 专属限次只读子代理（`{self.alt_worker_model}`，单场硬上限 {cap_note} 次，仅主控可调用）。\n"
+                "仅执行主控委派的只读分析并附具体证据路径与实测依据。\n"
                 "工作区：`/work`、`/scratch`、`/inputs`、`/development`（只读）。\n"
             )
         return profiles
@@ -469,22 +452,6 @@ def opening(
     dr_prov_list = tuple(provider for provider in DR_PROVIDERS if has_dr and provider in dr_providers)
     research_channels = [f"`{p}`" for p in dr_prov_list if p.endswith("_dr")]
     blind_channels = [f"`{p}`" for p in dr_prov_list if not p.endswith("_dr")]
-    blind_flags = [f"`--provider {p}`" for p in ("chatgpt_pro", "gemini_chat") if p in dr_prov_list]
-    if norm_goal:
-        routes = []
-        if has_search or has_egress or research_channels:
-            routes.append("联网检索")
-        if has_assets or automatic_assets:
-            routes.append("`rsi asset request`")
-        blind = blind_flags.copy()
-        if alt_worker_info:
-            blind.append(f"`{alt_worker_info[0]}`")
-        if blind:
-            routes.append(f"零上下文盲问（{' / '.join(blind)}）")
-        switch_route = f"，主动用{'、'.join(routes)}切换机制。" if routes else "，主动切换机制。"
-        norm_goal += f"\n\n围绕旧起点连续多轮无净增时，停止微调{switch_route}\n"
-        if subagent_info:
-            norm_goal += "需摆脱旧代码包袱时，可用 `subagent_start(isolate_workdir=true)` 在干净目录做一次不依赖旧起点的独立原型验证。\n"
     goal_prefix = f"{norm_goal.rstrip()}\n\n" if norm_goal else ""
     rendered_rules = rules if mid_allowed else _sanitize_rules_for_disabled_platform(rules)
     seconds = max(0, round(deadline - (time.time() if started_at is None else started_at)))
@@ -616,8 +583,7 @@ def opening(
         if research_channels:
             instructions += f"  - {' / '.join(research_channels)} 联网深度调研。\n"
         if blind_channels:
-            instructions += (f"  - {' / '.join(blind_channels)} 零上下文纯长思考盲问。"
-                             "破平台期仅附题面、数据与评测口径，勿附旧方案。\n")
+            instructions += f"  - {' / '.join(blind_channels)} 独立长思考通道（无历史上下文）。\n"
         if dr_allow_follow_up:
             instructions += (
                 "  - `--keep-open` 留会话；`status` 取 URL，同通道用 `--conversation-url` 追问；"

@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 
-_ACTIVE_STATUSES = {"running", "closeout", "crashed"}
+ACTIVE_OR_CRASHED_STATUSES = frozenset({"running", "closeout", "crashed"})
+_ACTIVE_STATUSES = set(ACTIVE_OR_CRASHED_STATUSES)
 
 
 def _is_better(candidate: float, current: Optional[float], mode: str) -> bool:

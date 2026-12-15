@@ -1,6 +1,7 @@
 import { renderCompareCharts } from "./charts.js?v=20261213-336-337";
 import { renderDeliveryGuardStrip } from "./gen2_ui.js?v=20261213-336-337";
 import {
+  aggregateCompetitionActivity,
   compColor,
   compMonogram,
   computeMedalRanks,
@@ -12,8 +13,11 @@ import {
   fmtRelativeAgo,
   fmtScore,
   fmtScoreLatency,
+  formatBeatOsStat,
   formatMedalTooltip,
   formatScoreLatencyTooltip,
+  getCompetitionActivity,
+  getCompRunningCount,
   getMedalTier,
   getRankPctInfo,
   hasMedalCutoffs,
@@ -29,30 +33,33 @@ import {
   shortVer,
   statusDot,
 } from "./format.js?v=20261213-336-337";
-import { renderSummaryBody } from "./overview.js?v=20261213-336-337";
+import { renderSummaryBody } from "./overview.js?v=20261213-lonelypixel";
 
 export function renderCompare(container, data, uiState, handlers) {
   const comps = (data.competitions || []).slice().sort((a, b) => {
-    const aAct = a.active_count > 0 ? 0 : 1;
-    const bAct = b.active_count > 0 ? 0 : 1;
+    const aRun = getCompRunningCount(a);
+    const bRun = getCompRunningCount(b);
+    const aAct = aRun > 0 ? 0 : 1;
+    const bAct = bRun > 0 ? 0 : 1;
     if (aAct !== bAct) return aAct - bAct;
-    if (a.active_count !== b.active_count) return b.active_count - a.active_count;
-    if (a.active_count > 0) return String(a.competition).localeCompare(String(b.competition));
+    if (aRun !== bRun) return bRun - aRun;
+    if (aRun > 0) return String(a.competition).localeCompare(String(b.competition));
     const ta = a.latest_activity_epoch || 0;
     const tb = b.latest_activity_epoch || 0;
     if (ta !== tb) return tb - ta;
     return String(a.competition).localeCompare(String(b.competition));
   });
-  const anyActive = comps.some((c) => c.active_count > 0);
+  const anyActive = comps.some((c) => getCompRunningCount(c) > 0);
 
   const cardsHtml = comps.length
     ? comps
         .map((comp, idx) => {
+          const compRunning = getCompRunningCount(comp);
           const accent = compColor(comp.competition);
           const isOpen = uiState.openCompareComps
             ? uiState.openCompareComps.has(comp.competition)
             : anyActive
-              ? comp.active_count > 0
+              ? compRunning > 0
               : idx === 0;
           const bestLocalId = comp.best_local && comp.best_local.run_id;
           const bestLocalStr = comp.best_local
@@ -130,7 +137,7 @@ export function renderCompare(container, data, uiState, handlers) {
                 <div class="ah-left">
                   <span class="comp-dot" style="background:${escapeHtml(accent)}" aria-hidden="true"></span>
                   <strong class="ah-name" title="${escapeHtml(comp.competition)}">${escapeHtml(shortComp(comp.competition))}</strong>
-                  ${comp.active_count > 0 ? `<span class="health-tag ok">${escapeHtml(comp.active_count)} 在跑</span>` : ""}
+                  ${compRunning > 0 ? `<span class="health-tag ok">${escapeHtml(compRunning)} 在跑</span>` : ""}
                   ${bm ? renderRankPctBadge(bm.rank, bm.total_teams) : ""}
                   <span class="mono t-dim" style="font-size:11px;">${escapeHtml(comp.total_count)} 轮${bmMeta ? ` · ${escapeHtml(bmMeta)}` : ` · ${escapeHtml(comp.metric_name)} (${escapeHtml(comp.metric_mode)})`}</span>
                 </div>
@@ -208,28 +215,11 @@ function stFmtDaysLeft(days) {
   return `剩 ${Math.round(days)} 天`;
 }
 
-function stBuildStrategyItems(data, scope, nowEpoch, activeFocus = null, focusPool = null) {
+export function stBuildStrategyItems(data, scope, nowEpoch, activeFocus = null, focusPool = null) {
   const standings = data.standings || [];
   const curatedGroups = Array.isArray(data.curated_groups) ? data.curated_groups : [];
-  const runs = data.runs || [];
   const summaries = data.summaries || {};
-
-  const runStats = new Map();
-  for (const r of runs) {
-    const slug = r.competition;
-    if (!slug) continue;
-    let cur = runStats.get(slug);
-    if (!cur) {
-      cur = { total: 0, active: 0, latestEpoch: 0 };
-      runStats.set(slug, cur);
-    }
-    cur.total += 1;
-    if (r.effective_status === "running" || r.effective_status === "closeout" || r.effective_status === "crashed") {
-      cur.active += 1;
-    }
-    const ts = stIsNum(r.last_activity_epoch) ? r.last_activity_epoch : stIsNum(r.started_epoch) ? r.started_epoch : 0;
-    if (ts > cur.latestEpoch) cur.latestEpoch = ts;
-  }
+  const compAgg = aggregateCompetitionActivity(data);
 
   let targetStandings;
   const curatedMatch = curatedGroups.find((g) => g.id === scope) || null;
@@ -253,11 +243,12 @@ function stBuildStrategyItems(data, scope, nowEpoch, activeFocus = null, focusPo
     const slug = s.competition;
     const dir = s.direction || "max";
     const daysLeft = stParseDeadlineDays(s.deadline, nowEpoch);
-    const rankInfo = getRankPctInfo(s.rank, s.total_teams);
-    const rs = runStats.get(slug) || { total: s.total_runs || 0, active: s.active_count || 0, latestEpoch: 0 };
-    const totalRuns = Math.max(rs.total, s.total_runs || 0);
-    const activeCount = Math.max(rs.active, s.active_count || 0);
-    const idleDays = rs.latestEpoch > 0 ? Math.max(0, (nowEpoch - rs.latestEpoch) / 86400) : null;
+    const rankInfo = getRankPctInfo(s.rank, s.total_teams, typeof s.medal_tier === "string" ? s.medal_tier : undefined);
+    const activity = getCompetitionActivity(s, compAgg);
+    const totalRuns = activity.total;
+    const activeCount = activity.running;
+    const crashedCount = activity.crashed;
+    const idleDays = activity.latestEpoch > 0 ? Math.max(0, (nowEpoch - activity.latestEpoch) / 86400) : null;
     const beatOs = isScoreStrictlyBetter(s.my_public, s.open_source_best, dir);
     const behindOs = isScoreStrictlyBetter(s.open_source_best, s.my_public, dir);
     const inTop10 = isScoreAtLeast(s.my_public, s.lb_top10, dir);
@@ -322,6 +313,7 @@ function stBuildStrategyItems(data, scope, nowEpoch, activeFocus = null, focusPo
       isTop1,
       totalRuns,
       activeCount,
+      crashedCount,
       idleDays,
       normGapToNext,
       sumObj: summaries[slug] || null,
@@ -1023,9 +1015,10 @@ export function renderStrategy(container, data, uiState, handlers) {
   const focusSlugSet = activeFocus ? activeFocus.slugSet : new Set();
 
   const urgent7 = items.filter((c) => stIsNum(c.daysLeft) && c.daysLeft > 0 && c.daysLeft <= 7);
-  const beatOsCount = items.filter((c) => c.beatOs || c.isTop1).length;
-  const top20Count = items.filter((c) => stIsNum(c.rankPct) && c.rankPct <= 20).length;
   const stStats = computeStandingsStats(items.map((c) => c.standing));
+  const beatOsStat = formatBeatOsStat(stStats);
+  const beatOsCount = beatOsStat.beatOs;
+  const top20Count = items.filter((c) => stIsNum(c.rankPct) && c.rankPct <= 20).length;
   const zeroOrIdleUrgent = items.filter(
     (c) => stIsNum(c.daysLeft) && c.daysLeft <= 21 && c.activeCount === 0 && (c.totalRuns === 0 || (stIsNum(c.idleDays) && c.idleDays >= 2))
   );
@@ -1107,8 +1100,8 @@ export function renderStrategy(container, data, uiState, handlers) {
       </div>
       <div class="st-kpi-cell">
         <span class="st-kpi-lbl">已超开源</span>
-        <span class="st-kpi-val mono is-ok">${beatOsCount}<small>/${stStats.osComparable || items.length}</small></span>
-        <span class="st-kpi-sub mono">前20%共 ${top20Count} 场</span>
+        <span class="st-kpi-val mono is-ok">${beatOsCount}<small>/${beatOsStat.osComparable}</small></span>
+        <span class="st-kpi-sub mono">${beatOsStat.hasComparable ? `前20%共 ${top20Count} 场` : `无可比开源基线 · 前20%共 ${top20Count} 场`}${stStats.top1 > 0 ? ` · 榜首 ${stStats.top1}` : ""}</span>
       </div>
       <div class="st-kpi-cell">
         <span class="st-kpi-lbl">截榜 / 停摆</span>
@@ -1331,6 +1324,7 @@ function qtBuildItems(data, scope, nowEpoch) {
   const curatedGroups = Array.isArray(data.curated_groups) ? data.curated_groups : [];
   const curatedMatch = curatedGroups.find((g) => g.id === scope) || null;
   const includeEgguo = scope === "egguo";
+  const compAgg = aggregateCompetitionActivity(data);
   const filtered = curatedMatch
     ? curatedMatch.items || []
     : standings.filter((s) => {
@@ -1341,6 +1335,7 @@ function qtBuildItems(data, scope, nowEpoch) {
 
   return filtered.map((s) => {
     const q = s.submission_quota || {};
+    const activity = getCompetitionActivity(s, compAgg);
     const daysLeft = stParseDeadlineDays(s.deadline, nowEpoch);
     const ended = Boolean(s.ended || (stIsNum(daysLeft) && daysLeft <= 0));
     const limit = stIsNum(q.daily_limit) ? q.daily_limit : null;
@@ -1362,8 +1357,8 @@ function qtBuildItems(data, scope, nowEpoch) {
       awardsPoints: s.awards_points,
       tierLabel: s.tier_label || "",
       kernelsOnly: Boolean(s.kernels_only),
-      activeCount: s.active_count || 0,
-      totalRuns: s.total_runs || 0,
+      activeCount: activity.running,
+      totalRuns: activity.total,
       subsTotal: stIsNum(s.subs) ? s.subs : 0,
       rank: s.rank,
       totalTeams: s.total_teams,

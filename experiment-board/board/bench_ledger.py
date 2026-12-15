@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from board.io_utils import finite_float as _finite_float
+
 DEFAULT_BENCH_LEDGER_PATH = Path("/mnt/disk1/zengzhitao/rsi-research/experiments/ledger.jsonl")
 
 PURITY_ORDER: Tuple[str, ...] = (
@@ -23,20 +25,11 @@ PURITY_ORDER: Tuple[str, ...] = (
     "LIVE",
 )
 
-_LIVE_ACTIVE_STATUSES = frozenset({"running", "closeout"})
+LIVE_RUNNING_STATUSES = frozenset({"running", "closeout"})
+_LIVE_ACTIVE_STATUSES = LIVE_RUNNING_STATUSES
 _SEED_SUFFIX_RE = re.compile(r"-(42|2026|\d{1,5})$")
 _CODEX_ARM_RE = re.compile(r"-(bare|skill-m)(?:-\d+)?$", re.IGNORECASE)
 _META_SUFFIX = "-meta"
-
-
-def _finite_float(val: Any) -> Optional[float]:
-    if isinstance(val, bool) or val is None:
-        return None
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
 
 
 def _safe_int(val: Any) -> Optional[int]:

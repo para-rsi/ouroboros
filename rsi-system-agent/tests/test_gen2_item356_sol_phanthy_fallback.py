@@ -52,36 +52,7 @@ def _responses_sse(
     ).encode("utf-8")
 
 
-class _StubResp:
-    def __init__(self, status: int, chunks: list[bytes], *, headers: dict[str, str] | None = None, on_mid_read=None):
-        self.status = status
-        self._chunks = list(chunks)
-        self._headers = {k.lower(): v for k, v in (headers or {"content-type": "text/event-stream"}).items()}
-        self._on_mid_read = on_mid_read
-        self._read_count = 0
-
-    def getheader(self, name, default=None):
-        return self._headers.get(name.lower(), default)
-
-    def isclosed(self):
-        return not self._chunks
-
-    def read(self, n=-1):
-        data = b"".join(self._chunks)
-        self._chunks.clear()
-        return data if n < 0 else data[:n]
-
-    def read1(self, n):
-        self._read_count += 1
-        if self._on_mid_read is not None and self._read_count == 2:
-            self._on_mid_read()
-        return self._chunks.pop(0) if self._chunks else b""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self._chunks.clear()
+from tests._gen2_test_helpers import StubStreamResponse as _StubResp, post_unix as _post_unix
 
 
 class _ScriptedTransport:
@@ -110,18 +81,6 @@ class _FakeDirectorSub:
     def request(self, endpoint, body, session, timeout):
         self.calls += 1
         return SimpleNamespace(close=lambda: None), _StubResp(200, [_responses_sse("gpt-6.3-astra", f"resp_dir_{self.calls}", input_tokens=100, output_tokens=20, cached_tokens=50)])
-
-
-def _post_unix(sock: Path, endpoint: str, payload: dict) -> tuple[int, dict[str, str], bytes]:
-    conn = UnixHTTPConnection(sock, timeout=10)
-    raw = json.dumps(payload).encode("utf-8")
-    try:
-        conn.request("POST", endpoint, raw, {"Content-Type": "application/json", "Content-Length": str(len(raw))})
-        resp = conn.getresponse()
-        hdrs = {k.lower(): v for k, v in resp.getheaders()}
-        return resp.status, hdrs, resp.read()
-    finally:
-        conn.close()
 
 
 def _make_budget(tmp_path: Path, run_id: str, *, subagent_model: str = "gpt-6.2-sol", max_requests: int = 30, deadline_offset: float = 120.0) -> RequestBudget:

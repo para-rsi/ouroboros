@@ -249,10 +249,7 @@ def test_preflight_and_pi_agent_wiring_enabled_vs_disabled(tmp_path: Path, monke
         alt_worker_api="anthropic-messages",
         alt_worker_max_calls=3,
     )
-    pi.configure(
-        pub, pf_on["opening_md_preview"],
-        rules_summary=rules_file.read_text(encoding="utf-8"),
-    )
+    pi.configure(pub, pf_on["opening_md_preview"])
     alt_md = (pub / "agents" / "alt-worker.md").read_text(encoding="utf-8")
     assert "claude-opus-5-5" in alt_md
     assert pf_on["agent_cards_preview"] == {
@@ -279,63 +276,6 @@ def test_preflight_and_pi_agent_wiring_enabled_vs_disabled(tmp_path: Path, monke
         m["container_path"] == "/inputs/gen2/agents/alt-worker.md"
         for m in pf_off["mounted_readonly_files"]
     )
-
-
-def test_real_enveda_mqc_10p_v3_preflight_with_opus55_alt_worker(tmp_path: Path) -> None:
-    task_dir = Path.home() / ".local/state/gen2-tasks/enveda-mqc-10p-v3"
-    gw_env = Path.home() / ".config/rsi-secrets/rsi-lab-kaggle-provider.env"
-    key_file = Path.home() / ".config/phanthy-local-api/api-key"
-    if not (task_dir.is_dir() and (task_dir / "kaggle_contract.json").is_file() and gw_env.is_file() and key_file.is_file()):
-        pytest.skip("GPU16 enveda-mqc-10p-v3 contract or credentials unavailable in this environment")
-
-    repo_root = Path(__file__).resolve().parents[1]
-    cmd = [
-        sys.executable,
-        "-B",
-        str(repo_root / "scripts" / "gen2_run.py"),
-        "--preflight-only",
-        "--task", "kaggle",
-        "--mode", "live",
-        "--auth-mode", "subscription",
-        "--disable-search", "--disable-egress",
-        "--subagent-upstream", "gateway",
-        "--subagent-gateway-env", str(gw_env),
-        "--kaggle-contract", str(task_dir / "kaggle_contract.json"),
-        "--platform-config", str(task_dir / "platform_config.json"),
-        "--rules", str(task_dir / "rules.md"),
-        "--run-dir", "/mnt/zt/disk4/rsi-competition-20261126/preflight-pytest-enveda-opus55",
-        "--worker", "auto",
-        "--enable-alt-worker",
-        "--alt-worker-max-calls", "3",
-    ]
-    options = dict(cwd=str(repo_root), env={**os.environ, "PYTHONPATH": str(repo_root)},
-                   capture_output=True, text=True, timeout=30, check=False)
-    contract = json.loads((task_dir / "kaggle_contract.json").read_bytes())
-    lock = json.loads((task_dir / "VALIDATION_LOCK.json").read_bytes())
-    locked_score = lock["t0_baseline"]["dev_score"]
-    if contract.get("t0_dev_score") != locked_score:
-        stale = subprocess.run(cmd, **options)
-        assert stale.returncode != 0
-        assert any("differs from the validation lock T0" in error for error in json.loads(stale.stdout)["errors"])
-
-    # Verify the same launcher with a local override and preserve the historical task package.
-    aligned = tmp_path / "aligned_contract.json"
-    aligned.write_text(json.dumps({**contract, "t0_dev_score": locked_score}), encoding="utf-8")
-    aligned.chmod(0o600)
-    cmd[cmd.index("--kaggle-contract") + 1] = str(aligned)
-    proc = subprocess.run(cmd, **options)
-    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
-    doc = json.loads(proc.stdout)
-    assert doc["ok"] is True, doc["errors"]
-    rp = doc["resolved_policy"]
-    assert rp["alt_worker"]["enabled"] is True
-    assert rp["alt_worker"]["model"] == "claude-opus-5-5"
-    assert rp["alt_worker"]["max_calls_per_run"] == 3
-    assert rp["adapters"]["alt_worker"] == "PhanthyOpus55"
-    assert "claude-opus-5-5" in rp["allowed_models"]
-    assert all("agy" not in m.lower() for m in rp["allowed_models"])
-    assert rp["non_terminal_4xx_isolated_routes"] == ["alt_worker"]
-    assert rp["retry_policy"]["non_terminal_4xx_isolated_routes"] == ["alt_worker"]
 
 
 def test_finding3_kaggle_profile_omitting_alt_worker_model_defaults_to_opus55(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

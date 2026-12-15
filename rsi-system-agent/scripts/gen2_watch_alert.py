@@ -13,12 +13,12 @@ import argparse
 import json
 from pathlib import Path
 import sys
-import tempfile
 import time
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "integrations")]
 
+from integrations.gen2_thin._host import write_object
 from integrations.gen2_thin.board_adapter import discover_gen2_run_dirs, parse_gen2_run
 from integrations.gen2_thin.boundary import STATE
 
@@ -43,16 +43,7 @@ def _save_state(path: Path | None, state: dict) -> None:
     if path is None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".watch-state-", delete=False) as fh:
-        tmp = Path(fh.name)
-        try:
-            json.dump(state, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-            fh.flush()
-            fh.close()
-            tmp.replace(path)
-        finally:
-            tmp.unlink(missing_ok=True)
+    write_object(path, state)
 
 
 def evaluate_alerts(
@@ -147,6 +138,14 @@ def evaluate_alerts(
 
         # 4. NEEDS_MANUAL_FINAL_SELECTION: deadline within 24h / 6h and unconfirmed
         if fs_status in {"urgent_24h", "critical_6h"} and prev.get("final_selection_status") != fs_status:
+            fs_warnings = list(fs_info.get("warnings") or ())
+            detail_msg = (
+                f"final selection unconfirmed ({fs_status}, "
+                f"hours_left={fs_info.get('hours_to_deadline')}, "
+                f"deadline={fs_info.get('competition_deadline_utc')})"
+            )
+            if fs_warnings:
+                detail_msg += f" [warnings: {'; '.join(fs_warnings)}]"
             alerts.append({
                 "code": "NEEDS_MANUAL_FINAL_SELECTION",
                 "severity": "critical" if fs_status == "critical_6h" else "warning",
@@ -155,11 +154,8 @@ def evaluate_alerts(
                 "final_selection_status": fs_status,
                 "hours_to_deadline": fs_info.get("hours_to_deadline"),
                 "competition_deadline_utc": fs_info.get("competition_deadline_utc"),
-                "detail": (
-                    f"final selection unconfirmed ({fs_status}, "
-                    f"hours_left={fs_info.get('hours_to_deadline')}, "
-                    f"deadline={fs_info.get('competition_deadline_utc')})"
-                ),
+                "warnings": fs_warnings,
+                "detail": detail_msg,
             })
 
         next_runs[rid] = {

@@ -20,12 +20,7 @@ from board.parser import (
     read_log_tail,
     read_research_report,
 )
-
-
-def _write_json(path: str, obj: object) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh)
+from tests.helpers import write_json as _write_json
 
 
 class ParserTests(unittest.TestCase):

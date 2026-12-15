@@ -16,11 +16,11 @@ from board.config import BoardConfig
 from board.discovery import discover_disk_runs, discover_runs
 from board.mlebench import MleBenchCatalog, build_mlebench_report, load_mlebench_grade_for_run
 from board.server import create_server
-
-
-def _write_json(path: Path, obj: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj), encoding="utf-8")
+from tests.helpers import (
+    make_isolated_board_config,
+    running_board_server,
+    write_json as _write_json,
+)
 
 
 def _write_jsonl(path: Path, rows: list[dict], extra_raw_lines: list[str] | None = None) -> None:
@@ -385,23 +385,9 @@ class BenchLedgerUnitTests(unittest.TestCase):
                 {"status": "running", "phase": "research", "director": {"pid": os.getpid()}},
             )
 
-            cfg = BoardConfig(
-                host="127.0.0.1",
-                port=0,
-                roots=[str(root)],
-                portfolio_dir=None,
-                egguo_registry_path=None,
-                benchmark_cache_path=None,
-                standings_history_path=None,
-                summary_cache_path=None,
-                harvest_jobs_path=None,
-                harvest_staging_dir=root / "harvest-staging",
-                mlebench_source_dir=None,
-                mlebench_data_dir=None,
+            cfg = make_isolated_board_config(
+                root,
                 bench_ledger_path=lp,
-                shared_gpu_sched_path=None,
-                enable_live_kaggle=False,
-                enable_auto_summary=False,
                 web_dir=Path(__file__).resolve().parent.parent / "web",
             )
             store = BoardStateStore(
@@ -410,13 +396,9 @@ class BenchLedgerUnitTests(unittest.TestCase):
                 cockpit_fetcher=lambda _u, _t: None,
                 clock=lambda: 1700000100.0,
             )
-            server = create_server(cfg, store=store)
-            port = server.server_address[1]
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
+            with running_board_server(store, cfg.web_dir) as (_srv, base_url, _opener):
                 def _get_json(path: str) -> dict:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=3.0) as resp:
+                    with urllib.request.urlopen(f"{base_url}{path}", timeout=3.0) as resp:
                         self.assertEqual(resp.status, 200)
                         return json.loads(resp.read().decode("utf-8"))
 
@@ -449,10 +431,6 @@ class BenchLedgerUnitTests(unittest.TestCase):
                 self.assertEqual(mle["totals"]["active_runs"], 1)
                 self.assertIn("ledger_summary", mle)
                 self.assertEqual(mle["ledger_summary"]["total_records"], 3)
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":

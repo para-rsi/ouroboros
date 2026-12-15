@@ -21,6 +21,28 @@ BUILTIN_KAGGLE_DELIVERY_SRC = "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/in
 LEGACY_HOST_SRC = "/mnt/disk1/zengzhitao/rsi-lab/rsi-research-host/src"
 
 
+DEFAULT_SKILLS_DIRS_BY_LINE = {
+    "kaggle": Path("/mnt/zt/disk4/runtimes/rsi-skills-2.0.2/skills"),
+    "darvin": Path("/mnt/zt/disk4/runtimes/rsi-skills-2.0.1/skills"),
+}
+DEFAULT_SKILLS_DIR = DEFAULT_SKILLS_DIRS_BY_LINE["kaggle"]
+
+
+def resolve_default_skills_dir(
+    line: str = "kaggle",
+    *,
+    override: Optional[Path] = None,
+    frozen_dir: Optional[Path] = None,
+) -> Path:
+    """Resolve methodology skills directory by business line, honoring resume-frozen and explicit overrides."""
+    if frozen_dir is not None and str(frozen_dir).strip():
+        return Path(frozen_dir)
+    if override is not None and str(override).strip():
+        return Path(override)
+    norm = str(line or "kaggle").strip().lower()
+    return DEFAULT_SKILLS_DIRS_BY_LINE.get(norm, DEFAULT_SKILLS_DIRS_BY_LINE["kaggle"])
+
+
 def _default_host_src_path() -> str:
     return BUILTIN_KAGGLE_DELIVERY_SRC
 
@@ -196,9 +218,7 @@ class BoardConfig:
     darvin_output_root: Path = field(
         default_factory=lambda: Path("/mnt/zt/disk4/darvin-rsi")
     )
-    default_skills_dir: Path = field(
-        default_factory=lambda: Path("/mnt/zt/disk4/runtimes/rsi-skills-2.0.0")
-    )
+    default_skills_dir: Optional[Path] = None
     dr_health_url: str = "http://127.0.0.1:18795/health"
     mlebench_source_dir: Optional[Path] = field(
         default_factory=_default_mlebench_source_dir
@@ -322,10 +342,10 @@ class BoardConfig:
             else None
         )
         skills_raw = os.environ.get("RSI_BOARD_DEFAULT_SKILLS_DIR")
-        default_skills_dir = (
+        default_skills_dir: Optional[Path] = (
             Path(skills_raw.strip()).expanduser()
             if (skills_raw is not None and skills_raw.strip())
-            else Path("/mnt/zt/disk4/runtimes/rsi-skills-2.0.0")
+            else None
         )
         gen1_arch_raw = os.environ.get("RSI_BOARD_GEN1_ARCHIVE_PATH")
         if gen1_arch_raw is not None:

@@ -68,21 +68,7 @@ def _make_minimal_host(tmp_path: Path, *, live: bool = False, search=None, dr=No
     return host, run, private
 
 
-def _unix_http(sock_path: Path, method: str, target: str, body: dict | None = None) -> tuple[int, dict]:
-    conn = UnixHTTPConnection(sock_path, timeout=10)
-    try:
-        headers = {}
-        raw = b""
-        if body is not None:
-            raw = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-            headers["Content-Length"] = str(len(raw))
-        conn.request(method, target, body=raw if body is not None else None, headers=headers)
-        resp = conn.getresponse()
-        data = json.loads(resp.read().decode("utf-8"))
-        return resp.status, data
-    finally:
-        conn.close()
+from tests._gen2_test_helpers import unix_http as _unix_http
 
 
 # ==============================================================================

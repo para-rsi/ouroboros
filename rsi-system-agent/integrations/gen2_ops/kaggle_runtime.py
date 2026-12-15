@@ -47,14 +47,6 @@ _RULES_WRITE_BAN_PATTERNS = (
     "禁用平台提交",
 )
 
-_NTL_LEGACY_SUBMISSION_REASON = (
-    "Default online_submit=false for ntl-oot15-v2; requires explicit owner approval before enabling lilac1996."
-)
-_NTL_LEGACY_WRITE_RULE = (
-    "- **Online Submission Default**: `enable_platform=false` / `online_submit_allowed=false` by default in this "
-    "task contract (do not attempt platform writes until explicitly authorized by owner)."
-)
-
 
 def _extract_mapping_or_attr(obj, name: str, default=None):
     if obj is None:
@@ -122,33 +114,12 @@ def check_resume_ruler(run_dir: Path, state_root: Path) -> bool:
     return locked_score is not None and not _frozen_seed_is_isolated(state)
 
 
-def _uses_ntl_online_test_pool(task, profile) -> bool:
-    """Apply the Route B owner authorization to the legacy NTL launch pack."""
-    return bool(
-        _extract_mapping_or_attr(task, "workspace_snapshot") is None
-        and _extract_mapping_or_attr(task, "competition", "") == "name-that-llm"
-        and _extract_mapping_or_attr(task, "round_id", "") in ("ntl-oot15-v2.1", "ntl-oot15-v2-pack")
-        and _extract_mapping_or_attr(task, "platform_submissions_disabled_reason", "") == _NTL_LEGACY_SUBMISSION_REASON
-        and isinstance(profile, dict)
-        and profile.get("line") == "kaggle-live"
-        and profile["startpoint"]["mode"] in ("warm", "greenfield")
-        and profile["submission"]["effective_enabled"]
-        and profile["submission"]["accounts"]
-    )
-
-
-def _pool_rules(rules, ordered_accounts, *, legacy):
-    """Render only the current test account order, leaving historical score provenance intact."""
-    if legacy:
-        rules = _without_ntl_legacy_write_rule(rules)
+def _pool_rules(rules, ordered_accounts):
+    """Render only the current authorized account order, leaving historical score provenance intact."""
     order = " → ".join(ordered_accounts)
     rules = re.sub(r"Live Kaggle submissions use test account `[^`]+` only",
                    f"Live Kaggle submissions use the authorized account order `{order}`", rules)
     return re.sub(r"\(test account `[^`]+`, daily cap", f"(authorized accounts `{order}`, daily cap", rules)
-
-
-def _without_ntl_legacy_write_rule(rules: str) -> str:
-    return "".join(line for line in rules.splitlines(keepends=True) if line.strip() != _NTL_LEGACY_WRITE_RULE)
 
 
 def _contract_forbids_platform_submission(
@@ -163,8 +134,7 @@ def _contract_forbids_platform_submission(
     #    platform_submissions_disabled, online_submit_allowed, enable_platform, platform_submissions_disabled_reason
     if _extract_mapping_or_attr(task, "workspace_snapshot") is not None:
         return "workspace snapshot forbids platform submissions"
-    ntl_online_pool = task is not None and _uses_ntl_online_test_pool(task, profile)
-    if task is not None and not ntl_online_pool:
+    if task is not None:
         if (
             _extract_mapping_or_attr(task, "platform_submissions_disabled", False) is True
             or _extract_mapping_or_attr(task, "online_submit_allowed", None) is False
@@ -194,7 +164,7 @@ def _contract_forbids_platform_submission(
         except OSError:
             text = None
     if isinstance(text, str) and text:
-        low = (_without_ntl_legacy_write_rule(text) if ntl_online_pool else text).lower()
+        low = text.lower()
         for pat in _RULES_WRITE_BAN_PATTERNS:
             if pat in low:
                 return f"rules.md declares platform submission disabled ({pat})"
@@ -221,20 +191,19 @@ def _resolve_verified_t0_lb(binding, *, isolated_clean_seed: bool) -> float | No
 
 
 def _bind_submission_pool(task, profile, judge_config, ordered_accounts):
-    """Use the test pool for explicit fresh Direct ZIP choices and approved legacy packs."""
+    """Use the test pool only for explicit fresh Direct ZIP choices whose contract allows submissions."""
     if not ordered_accounts or not profile or profile.get("line") != "kaggle-live":
         return None
-    if not _uses_ntl_online_test_pool(task, profile):
-        acct_policy = _extract_mapping_or_attr(task, "account_policy") or {}
-        policy_accts = {str(k).strip().lower() for k in (acct_policy.get("accounts") or {}).keys() if str(k).strip()}
-        if (_extract_mapping_or_attr(task, "type") != "direct_zip"
-                or policy_accts == {MAIN_ACCOUNT_NAME}
-                or profile["startpoint"]["mode"] not in ("warm", "greenfield")
-                or not profile["submission"]["effective_enabled"]
-                or _contract_forbids_platform_submission(task, profile=profile)
-                or not judge_config.get("accounts_file") or not judge_config.get("allowed_accounts")
-                or set(ordered_accounts) <= set(judge_config["allowed_accounts"])):
-            return None
+    acct_policy = _extract_mapping_or_attr(task, "account_policy") or {}
+    policy_accts = {str(k).strip().lower() for k in (acct_policy.get("accounts") or {}).keys() if str(k).strip()}
+    if (_extract_mapping_or_attr(task, "type") != "direct_zip"
+            or policy_accts == {MAIN_ACCOUNT_NAME}
+            or profile["startpoint"]["mode"] not in ("warm", "greenfield")
+            or not profile["submission"]["effective_enabled"]
+            or _contract_forbids_platform_submission(task, profile=profile)
+            or not judge_config.get("accounts_file") or not judge_config.get("allowed_accounts")
+            or set(ordered_accounts) <= set(judge_config["allowed_accounts"])):
+        return None
     competition = _extract_mapping_or_attr(task, "competition")
     profiles = _submission_pool(judge_config, ordered_accounts, competition)
     judge_config["allowed_accounts"] = list(profiles)
@@ -570,6 +539,7 @@ def reconcile_platform(run_id, args):
             approvals=config["platform"].get("approvals"),
             account_state=private_directory(args.state_root / "_kaggle-accounts"),
             allow_test_account_final=bool(config["platform"].get("allow_test_account_final", False)),
+            allow_main_account_explicit_ack=allow_main_ack,
             research_end=state.get("research_end"),
             submission_end=state.get("submission_end"),
         )
@@ -580,8 +550,16 @@ def reconcile_platform(run_id, args):
             summary = board_summary(private / "BOARD_SUMMARY.json")
             for key in ("schema", "summary"):
                 summary.pop(key)
-            platform = Submissions(private, None, state["research_end"], state["submission_end"], bridge=bridge)
-            summary.update(heartbeat=time.time(), submissions=platform.status(),
+            platform = Submissions(
+                private, None, state["research_end"], state["submission_end"],
+                bridge=bridge,
+                account_order=reconcile_accounts,
+                allow_main_account_explicit_ack=allow_main_ack,
+                locked_main_account=str(config["platform"].get("locked_main_account") or "zhitaoz").strip().lower(),
+            )
+            now_reconcile = time.time()
+            summary.update(heartbeat=now_reconcile, reconciled_at=now_reconcile,
+                           submissions=platform.status(),
                            public_lb_pending={cid: row["public_lb_pending"] for cid, row in scores.items()
                                               if row["public_lb_pending"]},
                            public_lb_verified=max(verified, default=None,
@@ -670,9 +648,16 @@ def _load_solver_handoff(args, *, registered=False):
         raise ValueError("invalid_solver_handoff")
     if registered:
         args.skill = [Path(h["skill"])]
+    u_root = launch_memory.u_local_root_for_path(args.dev_brief)
+    in_gen_dir = (
+        args.dev_brief.parent.parent.name == launch_memory.GENERATIONS_DIRNAME
+        and args.dev_brief.parent.parent.parent.name == "u-local"
+    )
+    in_legacy_dir = args.dev_brief.parent.name == "u-local"
     if (td.name != h["task"] or args._startpoint_id != "task:" + td.name
-            or args.dev_brief.name != "DEV_BRIEF_NEXT.md" or args.dev_brief.parent.name != "u-local"
-            or args.dev_brief.parent.parent.name != h["source_run"]
+            or args.dev_brief.name != "DEV_BRIEF_NEXT.md"
+            or u_root is None or not (in_gen_dir or in_legacy_dir)
+            or u_root.parent.name != h["source_run"]
             or (args.tree and args.tree != args.dev_brief.with_name("TREE_NEXT.md"))
             or args.skill != [Path(h["skill"])]):
         raise ValueError("solver_handoff_mismatch")

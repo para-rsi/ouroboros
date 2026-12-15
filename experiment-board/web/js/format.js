@@ -353,7 +353,7 @@ export function getMedalTier(rank, total) {
   return null;
 }
 
-export function getRankPctInfo(rank, total) {
+export function getRankPctInfo(rank, total, explicitMedalTier = undefined) {
   if (
     typeof rank !== "number" ||
     typeof total !== "number" ||
@@ -366,7 +366,13 @@ export function getRankPctInfo(rank, total) {
   }
   const pct = Math.min(100, Math.max(0.01, (rank / total) * 100));
   const pctLabel = `前${pct < 1 ? pct.toFixed(2) : pct.toFixed(1)}%`;
-  const medal = getMedalTier(rank, total);
+  let medal;
+  if (typeof explicitMedalTier === "string") {
+    const norm = explicitMedalTier.trim().toLowerCase();
+    medal = norm === "gold" || norm === "silver" || norm === "bronze" ? norm : null;
+  } else {
+    medal = getMedalTier(rank, total);
+  }
   const medalLabel = medal === "gold" ? "金" : medal === "silver" ? "银" : medal === "bronze" ? "铜" : "";
   const tier = medal || (pct <= 20 ? "top20" : "base");
   const barPct = Math.max(6, Math.min(100, 100 - pct));
@@ -482,6 +488,7 @@ export function computeStandingsStats(list) {
   let gold = 0;
   let silver = 0;
   let bronze = 0;
+  let top1 = 0;
   let top10 = 0;
   let top20 = 0;
   let beatOs = 0;
@@ -492,6 +499,9 @@ export function computeStandingsStats(list) {
   for (const s of arr) {
     if (!s) continue;
     const dir = s.direction || "max";
+    if (isScoreAtLeast(s.my_public, s.lb_top1, dir) || s.rank === 1) {
+      top1 += 1;
+    }
     if (
       typeof s.my_public === "number" &&
       Number.isFinite(s.my_public) &&
@@ -503,7 +513,11 @@ export function computeStandingsStats(list) {
         beatOs += 1;
       }
     }
-    const info = getRankPctInfo(s.rank, s.total_teams);
+    const info = getRankPctInfo(
+      s.rank,
+      s.total_teams,
+      typeof s.medal_tier === "string" ? s.medal_tier : undefined
+    );
     if (!info) continue;
     pcts.push(info.pct);
     scores100.push(100 - info.pct);
@@ -532,6 +546,7 @@ export function computeStandingsStats(list) {
     silver,
     bronze,
     medalTotal: gold + silver + bronze,
+    top1,
     top10,
     top20,
     beatOs,
@@ -540,6 +555,28 @@ export function computeStandingsStats(list) {
     medianPct,
     avgScore100,
     medianScore100,
+  };
+}
+
+export function formatBeatOsStat(stats) {
+  const beatOs = stats && typeof stats.beatOs === "number" && Number.isFinite(stats.beatOs) ? stats.beatOs : 0;
+  const osComparable =
+    stats && typeof stats.osComparable === "number" && Number.isFinite(stats.osComparable) ? stats.osComparable : 0;
+  if (osComparable <= 0) {
+    return {
+      beatOs: 0,
+      osComparable: 0,
+      hasComparable: false,
+      ratioText: "0/0",
+      pct: null,
+    };
+  }
+  return {
+    beatOs,
+    osComparable,
+    hasComparable: true,
+    ratioText: `${beatOs}/${osComparable}`,
+    pct: Math.round((beatOs / osComparable) * 100),
   };
 }
 
@@ -558,17 +595,25 @@ export function renderMedalCountChips(stats) {
     .join("")}</span>`;
 }
 
+export function parseDeadlineRemainingSec(deadline, nowEpoch) {
+  if (!deadline) return null;
+  const raw = String(deadline).trim();
+  if (!raw) return null;
+  const iso = raw.includes("T") ? raw : raw.replace(" ", "T");
+  const ms = Date.parse(iso.endsWith("Z") || /[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
+  if (!Number.isFinite(ms)) return null;
+  const nowMs = typeof nowEpoch === "number" && Number.isFinite(nowEpoch) ? nowEpoch * 1000 : Date.now();
+  return (ms - nowMs) / 1000;
+}
+
 export function renderDeadlineBadge(deadline, ended, nowEpoch) {
   if (!deadline) return "";
   const raw = String(deadline).trim();
-  const iso = raw.includes("T") ? raw : raw.replace(" ", "T");
-  const ms = Date.parse(iso.endsWith("Z") || /[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
   const md = raw.length >= 10 ? raw.slice(5, 10) : raw;
-  const nowMs = typeof nowEpoch === "number" && Number.isFinite(nowEpoch) ? nowEpoch * 1000 : Date.now();
-  if (!Number.isFinite(ms)) {
+  const remSec = parseDeadlineRemainingSec(raw, nowEpoch);
+  if (remSec === null) {
     return `<span class="sb-dl-pill calm mono" title="截止 ${escapeHtml(raw)} UTC">止${escapeHtml(md)}</span>`;
   }
-  const remSec = (ms - nowMs) / 1000;
   if (ended || remSec <= 0) {
     return `<span class="sb-dl-pill ended mono" title="已截榜 ${escapeHtml(raw)} UTC">止${escapeHtml(md)}</span>`;
   }
@@ -667,4 +712,418 @@ export function renderMarkdownSafe(rawMd) {
   closeList();
   if (inCode) out.push("</pre>");
   return `<div class="md-body">${out.join("")}</div>`;
+}
+
+// ── Shared business predicates (Item #426 unified semantics) ──
+
+function isFiniteNumber(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+export const GEN1_ACTIVE_OR_CRASHED_STATUSES = new Set(["running", "closeout", "crashed"]);
+export const GEN1_LIVE_RUNNING_STATUSES = new Set(["running", "closeout"]);
+
+export function isGen1ActiveOrCrashed(runOrStatus) {
+  const s =
+    typeof runOrStatus === "string"
+      ? runOrStatus
+      : runOrStatus && typeof runOrStatus === "object"
+        ? runOrStatus.effective_status
+        : "";
+  return GEN1_ACTIVE_OR_CRASHED_STATUSES.has(String(s || "").trim().toLowerCase());
+}
+
+export function isGen1LiveRunning(runOrStatus) {
+  const s =
+    typeof runOrStatus === "string"
+      ? runOrStatus
+      : runOrStatus && typeof runOrStatus === "object"
+        ? runOrStatus.effective_status
+        : "";
+  return GEN1_LIVE_RUNNING_STATUSES.has(String(s || "").trim().toLowerCase());
+}
+
+export const GEN2_ACTIVE_PHASES = new Set([
+  "init",
+  "starting",
+  "research",
+  "submission",
+  "waiting_for_platform",
+  "waiting_for_help",
+  "waiting_for_quota",
+  "platform_followup",
+]);
+
+export const GEN2_WAITING_PHASES = new Set([
+  "waiting_for_platform",
+  "waiting_for_help",
+  "waiting_for_quota",
+]);
+
+export function inferGen2Line(r) {
+  if (!r || typeof r !== "object") return "kaggle";
+  const rawLine = String(r.line || "").trim().toLowerCase();
+  if (rawLine === "kaggle" || rawLine === "darvin" || rawLine === "research") {
+    return rawLine;
+  }
+  const lowId = String(r.run_id || "").toLowerCase();
+  const lowTask = String(r.task || r.competition || "").toLowerCase();
+  if (lowId.includes("darvin") || lowId.includes("ppt322") || lowId.includes("word") || lowTask.includes("darvin")) {
+    return "darvin";
+  }
+  if (
+    lowId.includes("traffic") ||
+    lowId.includes("mlebench") ||
+    lowId.includes("rsi-research") ||
+    lowId.includes("research") ||
+    lowTask.includes("traffic") ||
+    lowTask.includes("mlebench") ||
+    lowTask.includes("research")
+  ) {
+    return "research";
+  }
+  return "kaggle";
+}
+
+export function getGen2LifecycleInfo(r) {
+  if (!r || typeof r !== "object") {
+    return {
+      phase: "",
+      effectiveStatus: "",
+      lifecycleState: "",
+      isActive: false,
+      isRunning: false,
+      isWaiting: false,
+      isFollowup: false,
+      isBoxStopped: false,
+      holdsGpuLease: false,
+      isCrashed: false,
+      isCompleted: false,
+      heartbeatStale: false,
+      waitingLabel: "",
+      phaseTone: "",
+    };
+  }
+  const phase = String(r.phase || "").trim().toLowerCase();
+  const effectiveStatus = String(r.effective_status || "").trim().toLowerCase();
+  const lifecycleState = String(r.lifecycle_state || "").trim().toLowerCase();
+
+  // Prioritize authoritative server lifecycle_state / effective_status over stale raw phase (BASE-P1-4).
+  const hasAuthCompleted =
+    lifecycleState === "sealed" ||
+    effectiveStatus === "completed" ||
+    effectiveStatus === "completed_with_error";
+  const hasAuthCrashed =
+    !hasAuthCompleted &&
+    (lifecycleState === "crashed" ||
+      lifecycleState === "fault" ||
+      effectiveStatus === "crashed" ||
+      effectiveStatus === "failed");
+  const hasAuthActive =
+    !hasAuthCompleted &&
+    !hasAuthCrashed &&
+    (lifecycleState === "active" ||
+      lifecycleState === "running" ||
+      lifecycleState === "waiting" ||
+      lifecycleState === "followup" ||
+      effectiveStatus === "running");
+  const hasAuth = hasAuthCompleted || hasAuthCrashed || hasAuthActive;
+
+  const isCrashed =
+    hasAuthCrashed ||
+    (!hasAuth && (phase === "fault" || phase === "exited" || phase === "expired"));
+
+  const isCompleted =
+    hasAuthCompleted ||
+    (!hasAuth && !isCrashed && (phase === "sealed" || phase === "stopped"));
+
+  const isActive =
+    hasAuthActive ||
+    (!hasAuth && !isCrashed && !isCompleted && GEN2_ACTIVE_PHASES.has(phase));
+
+  const isWaiting = isActive && GEN2_WAITING_PHASES.has(phase);
+  const isFollowup = isActive && phase === "platform_followup";
+  const isBoxStopped = r.box_stopped === true;
+  const holdsGpuLease =
+    typeof r.holds_gpu_lease === "boolean" ? r.holds_gpu_lease : isActive && !(isFollowup && isBoxStopped);
+  const heartbeatStale = Boolean(r.heartbeat_stale);
+
+  const waitingLabel =
+    phase === "waiting_for_platform"
+      ? "等待平台"
+      : phase === "waiting_for_help"
+        ? "等待协助"
+        : phase === "waiting_for_quota"
+          ? "等待配额"
+          : "";
+
+  return {
+    phase,
+    effectiveStatus,
+    lifecycleState,
+    isActive,
+    isRunning: isActive && !isWaiting && !isFollowup,
+    isWaiting,
+    isFollowup,
+    isBoxStopped,
+    holdsGpuLease,
+    isCrashed,
+    isCompleted,
+    heartbeatStale,
+    waitingLabel,
+    phaseTone: isCrashed ? "is-crit" : isActive ? "is-live" : "",
+  };
+}
+
+export const HV_ACTIVE_PHASES_FALLBACK = new Set([
+  "queued",
+  "dataset_push",
+  "dataset_wait",
+  "kernel_push",
+  "kernel_wait",
+  "submit_pending",
+  "score_wait",
+]);
+
+export function isHarvestJobActive(job) {
+  if (!job || typeof job !== "object") return false;
+  if (typeof job.is_active === "boolean") return job.is_active;
+  return HV_ACTIVE_PHASES_FALLBACK.has(String(job.phase || ""));
+}
+
+const CANONICAL_COMP_ALIASES = {
+  enveda: "enveda-CASMI26-molecule-id-mass-spectra",
+  gemma4: "gemma-4-developer-agent",
+  climx: "climx-main-track",
+  "eeg-mi": "low-cost-motor-imagery-decoding-for-rehab-cross-subject",
+  "smart-buildings": "neurips-2026-smart-buildings",
+  quantum: "google-verifiable-quantum-circuit-compilation",
+  squares: "squares-in-squares",
+  "3lc": "the-3lc-low-light-detection-challenge",
+  memecoins: "memecoins-pump-or-dump",
+  rogii2: "rogii-2-wellbore-curve-tracing",
+  "rogii-wellbore": "rogii-2-wellbore-curve-tracing",
+  ntl: "name-that-llm",
+  "name-llm": "name-that-llm",
+};
+
+export function canonicalCompSlug(slug) {
+  const raw = String(slug || "").trim();
+  if (!raw) return "";
+  return CANONICAL_COMP_ALIASES[raw] || CANONICAL_COMP_ALIASES[raw.toLowerCase()] || raw;
+}
+
+function runActivityEpoch(r) {
+  if (!r || typeof r !== "object") return 0;
+  for (const k of ["last_activity_epoch", "updated_at", "started_epoch"]) {
+    const v = r[k];
+    if (isFiniteNumber(v) && v > 0) return v;
+  }
+  return 0;
+}
+
+export function aggregateCompetitionActivity(data) {
+  const runs = Array.isArray(data && data.runs) ? data.runs : [];
+  const gen2Runs = Array.isArray(data && data.gen2_runs) ? data.gen2_runs : [];
+  const byCompRuns = new Map();
+
+  const upsert = (slugRaw, runIdRaw, rec) => {
+    const slug = canonicalCompSlug(slugRaw);
+    if (!slug) return;
+    let map = byCompRuns.get(slug);
+    if (!map) {
+      map = new Map();
+      byCompRuns.set(slug, map);
+    }
+    const rid = String(runIdRaw || "").trim() || `__anon_${map.size}`;
+    const prev = map.get(rid);
+    if (!prev) {
+      map.set(rid, rec);
+      return;
+    }
+    if (rec.ts > prev.ts || (rec.ts === prev.ts && rec.gen >= prev.gen)) {
+      map.set(rid, {
+        ...rec,
+        ts: Math.max(rec.ts, prev.ts),
+      });
+    }
+  };
+
+  for (const r of runs) {
+    if (!r || typeof r !== "object") continue;
+    const comp = r.canonical_competition || r.competition;
+    if (!comp) continue;
+    upsert(comp, r.run_id || r.name, {
+      gen: 1,
+      running: isGen1LiveRunning(r),
+      crashed: String(r.effective_status || "").toLowerCase() === "crashed",
+      ts: runActivityEpoch(r),
+    });
+  }
+
+  for (const r of gen2Runs) {
+    if (!r || typeof r !== "object") continue;
+    if (inferGen2Line(r) !== "kaggle") continue;
+    const comp = r.canonical_competition || r.competition;
+    if (!comp) continue;
+    const lc = getGen2LifecycleInfo(r);
+    upsert(comp, r.run_id || r.name, {
+      gen: 2,
+      running: lc.isActive,
+      crashed: lc.isCrashed,
+      ts: runActivityEpoch(r),
+    });
+  }
+
+  const out = new Map();
+  for (const [slug, runMap] of byCompRuns.entries()) {
+    let total = 0;
+    let running = 0;
+    let crashed = 0;
+    let latestEpoch = 0;
+    for (const rec of runMap.values()) {
+      total += 1;
+      if (rec.running) running += 1;
+      if (rec.crashed) crashed += 1;
+      if (rec.ts > latestEpoch) latestEpoch = rec.ts;
+    }
+    out.set(slug, { total, running, crashed, latestEpoch });
+  }
+  return out;
+}
+
+export function getCompetitionActivity(standing, compAgg) {
+  const s = standing && typeof standing === "object" ? standing : {};
+  const slug = canonicalCompSlug(s.canonical_competition || s.competition);
+  const agg = compAgg && slug ? compAgg.get(slug) || null : null;
+  const sLatest = isFiniteNumber(s.latest_activity_epoch) ? s.latest_activity_epoch : 0;
+
+  // Prefer v2 backend unified fields directly without double-adding gen2_runs
+  if (isFiniteNumber(s.running_count)) {
+    return {
+      total: isFiniteNumber(s.total_runs) ? s.total_runs : agg ? agg.total : 0,
+      running: s.running_count,
+      crashed: isFiniteNumber(s.crashed_count) ? s.crashed_count : agg ? agg.crashed : 0,
+      latestEpoch: Math.max(sLatest, agg ? agg.latestEpoch : 0),
+    };
+  }
+
+  // Conservative legacy fallback when backend omits running_count
+  if (agg && agg.total > 0) {
+    return {
+      total: Math.max(agg.total, isFiniteNumber(s.total_runs) ? s.total_runs : 0),
+      running: agg.running,
+      crashed: agg.crashed,
+      latestEpoch: Math.max(sLatest, agg.latestEpoch),
+    };
+  }
+
+  return {
+    total: isFiniteNumber(s.total_runs) ? s.total_runs : 0,
+    running: isFiniteNumber(s.active_count) ? s.active_count : 0,
+    crashed: isFiniteNumber(s.crashed_count) ? s.crashed_count : 0,
+    latestEpoch: sLatest,
+  };
+}
+
+export function computeOverviewRunningCount(summary, runs = null, gen2Runs = null) {
+  const sum = summary && typeof summary === "object" ? summary : {};
+  if (isFiniteNumber(sum.total_running_count)) {
+    return Math.max(0, sum.total_running_count);
+  }
+  const hasRunsArg = Array.isArray(runs);
+  const hasGen2Arg = Array.isArray(gen2Runs);
+
+  // When run arrays are available, reuse the canonical competition-level deduplicator
+  // (canonicalCompSlug + run_id, newer (ts, gen) wins so newer Gen2 crashed overrides stale Gen1 running),
+  // then add active non-Kaggle Gen2 runs separately — matching G3 backend summary.total_running_count.
+  if (hasRunsArg || hasGen2Arg) {
+    const runList = hasRunsArg ? runs : [];
+    const g2List = hasGen2Arg ? gen2Runs : [];
+    const compAgg = aggregateCompetitionActivity({ runs: runList, gen2_runs: g2List });
+    let total = 0;
+    for (const rec of compAgg.values()) {
+      total += rec.running;
+    }
+    // Gen1 live runs without a competition slug (not indexed in compAgg)
+    const anonG1Ids = new Set();
+    for (const r of runList) {
+      if (!r || typeof r !== "object") continue;
+      if (r.canonical_competition || r.competition) continue;
+      if (isGen1LiveRunning(r)) {
+        anonG1Ids.add(String(r.run_id || r.name || `__g1_nocomp_${anonG1Ids.size}`));
+      }
+    }
+    total += anonG1Ids.size;
+    // Non-Kaggle Gen2 active runs (darvin / research / mlebench) added independently, deduped by run_id
+    const nonKaggleG2Ids = new Set();
+    for (const r of g2List) {
+      if (!r || typeof r !== "object") continue;
+      if (inferGen2Line(r) === "kaggle") continue;
+      if (getGen2LifecycleInfo(r).isActive) {
+        nonKaggleG2Ids.add(String(r.run_id || r.name || `__g2_nk_${nonKaggleG2Ids.size}`));
+      }
+    }
+    total += nonKaggleG2Ids.size;
+    return Math.max(0, total);
+  }
+
+  // Scalar-only legacy fallback when total_running_count AND run arrays are all absent:
+  // never blindly sum potentially overlapping gen1 + gen2 counts.
+  const gen1Scalar = isFiniteNumber(sum.gen1_running_count)
+    ? sum.gen1_running_count
+    : isFiniteNumber(sum.active_count)
+      ? sum.active_count
+      : 0;
+  const gen2Scalar = isFiniteNumber(sum.gen2_active_count) ? sum.gen2_active_count : 0;
+  return Math.max(0, gen1Scalar, gen2Scalar);
+}
+
+export function getCompRunningCount(comp) {
+  if (!comp || typeof comp !== "object") return 0;
+  return isFiniteNumber(comp.running_count) ? comp.running_count : isFiniteNumber(comp.active_count) ? comp.active_count : 0;
+}
+
+export function defaultQuotaReserve(windowKind) {
+  return String(windowKind || "").trim().toLowerCase() === "monthly" ? 150000 : 8000;
+}
+
+export function extractGen2Scores(r) {
+  if (!r || typeof r !== "object") return { devScore: null, lbScore: null };
+  const rawDev =
+    r.dev_champion === null
+      ? null
+      : r.dev_champion && typeof r.dev_champion === "object" && Object.prototype.hasOwnProperty.call(r.dev_champion, "dev_score")
+        ? r.dev_champion.dev_score
+        : r.dev_score;
+  const rawLb = r.public_lb_verified && typeof r.public_lb_verified === "object" ? r.public_lb_verified.score : null;
+  return {
+    devScore: isFiniteNumber(rawDev) ? rawDev : null,
+    lbScore: isFiniteNumber(rawLb) ? rawLb : null,
+  };
+}
+
+export function classifyPhanthyQuota(snap) {
+  const s = snap && typeof snap === "object" ? snap : null;
+  const rawState = s && typeof s.quota_state === "string" ? s.quota_state.trim().toLowerCase() : "";
+  const wkRaw = s && typeof s.window_kind === "string" ? s.window_kind.trim().toLowerCase() : "";
+  const windowKind = wkRaw === "monthly" || wkRaw === "daily" ? wkRaw : null;
+  const rawLim = s && s.total_credits !== undefined && s.total_credits !== null ? s.total_credits : s ? s.total_limit_credits : null;
+  const base = {
+    windowKind,
+    isMonthly: windowKind === "monthly",
+    isDaily: windowKind === "daily",
+    remaining: null,
+    limit: isFiniteNumber(rawLim) ? rawLim : null,
+    utilizationPct: s && isFiniteNumber(s.utilization_pct) ? s.utilization_pct : null,
+    reserve: s && isFiniteNumber(s.default_reserve_credits) ? s.default_reserve_credits : defaultQuotaReserve(windowKind),
+    error: s && s.error ? String(s.error) : null,
+  };
+  if (!s) return { state: "error", ...base, error: "unavailable" };
+  if (rawState === "error" || s.available === false) return { state: "error", ...base };
+  if (rawState === "unknown" || s.available === null) return { state: "unknown", ...base };
+  if (!isFiniteNumber(s.total_remaining_credits)) {
+    return { state: "unknown", ...base, error: base.error || "quota_payload_unknown" };
+  }
+  return { state: "ok", ...base, remaining: s.total_remaining_credits, error: null };
 }

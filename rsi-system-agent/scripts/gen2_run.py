@@ -30,9 +30,19 @@ from integrations.gen2_ops import (
     workspace_restore,
 )
 from integrations.gen2_ops._host import read_object, write_object
+from integrations.gen2_ops.board_contract import (
+    TASK_TIMEOUT_COMPAT_TABLE,
+    extract_profile_timeout_context,
+    preflight_contract_metadata,
+)
 from integrations.gen2_ops.control_plane import gpu16_only, private_file, thin_box_sockets
 from integrations.gen2_ops.kaggle_bridge import KaggleBridge
-from integrations.gen2_ops.kaggle_task import KaggleTask, load_contract
+from integrations.gen2_ops.kaggle_task import (
+    KaggleTask,
+    load_contract,
+    task_allowed_telemetry_metrics,
+    task_allowed_telemetry_salts,
+)
 from integrations.gen2_ops.public_asset import PublicAssetVerifier
 from integrations.gen2_ops.research_tools import PaperSearch, WebFetch
 from integrations.gen2_thin import __version__ as GEN2_THIN_VERSION
@@ -77,7 +87,7 @@ from integrations.gen2_thin.profile import (
     DEFAULT_MAX_CONCURRENT_SUBAGENTS,
     GPU_BORROW_MODES,
     SCHEMA_VERSION as PROFILE_SCHEMA_VERSION,
-    load_profile,
+    parse_profile,
     validate_dev_brief_next_path,
 )
 from integrations.gen2_thin.progress import list_runs, resolve_run_dir, watch_run
@@ -94,14 +104,14 @@ from integrations.gen2_thin.telemetry_export import default_telemetry_dir
 # Thin compatibility re-exports from extracted gen2_ops modules (Plan 4A)
 from integrations.gen2_ops.kaggle_runtime import (  # noqa: F401
     DEFAULT_KAGGLE_POOL_PATH,
-    _NTL_LEGACY_SUBMISSION_REASON, _NTL_LEGACY_WRITE_RULE, _RULES_WRITE_BAN_PATTERNS,
+    _RULES_WRITE_BAN_PATTERNS,
     _apply_account_order_to_task_dict, _bind_submission_pool, _contract_forbids_platform_submission,
     _enforce_kaggle_greenfield_seed, _extract_mapping_or_attr, _frozen_seed_is_isolated,
     _handoff_mounts, _is_published_tree_next_path, _kaggle_runtime_mounts, _load_solver_handoff,
     _memory_handoff, _memory_mounts, _normalize_judge_config_for_resume, _pool_rules,
     _resolve_kaggle_readonly_mounts, _resolve_memory, _resolve_type_c_require_baseline_sources,
-    _resolve_verified_t0_lb, _submission_pool, _uses_ntl_online_test_pool,
-    _validate_public_mount_paths, _validate_resume_type_c_ruler, _without_ntl_legacy_write_rule,
+    _resolve_verified_t0_lb, _submission_pool,
+    _validate_public_mount_paths, _validate_resume_type_c_ruler,
     check_resume_ruler, judge_job, platform_consumer_join_timeout, public_mounts,
     reconcile_platform, seed_work,
 )
@@ -115,18 +125,19 @@ from integrations.gen2_ops.run_routing import (  # noqa: F401
     _load_or_create_alt_worker_state, _prior_art_mounts, _prior_notes_dir, _skills_runtime_assets,
     _validate_alt_worker_max_calls, _validate_alt_worker_model_disjoint, _zero_rate_pricing,
     budget_route, fixture_budget, gateway, infer_frozen_default_skills_dir, is_using_skills_v2,
-    load_goal_text, prepare_hybrid_budget_config, relay_only, resolve_alt_worker_route,
-    resolve_effective_default_skills_dir, resolve_runtime_extensions, resolve_skill_paths,
-    resolve_subagent_config, resolve_subagent_upstream, resolve_vision, stage_extensions,
-    stage_skills,
+    load_goal_text, prepare_hybrid_budget_config, preview_extension_container_paths, relay_only,
+    resolve_alt_worker_route, resolve_effective_default_skills_dir, resolve_runtime_extensions,
+    resolve_skill_paths, resolve_skills_and_extensions, resolve_subagent_config,
+    resolve_subagent_upstream, resolve_vision, stage_extensions, stage_skills,
 )
 from integrations.gen2_ops.run_policy import (  # noqa: F401
-    _apply_final_submission_override, _apply_kaggle_alt_worker_profile_default,
-    _apply_profile_budget_caps, _apply_subagent_capacity, _build_platform_policy,
-    _compare_resume_launch_policy, _live_network_errors, _parse_submit_accounts_arg,
-    _require_live_network, _validate_astra63, _validate_gpu_borrow_max_concurrent_jobs,
-    apply_profile_to_args, build_launch_policy, frozen_policy, render_run_opening,
-    resolve_launch_controls,
+    _apply_final_submission_override,
+    _apply_profile_budget_caps, _apply_resume_gpu_borrow_share_scope, _apply_subagent_capacity,
+    _build_platform_policy, _compare_resume_launch_policy, _live_network_errors,
+    _parse_submit_accounts_arg, _require_live_network, _validate_astra63,
+    _validate_gpu_borrow_max_concurrent_jobs, _validate_resume_model_consistency,
+    apply_profile_to_args, build_launch_policy, extract_launch_feature_flags, frozen_policy,
+    render_opening_from_controls, render_run_opening, resolve_launch_controls,
 )
 from integrations.gen2_ops.run_preflight import (  # noqa: F401
     _DOCKER_NOT_FOUND_RE, _docker_cmd, _finalize_outer_container_cleanup,
@@ -160,6 +171,7 @@ def _run_impl(args, *, stop_event: Event):
     pre_gpu = False if is_cpu_dynamic_borrow else bool(args.gpu or args.task == "kaggle" or (args.gpus or 0) > 1 or args.gpu_indices)
     if args.task == "kaggle" and getattr(args, "kaggle_contract", None):
         task = KaggleTask(**load_contract(private_file(args.kaggle_contract)))
+        _validate_resume_model_consistency(args, task)
         _validate_astra63(args, task)
         _require_live_network(args, task)
         pre_contract = _resolve_gpu_contract(task.gpu_contract, args)
@@ -243,21 +255,7 @@ def _run_impl(args, *, stop_event: Event):
             _enforce_kaggle_greenfield_seed(sp_ctrl, binding)
         nr_ctrl = controls["network_research"]
         sub_ctrl = controls["submission"]
-        has_search = bool(nr_ctrl["l1_search"]["effective_enabled"])
-        has_egress = bool(nr_ctrl["l2_egress"]["enabled"])
-        egress_allow_public = bool(nr_ctrl["l2_egress"].get("allow_public", False))
-        has_dr = bool(nr_ctrl["l3_dr"]["effective_enabled"])
-        has_fetch = bool((nr_ctrl.get("fetch") or {}).get("enabled", False))
-        has_paper = bool((nr_ctrl.get("paper") or {}).get("enabled", False))
         public_research_allowed = bool(controls.get("public_research_allowed", False))
-        has_platform = bool(binding and sub_ctrl["effective_enabled"])
-        if has_platform and _contract_forbids_platform_submission(
-            binding.task if binding else None,
-            profile=getattr(args, "_profile", None),
-            rules_path=getattr(args, "rules", None),
-            rules_text=rules,
-        ) is not None:
-            has_platform = False
         alt_worker_warnings: list[str] = []
         alt_worker_route = resolve_alt_worker_route(controls, run_id=run.name, warnings=alt_worker_warnings)
         if alt_worker_route is not None:
@@ -274,48 +272,44 @@ def _run_impl(args, *, stop_event: Event):
             }
             for w in alt_worker_warnings:
                 print(f"[WARN] {w}", file=sys.stderr)
+        flags = extract_launch_feature_flags(
+            args,
+            controls,
+            task=binding.task if binding else None,
+            rules_text=rules,
+            has_target=bool(binding),
+            alt_worker_route=alt_worker_route,
+        )
+        has_search = flags["has_search"]
+        has_egress = flags["has_egress"]
+        egress_allow_public = flags["egress_allow_public"]
+        has_dr = flags["has_dr"]
+        has_fetch = flags["has_fetch"]
+        has_paper = flags["has_paper"]
+        has_platform = flags["has_platform"]
         budget_config = prepare_hybrid_budget_config(
             budget_config, subagent_route, alt_worker_route=alt_worker_route,
         )
         frozen_lp = read_object(private / "LAUNCH_POLICY.json", "frozen launch policy") if args.resume else None
-        eff_default_skills_dir = _run_routing.resolve_effective_default_skills_dir(args, frozen_lp)
-        eff_goal_path, eff_prior_art_dir = _run_routing._skills_runtime_assets(eff_default_skills_dir)
-        resolved_skills = _run_routing.resolve_skill_paths(
-            [*(args.skill or []), *memory.skills],
-            default_skills_dir=eff_default_skills_dir,
-            use_default_skills=not args.no_default_skills,
-            include_public_research=public_research_allowed,
-        )
-        using_skills_v2 = _run_routing.is_using_skills_v2(resolved_skills)
-        write_gm_memo = False
-        goal_text = _run_routing.load_goal_text(using_skills_v2, goal_path=eff_goal_path)
-        prior_art_mounts = _run_routing._prior_art_mounts(eff_prior_art_dir, public_research_allowed=public_research_allowed)
-        has_prior_art = bool(prior_art_mounts)
-        if alt_worker_route is not None and not subagent_extensions and Path(SUBAGENT_EXTENSION).is_file():
-            subagent_extensions = (str(Path(SUBAGENT_EXTENSION)),)
-        runtime_extensions = _run_routing.resolve_runtime_extensions()
-        all_ext_sources = tuple(dict.fromkeys((*runtime_extensions, *subagent_extensions)))
-
-        # Compute deterministic container extension paths and verify resume drift BEFORE mutating disk!
-        preview_ext_paths = tuple(
-            str(Path(raw).resolve()) if Path(raw).resolve().is_relative_to(_run_routing.DISK4 / "runtimes")
-            else f"/inputs/pi-extensions/{Path(raw).name}"
-            for raw in all_ext_sources
+        sk = resolve_skills_and_extensions(
+            args,
+            frozen_lp=frozen_lp,
+            memory_skills=memory.skills,
+            public_research_allowed=public_research_allowed,
+            subagent_extensions=subagent_extensions,
+            alt_worker_route=alt_worker_route,
+            disk4=_run_routing.DISK4,
         )
         if args.resume:
             assert frozen_lp is not None
-            if bool(getattr(args, "gpu_borrow_allow_idle_serving", False)):
-                if "gpu_borrow_share_scope" not in frozen_lp and bool(frozen_lp.get("gpu_borrow_allow_idle_serving", False)):
-                    args._gpu_borrow_share_scope = "idle_serving_only"
-                elif "gpu_borrow_share_scope" in frozen_lp:
-                    args._gpu_borrow_share_scope = str(frozen_lp["gpu_borrow_share_scope"])
+            _apply_resume_gpu_borrow_share_scope(args, frozen_lp)
             candidate_policy = build_launch_policy(
                 args,
                 resolved_vision=resolved_vision,
-                resolved_skills=resolved_skills,
+                resolved_skills=sk.resolved_skills,
                 subagent_model=subagent_model,
                 subagent_thinking=subagent_thinking,
-                extensions=preview_ext_paths,
+                extensions=sk.ext_container_paths,
                 subagent_route=subagent_route,
                 controls=controls,
             )
@@ -326,7 +320,7 @@ def _run_impl(args, *, stop_event: Event):
             seed = seed_work(source, seed_dir)
             write_object(private / "JUDGE.json", config)
         driver = _director(args, run)
-        staged = (*all_ext_sources, driver) if driver else all_ext_sources
+        staged = (*sk.all_ext_sources, driver) if driver else sk.all_ext_sources
         ext_dir, extensions = stage_extensions(staged, run)
         if driver:
             extensions = extensions[:-1]
@@ -334,7 +328,7 @@ def _run_impl(args, *, stop_event: Event):
 
         policy = frozen_policy(
             args, private, resume=args.resume, resolved_vision=resolved_vision,
-            resolved_skills=resolved_skills, subagent_model=subagent_model,
+            resolved_skills=sk.resolved_skills, subagent_model=subagent_model,
             subagent_thinking=subagent_thinking, extensions=extensions,
             subagent_route=subagent_route, controls=controls,
         )
@@ -351,18 +345,10 @@ def _run_impl(args, *, stop_event: Event):
         has_dev_brief = False
         if args.dev_brief and memory.summary and existing:
             has_dev_brief = (public / "DEV_BRIEF.md").is_file()
-        elif args.dev_brief:
-            validated_brief = validate_dev_brief_next_path(args.dev_brief)
-            if validated_brief and Path(validated_brief).is_file():
-                brief_dest = public / "DEV_BRIEF.md"
-                if not brief_dest.exists():
-                    shutil.copy2(validated_brief, brief_dest)
-                    brief_dest.chmod(0o444)
-                has_dev_brief = True
-        skills_dir, container_skills = stage_skills(resolved_skills, run)
+        skills_dir, container_skills = stage_skills(sk.resolved_skills, run)
         if skills_dir is not None:
             mounts["/inputs/skills"] = skills_dir
-        mounts.update(prior_art_mounts)
+        mounts.update(sk.prior_art_mounts)
         if ext_dir is not None:
             mounts["/inputs/pi-extensions"] = ext_dir
         pi = _build_pi(
@@ -377,28 +363,43 @@ def _run_impl(args, *, stop_event: Event):
             raise ValueError("subscription routes only the Responses protocol")
         has_tree = bool(sp_ctrl["tree_enabled"] and args.tree and
                         (memory.summary and existing or Path(args.tree).is_file()))
-        prior_notes = None if memory.summary else _prior_notes_dir(Path(args.tree) if has_tree else None)
-        if prior_notes is not None:
-            (public / "prior-notes").mkdir(mode=0o755, exist_ok=True)
-            mounts["/inputs/gen2/prior-notes"] = prior_notes
         mounts.update(_handoff_mounts(args, mounts))
         if not existing:
             _memory_mounts(memory, mounts, run, private, docker)
-        mounts.update(memory.frozen_mounts(run, resume=bool(existing)))
-        has_assets = controls["asset_enabled"]
-        has_gpu_borrow = bool(args.mode == "live" and not args.dry_run)
+        with (memory.freeze_lock() if not existing else ExitStack()):
+            if args.dev_brief and not (memory.summary and existing):
+                validated_brief = validate_dev_brief_next_path(args.dev_brief)
+                if validated_brief and Path(validated_brief).is_file():
+                    if not existing and not memory.summary:
+                        launch_memory.validate_u_local_artifact_path(Path(validated_brief), part="brief")
+                    brief_dest = public / "DEV_BRIEF.md"
+                    if not brief_dest.exists():
+                        shutil.copy2(validated_brief, brief_dest)
+                        brief_dest.chmod(0o444)
+                    has_dev_brief = True
+            prior_notes = None
+            if not memory.summary and has_tree:
+                prior_notes = launch_memory.freeze_legacy_prior_notes(
+                    Path(args.tree), run, resume=bool(existing)
+                )
+            if prior_notes is not None:
+                (public / "prior-notes").mkdir(mode=0o755, exist_ok=True)
+                mounts["/inputs/gen2/prior-notes"] = prior_notes
+            mounts.update(memory.frozen_mounts(run, resume=bool(existing)))
+            if not existing:
+                if has_tree:
+                    if not memory.summary:
+                        launch_memory.validate_u_local_artifact_path(Path(args.tree), part="tree")
+                    shutil.copy2(args.tree, public / "TREE.md")
+                    (public / "TREE.md").chmod(0o444)
+                memory.stage(public)
+        has_assets = flags["has_assets"]
+        has_gpu_borrow = flags["has_gpu_borrow"]
         gpu_borrow_mode = str(getattr(args, "gpu_borrow_mode", "dedicated") or "dedicated")
         gpu_borrow_allow_idle = bool(getattr(args, "gpu_borrow_allow_idle_serving", False))
         gpu_borrow_max_conc = _validate_gpu_borrow_max_concurrent_jobs(
             getattr(args, "gpu_borrow_max_concurrent_jobs", 1)
         )
-        alt_worker_info = (
-            (alt_worker_route["name"], alt_worker_route["model"], alt_worker_route["max_calls_per_run"])
-            if alt_worker_route is not None
-            else None
-        )
-        eval_needs_oof = bool(binding is not None and binding.task.type in ("csv", "type_c"))
-        eval_needs_test_pred = bool(binding is not None and binding.task.type in ("csv", "type_c"))
         allow_test_account_final_cfg = bool((config.get("platform") or {}).get("allow_test_account_final", False))
         opening_accounts = list(sub_ctrl["accounts"]) if has_platform else []
         platform_policy = _build_platform_policy(
@@ -406,55 +407,36 @@ def _run_impl(args, *, stop_event: Event):
             task=binding.task if binding else None,
             account_order=opening_accounts,
             allow_test_account_final=allow_test_account_final_cfg,
+            allow_main_account_explicit_ack=bool(sub_ctrl.get("allow_main_account_explicit_ack", False)),
             research_end=research_end,
             submission_end=submission_end,
         )
         if not existing:
-            if has_tree:
-                shutil.copy2(args.tree, public / "TREE.md")
-                (public / "TREE.md").chmod(0o444)
-            memory.stage(public)
             pi.configure(
                 public,
-                render_run_opening(
-                    rules=rules, deadline=research_end, has_tree=has_tree,
-                    handoff=getattr(args, "_handoff", None),
+                render_opening_from_controls(
+                    args,
+                    controls,
+                    flags,
+                    sk,
+                    task=binding.task if binding else None,
+                    rules=rules,
+                    deadline=research_end,
+                    has_tree=has_tree,
                     has_prior_notes=prior_notes is not None,
-                    has_platform=has_platform, artifact=seed, entry=entry,
-                    has_gm_memo=write_gm_memo, has_dev_brief=has_dev_brief,
-                    subagent_info=(args.subagent_name, subagent_model) if (subagent_model and subagent_extensions) else None,
-                    has_async_runtime=bool(runtime_extensions),
-                    early_finish=args.early_finish,
-                    has_search=has_search,
-                    has_fetch=has_fetch,
-                    has_paper=has_paper,
-                    has_assets=has_assets,
-                    automatic_assets=asset_rules is not None,
-                    remote_assets=bool(asset_rules and asset_rules["allow_remote_fetch"]),
-                    has_batch_llm=controls["batch_llm"]["enabled"],
-                    has_prior_art=has_prior_art,
-                    has_dr=has_dr,
-                    dr_providers=nr_ctrl["l3_dr"]["allowed_providers"],
-                    dr_default_provider=nr_ctrl["l3_dr"]["default_provider"],
-                    dr_allow_follow_up=nr_ctrl["l3_dr"]["allow_follow_up"],
-                    has_egress=has_egress,
-                    egress_allow_public=egress_allow_public,
-                    goal_text=goal_text,
-                    alt_worker_info=alt_worker_info,
-                    has_gpu_borrow=has_gpu_borrow,
+                    artifact=seed,
+                    entry=entry,
+                    has_dev_brief=has_dev_brief,
+                    subagent_model=subagent_model,
+                    platform_policy=platform_policy,
+                    restored=bool(workspace),
+                    started_at=launch_started_at,
                     gpu_borrow_mode=gpu_borrow_mode,
                     gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
                     gpu_borrow_max_concurrent_jobs=gpu_borrow_max_conc,
-                    eval_needs_oof=eval_needs_oof,
-                    eval_needs_test_pred=eval_needs_test_pred,
-                    platform_policy=platform_policy,
-                    type_c=binding.task.type_c if binding else None,
-                    task_round_id=binding.task.round_id if binding else None,
-                    restored=bool(workspace), started_at=launch_started_at,
                 ) + memory.opening(),
-                write_gm_memo=write_gm_memo,
-                goal_text=goal_text,
-                rules_summary=rules,
+                write_gm_memo=False,
+                goal_text=sk.goal_text,
             )
         session = existing["session_id"] if existing else str(uuid4())
         sockets = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="gen2-thin-", dir="/tmp")))
@@ -492,14 +474,14 @@ def _run_impl(args, *, stop_event: Event):
             "quota_limit": args.quota_limit,
             "pi_extensions_sha256": ext_hashes,
             "skills": list(container_skills),
-            "skills_v2": using_skills_v2,
-            "has_gm_memo": write_gm_memo,
+            "skills_v2": sk.using_skills_v2,
+            "has_gm_memo": False,
             "has_tree": has_tree,
             "has_dev_brief": has_dev_brief,
             "has_search": has_search,
             "has_fetch": has_fetch,
             "has_paper": has_paper,
-            "has_prior_art": has_prior_art,
+            "has_prior_art": sk.has_prior_art,
             "has_dr": has_dr,
             "has_egress": has_egress,
             "egress_allow_public": egress_allow_public,
@@ -551,6 +533,8 @@ def _run_impl(args, *, stop_event: Event):
             "full_test_samples": binding.task.full_test_samples if binding else None,
             "full_test_scale": binding.task.full_test_scale if binding else None,
             "inference_budget_sec": binding.task.inference_budget_sec if binding else None,
+            "allowed_metrics": task_allowed_telemetry_metrics(binding.task) if binding else (),
+            "allowed_salts": task_allowed_telemetry_salts(binding) if binding else (),
             "vram_sampler": _vram_sampler,
         }
         evals = EvalQueue(private / "host", work, ruler, research_end, stages,
@@ -648,6 +632,7 @@ def _run_impl(args, *, stop_event: Event):
                 approvals=config["platform"].get("approvals"),
                 account_state=private_directory(args.state_root / "_kaggle-accounts"),
                 allow_test_account_final=allow_test_account_final,
+                allow_main_account_explicit_ack=allow_main_ack,
                 research_end=research_end,
                 submission_end=submission_end,
             )
@@ -1083,20 +1068,22 @@ def parse_and_validate_args(argv=None):
     args._explicit_max_concurrent_subagents = cli_capacity is not None
     if args.solver_handoff and args.profile is None:
         parser.error("--solver-handoff requires --profile")
-    if args.profile is not None:
-        try:
+    try:
+        if args.profile is not None:
             raw_profile_doc = json.loads(Path(args.profile).read_text(encoding="utf-8"))
-            profile = load_profile(args.profile)
-            profile = _apply_kaggle_alt_worker_profile_default(profile, raw_profile_doc)
+            task_defaults, frozen_timeouts = extract_profile_timeout_context(
+                raw_profile_doc,
+                default_state_root=args.state_root,
+            )
+            profile = parse_profile(
+                raw_profile_doc,
+                task_timeout_overrides=TASK_TIMEOUT_COMPAT_TABLE,
+                task_defaults=task_defaults,
+                frozen_timeouts=frozen_timeouts,
+            )
             apply_profile_to_args(args, profile)
             args._handoff = _load_solver_handoff(args)
             args._explicit_max_concurrent_subagents |= "max_concurrent_subagents" in (raw_profile_doc.get("model_routing") or {})
-        except (OSError, ValueError) as exc:
-            if args.preflight_only:
-                args._profile_load_error = str(exc)
-                return parser, args
-            parser.error(str(exc))
-    try:
         if args.profile is not None and (args.disable_search or args.disable_egress):
             raise ValueError("with --profile, set network_research.l1_search.enabled or l2_egress.enabled to false in the profile")
         if args.disable_search and args.search_env_file is not None:
@@ -1105,41 +1092,26 @@ def parse_and_validate_args(argv=None):
             raise ValueError("--disable-egress conflicts with --egress-allow-public / --egress-policy")
         _validate_alt_worker_max_calls(args.alt_worker_max_calls)
         _validate_gpu_borrow_max_concurrent_jobs(args.gpu_borrow_max_concurrent_jobs)
-    except ValueError as exc:
+        if args.gpu_borrow_mode == "cpu_dynamic_borrow":
+            if args.mode != "live":
+                raise ValueError("dynamic_gpu_borrow_requires_live_mode: --gpu-borrow-mode cpu_dynamic_borrow requires --mode live")
+            if args.gpu or args.gpu_index is not None or args.gpu_indices or (args.gpus is not None and args.gpus > 0):
+                raise ValueError("--gpu-borrow-mode cpu_dynamic_borrow conflicts with --gpu / --gpus > 0 / --gpu-index / --gpu-indices")
+            args.gpu = False
+            args.gpus = 0
+            args.gpu_indices = None
+            args.gpu_index = None
+        else:
+            if args.gpu_borrow_max_concurrent_jobs > 1:
+                raise ValueError("--gpu-borrow-max-concurrent-jobs > 1 requires --gpu-borrow-mode cpu_dynamic_borrow")
+            if args.gpu_borrow_allow_idle_serving and args.mode != "live":
+                raise ValueError("dynamic_gpu_borrow_requires_live_mode: --gpu-borrow-allow-idle-serving requires --mode live")
+    except (OSError, ValueError) as exc:
         if args.preflight_only:
             args._profile_load_error = str(exc)
             return parser, args
         parser.error(str(exc))
-    if args.gpu_borrow_mode == "cpu_dynamic_borrow":
-        if args.mode != "live":
-            msg = "dynamic_gpu_borrow_requires_live_mode: --gpu-borrow-mode cpu_dynamic_borrow requires --mode live"
-            if args.preflight_only:
-                args._profile_load_error = msg
-                return parser, args
-            parser.error(msg)
-        if args.gpu or args.gpu_index is not None or args.gpu_indices or (args.gpus is not None and args.gpus > 0):
-            msg = "--gpu-borrow-mode cpu_dynamic_borrow conflicts with --gpu / --gpus > 0 / --gpu-index / --gpu-indices"
-            if args.preflight_only:
-                args._profile_load_error = msg
-                return parser, args
-            parser.error(msg)
-        args.gpu = False
-        args.gpus = 0
-        args.gpu_indices = None
-        args.gpu_index = None
-    else:
-        if args.gpu_borrow_max_concurrent_jobs > 1:
-            msg = "--gpu-borrow-max-concurrent-jobs > 1 requires --gpu-borrow-mode cpu_dynamic_borrow"
-            if args.preflight_only:
-                args._profile_load_error = msg
-                return parser, args
-            parser.error(msg)
-        if args.gpu_borrow_allow_idle_serving and args.mode != "live":
-            msg = "dynamic_gpu_borrow_requires_live_mode: --gpu-borrow-allow-idle-serving requires --mode live"
-            if args.preflight_only:
-                args._profile_load_error = msg
-                return parser, args
-            parser.error(msg)
+    if args.gpu_borrow_mode != "cpu_dynamic_borrow":
         if args.gpus is None:
             args.gpus = 1
         if args.gpu_indices is not None and not isinstance(args.gpu_indices, tuple):
@@ -1228,6 +1200,7 @@ def main():
         if args.preflight_only:
             if getattr(args, "_profile_load_error", None):
                 out = {
+                    **preflight_contract_metadata(),
                     "ok": False,
                     "errors": [args._profile_load_error],
                     "warnings": [],
@@ -1297,6 +1270,7 @@ def main():
             if use_snapshot and os.environ.get("GEN2_FROZEN_SNAPSHOT_ACTIVE") != "1":
                 if args.task == "kaggle" and args.mode == "live" and args.kaggle_contract is not None:
                     task = KaggleTask(**load_contract(private_file(args.kaggle_contract)))
+                    _validate_resume_model_consistency(args, task)
                     _validate_astra63(args, task)
                     _require_live_network(args, task)
                 run_dir_resolved = Path(args.run_dir).resolve()
@@ -1335,15 +1309,23 @@ def main():
     except (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         # Never print a provider body, account file, or subprocess command containing credentials.
         from integrations.gen2_ops.kaggle_bridge import PlatformRejected
-        from integrations.gen2_thin.eval_queue import DELIVERY_DIAGNOSTIC_PREFIX, parse_public_delivery_diagnostic
+        from integrations.gen2_thin.eval_queue import (
+            DELIVERY_DIAGNOSTIC_PREFIX,
+            SCORE_SCHEMA_ERROR_EXIT_CODE,
+            ScoreSchemaError,
+            parse_public_delivery_diagnostic,
+        )
 
-        is_delivery_job = bool(
-            locals().get("args") is not None
+        judge_stage = (
+            args.judge_job[2]
+            if locals().get("args") is not None
             and getattr(args, "judge_job", None)
             and len(args.judge_job) == 3
-            and args.judge_job[2] == "delivery"
+            else None
         )
-        if is_delivery_job:
+        if judge_stage == "score" and isinstance(error, ScoreSchemaError):
+            parser.exit(SCORE_SCHEMA_ERROR_EXIT_CODE, "Gen2 failed: score_schema_error\n")
+        if judge_stage == "delivery":
             if isinstance(error, PlatformRejected):
                 safe_diag = parse_public_delivery_diagnostic(getattr(error, "public_detail", None) or str(error))
                 parser.exit(1, f"{DELIVERY_DIAGNOSTIC_PREFIX}{safe_diag or 'delivery_rejected'}\nGen2 failed: {error}\n")

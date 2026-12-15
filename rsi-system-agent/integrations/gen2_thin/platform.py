@@ -12,8 +12,10 @@ import time
 from gen2_harness.contracts import local_path
 from integrations.gen2_ops._host import identifier, locked, read_object, write_object
 from integrations.gen2_ops.kaggle_account import KaggleProcess
+from integrations.gen2_ops.kaggle_bridge import is_unattempted_mid
 
 from ._errors import SubmitCircuitBreakerError
+from .service import _has_authorized_final_account
 
 REVOCATION_RE = re.compile(
     r"(?i)(submissions_disabled|account_suspended|submission_revoked|revoked|invalidated|"
@@ -206,15 +208,28 @@ def closeout_platform(
     from .runner import _candidate_artifact_sha256, select
 
     host.phase = "platform_followup"
-    explicit_main_ack = bool(getattr(submissions, "allow_main_account_explicit_ack", False))
+    explicit_main_ack = (
+        bool(getattr(submissions, "allow_main_account_explicit_ack", False))
+        and bool(getattr(bridge, "allow_main_account_explicit_ack", False))
+        if submissions is not None
+        else bool(getattr(bridge, "allow_main_account_explicit_ack", False))
+    )
+    locked_main = str(getattr(submissions, "locked_main_account", "zhitaoz") or "zhitaoz").strip().lower()
     raw_order = list(getattr(submissions, "account_order", None) or ())
     if not raw_order:
         raw_order = [bridge.policy.selected_account]
+
+    def _acct_role(acct: str) -> str | None:
+        raw_role = bridge.policy.accounts.get(acct)
+        if raw_role is None:
+            return None
+        return "main" if acct == locked_main else str(raw_role).strip().lower()
+
     # Never auto-fallback to main account (`zhitaoz`) unless explicitly present in account_order AND acknowledged.
     candidate_accounts = [
         acct for acct in dict.fromkeys(str(a).strip().lower() for a in raw_order if str(a).strip())
         if acct in bridge.policy.accounts
-        and (bridge.policy.accounts.get(acct) != "main" or explicit_main_ack)
+        and (_acct_role(acct) != "main" or explicit_main_ack)
     ]
     selected_account = candidate_accounts[0] if candidate_accounts else bridge.policy.selected_account
     account_role = bridge.policy.accounts.get(selected_account)
@@ -263,17 +278,20 @@ def closeout_platform(
     final_enqueue_result = None
     final_error = None
 
-    # Step 3: Authorized test-account FINAL closeout (strictly never auto-submits main accounts).
+    # Step 3: Authorized FINAL closeout (test accounts when allow_test_account_final; main accounts only with explicit ack).
     breaker = submissions.circuit_breaker() if submissions is not None and hasattr(submissions, "circuit_breaker") else {}
-    eligible_test_accounts = [
+    eligible_final_accounts = [
         acct for acct in candidate_accounts
-        if bridge.policy.accounts.get(acct) == "test"
+        if (
+            (allow_test_account_final and _acct_role(acct) == "test")
+            or (explicit_main_ack and _acct_role(acct) == "main")
+        )
     ]
     if _stopping():
         final_action = "skipped_owner_stop_requested"
     elif is_t0_fallback or not beats_t0:
         final_action = "skipped_t0_fallback"
-    elif not allow_test_account_final or not eligible_test_accounts:
+    elif not eligible_final_accounts:
         final_action = "skipped_approval_required"
     elif breaker.get("open") is True:
         final_action = "skipped_circuit_breaker_open"
@@ -286,16 +304,37 @@ def closeout_platform(
             final_action = "skipped_winner_row_missing"
         else:
             winner_sha = _candidate_artifact_sha256(host, winner_row)
-            # Resolve effective test account dynamically: prefer existing same-content attempt, else first ready test account.
+            # Resolve effective final account dynamically: prefer existing active/submitted same-content attempt;
+            # never re-upload an artifact that already failed after obtaining a platform ref;
+            # retire any unattempted mid item before enqueuing final; else pick first ready eligible account.
             existing = None
+            existing_failed = None
+            staged_accounts = []
             effective_final_account = None
             if winner_sha:
-                for acct in eligible_test_accounts:
+                for acct in eligible_final_accounts:
                     hit = bridge.find_same_account_attempt(acct, winner_sha)
+                    if hit is not None and is_unattempted_mid(hit):
+                        if hit.get("type") == "type_c":
+                            # Enqueue upgrades this same item only after seal and quota checks.
+                            staged_accounts.append(acct)
+                            continue
+                        if hasattr(bridge, "retire_unattempted_mid"):
+                            bridge.retire_unattempted_mid(hit["id"])
+                        hit = bridge.find_same_account_attempt(acct, winner_sha)
+                        if hit is not None and is_unattempted_mid(hit):
+                            hit = None
                     if hit is not None:
                         existing = hit
                         effective_final_account = acct
                         break
+                if existing is None and hasattr(bridge, "find_failed_attempt_with_ref"):
+                    for acct in eligible_final_accounts:
+                        failed_hit = bridge.find_failed_attempt_with_ref(acct, winner_sha)
+                        if failed_hit is not None:
+                            existing_failed = failed_hit
+                            effective_final_account = acct
+                            break
             if existing is not None and effective_final_account is not None:
                 selected_account = effective_final_account
                 account_role = bridge.policy.accounts.get(selected_account)
@@ -310,9 +349,26 @@ def closeout_platform(
                     "ref": existing.get("ref"),
                     "reused_existing": True,
                 }
+            elif existing_failed is not None and effective_final_account is not None:
+                selected_account = effective_final_account
+                account_role = bridge.policy.accounts.get(selected_account)
+                final_action = "skipped_existing_failed_submission"
+                final_error = str(existing_failed.get("failure") or "existing_submission_failed")
+                final_enqueue_result = {
+                    "status": "skipped_existing_failed_submission",
+                    "id": existing_failed["id"],
+                    "reused_from_id": existing_failed["id"],
+                    "candidate_id": existing_failed["candidate_id"],
+                    "artifact_sha": existing_failed["artifact_sha"],
+                    "existing_action": existing_failed["action"],
+                    "phase": existing_failed["phase"],
+                    "ref": existing_failed.get("ref"),
+                    "failure": existing_failed.get("failure"),
+                    "reused_existing": False,
+                }
             else:
                 skipped_final_accounts: list[dict] = []
-                for acct in eligible_test_accounts:
+                for acct in dict.fromkeys(staged_accounts + eligible_final_accounts):
                     if hasattr(bridge, "quota_status"):
                         try:
                             q = bridge.quota_status(acct)
@@ -397,6 +453,7 @@ def closeout_platform(
         "account": selected_account,
         "account_role": account_role,
         "allow_test_account_final": bool(allow_test_account_final),
+        "allow_main_account_explicit_ack": bool(explicit_main_ack),
         "winner_id": seal["refs"][0] if seal.get("refs") else None,
         "is_t0_fallback": bool(seal.get("is_t0_fallback")),
         "beats_t0": bool(seal.get("beats_t0")),
@@ -618,12 +675,16 @@ class Submissions:
                     "account_outside_policy",
                     "kaggle_account_not_allowed",
                 )
+                effective_main_ack = bool(
+                    self.allow_main_account_explicit_ack
+                    and getattr(self.bridge, "allow_main_account_explicit_ack", False)
+                )
                 for acct in self.account_order:
                     is_main_acct = (
                         acct == self.locked_main_account
                         or str(policy_accounts.get(acct) or "").lower() == "main"
                     )
-                    if is_main_acct and not self.allow_main_account_explicit_ack:
+                    if is_main_acct and not effective_main_ack:
                         skipped_accounts.append({"account": acct, "reason": "main_account_requires_explicit_ack"})
                         continue
                     if hasattr(self.bridge, "quota_status"):
@@ -695,8 +756,39 @@ class Submissions:
                         "account_fallback_attempts": skipped_accounts,
                     })
             else:
+                acct = self.account_order[0] if self.account_order else (
+                    str(getattr(getattr(self.bridge, "policy", None), "selected_account", "") or "").strip().lower() or None
+                )
+                policy_accounts = getattr(getattr(self.bridge, "policy", None), "accounts", {}) or {}
+                is_main_acct = bool(
+                    acct
+                    and (
+                        acct == self.locked_main_account
+                        or str(policy_accounts.get(acct) or "").lower() == "main"
+                    )
+                )
+                effective_main_ack = bool(
+                    self.allow_main_account_explicit_ack
+                    and getattr(self.bridge, "allow_main_account_explicit_ack", False)
+                )
+                if is_main_acct and not effective_main_ack:
+                    write_object(path, {
+                        **job,
+                        "phase": "failed",
+                        "failure": "main_account_requires_explicit_ack",
+                        "account": acct,
+                    })
+                    continue
                 try:
-                    result = self.bridge.enqueue(row["id"], job["action"], row["identity"], row["test_pred"])
+                    if acct:
+                        try:
+                            result = self.bridge.enqueue(
+                                row["id"], job["action"], row["identity"], row["test_pred"], account=acct
+                            )
+                        except TypeError:
+                            result = self.bridge.enqueue(row["id"], job["action"], row["identity"], row["test_pred"])
+                    else:
+                        result = self.bridge.enqueue(row["id"], job["action"], row["identity"], row["test_pred"])
                 except (ValueError, PermissionError, RuntimeError) as exc:
                     tripped = self.inspect_platform_response(exc, submission_id=job["id"])
                     failure = "submit_circuit_breaker_open" if tripped else "candidate_not_eligible"
@@ -704,7 +796,6 @@ class Submissions:
                     if tripped:
                         breaker = tripped
                 else:
-                    acct = self.account_order[0] if self.account_order else None
                     payload = {**job, "phase": "forwarded", "platform_job_id": result["id"]}
                     if acct:
                         payload["account"] = acct
@@ -913,10 +1004,24 @@ class Submissions:
             if "mid_allowed" in pol
             else bool(self.bridge is not None or self.fixture)
         )
+        bridge_policy = getattr(self.bridge, "policy", None) if self.bridge is not None else None
         final_allowed = (
             bool(pol["final_allowed"])
             if "final_allowed" in pol
-            else bool(self.bridge is not None and getattr(self.bridge, "allow_test_account_final", False))
+            else bool(
+                self.bridge is not None
+                and _has_authorized_final_account(
+                    self.account_order,
+                    getattr(bridge_policy, "accounts", None),
+                    selected_account=getattr(bridge_policy, "selected_account", None),
+                    allow_test_account_final=bool(getattr(self.bridge, "allow_test_account_final", False)),
+                    allow_main_account_explicit_ack=bool(
+                        self.allow_main_account_explicit_ack
+                        and getattr(self.bridge, "allow_main_account_explicit_ack", False)
+                    ),
+                    locked_main_account=self.locked_main_account,
+                )
+            )
         )
         if pol.get("reserve_final") is not None:
             reserve_final = int(pol["reserve_final"])

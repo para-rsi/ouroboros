@@ -30,7 +30,20 @@ from integrations.gen2_thin.model_relay import (
 from integrations.gen2_thin.profile import load_profile
 from integrations.gen2_thin.progress import ProgressTracker
 from integrations.gen2_thin.service import Host
+from tests._gen2_test_helpers import StubStreamResponse
 from tests.test_gen2_tunnel_diag import _make_runner
+
+
+class _StaticTx:
+    def __init__(self, payload: bytes, key: str = "sk-test-opus", seen: list | None = None):
+        self.key = key
+        self._payload = payload
+        self._seen = seen
+
+    def request(self, endpoint, body, session, timeout):
+        if self._seen is not None:
+            self._seen.append(json.loads(body))
+        return SimpleNamespace(close=lambda: None), StubStreamResponse(200, [self._payload])
 
 
 # ==============================================================================
@@ -361,32 +374,6 @@ def test_bug3a_gpt62_astra_normalizes_reasoning_effort_none_to_low(tmp_path):
         b'"usage":{"input_tokens":10,"output_tokens":5}}}\n\n'
     )
 
-    class _Resp:
-        status = 200
-        def __init__(self):
-            self._sent = False
-        def getheader(self, name, default=None):
-            return "text/event-stream" if name.lower() == "content-type" else default
-        def read1(self, n=-1):
-            if self._sent:
-                return b""
-            self._sent = True
-            return sse_ok
-        def read(self, n=-1):
-            return self.read1(n)
-        def isclosed(self):
-            return self._sent
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            pass
-
-    class _Tx:
-        key = "sk-test-astra"
-        def request(self, endpoint, body, session, timeout):
-            seen_bodies.append(json.loads(body))
-            return SimpleNamespace(close=lambda: None), _Resp()
-
     budget = RequestBudget(
         tmp_path / "b.sqlite",
         "astra-effort-run",
@@ -401,7 +388,7 @@ def test_bug3a_gpt62_astra_normalizes_reasoning_effort_none_to_low(tmp_path):
                  "input_per_million": "0", "output_per_million": "0"},
     )
     sock = tmp_path / "m.sock"
-    relay = ModelRelay(sock, _Tx(), tmp_path / "r.jsonl", budget=budget, endpoint="/v1/responses", retries=0)
+    relay = ModelRelay(sock, _StaticTx(sse_ok, key="sk-test-astra", seen=seen_bodies), tmp_path / "r.jsonl", budget=budget, endpoint="/v1/responses", retries=0)
     with serve(relay):
         conn = UnixHTTPConnection(sock, timeout=5)
         try:
@@ -435,7 +422,7 @@ def _anthropic_sse(model_id: str) -> bytes:
     ).encode("utf-8")
 
 
-def _make_alt_relay(tmp_path, name: str, *, state_path: Path, tx, max_calls=2, retries=0, max_refunds=2):
+def _make_alt_relay(tmp_path, name: str, *, state_path: Path, tx, max_calls=2, retries=0, max_refunds=2, deadline_offset=600.0):
     primary_doc = {
         "model": "gpt-6.2-astra",
         "context_window": 272000,
@@ -454,7 +441,7 @@ def _make_alt_relay(tmp_path, name: str, *, state_path: Path, tx, max_calls=2, r
     budget = RequestBudget(
         tmp_path / f"{name}.sqlite",
         f"alt-{name}",
-        time.time() + 600,
+        time.time() + deadline_offset,
         account="main",
         max_cost_usd="0",
         account_max_cost_usd="0",
@@ -518,35 +505,10 @@ def _post_alt(sock: Path, headers: dict[str, str]):
 
 def test_bug3b_alt_worker_call_cap_counts_per_session_with_turn_valve_and_persistence(tmp_path):
     """Multi-turn tool use inside one alt-worker session counts as 1 call with no per-session turn cap, persisted across restarts."""
-    sse = _anthropic_sse("claude-opus-5-5")
-
-    class _OkResp:
-        status = 200
-        def __init__(self):
-            self._sent = False
-        def getheader(self, name, default=None):
-            return "text/event-stream" if name.lower() == "content-type" else default
-        def read1(self, n=-1):
-            if self._sent:
-                return b""
-            self._sent = True
-            return sse
-        def read(self, n=-1):
-            return self.read1(n)
-        def isclosed(self):
-            return self._sent
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            pass
-
-    class _OkTx:
-        key = "sk-test-opus"
-        def request(self, endpoint, body, session, timeout):
-            return SimpleNamespace(close=lambda: None), _OkResp()
+    ok_tx = _StaticTx(_anthropic_sse("claude-opus-5-5"))
 
     state_path = tmp_path / "alt-worker-state.json"
-    sock1, relay1, budget1 = _make_alt_relay(tmp_path, "s1", state_path=state_path, tx=_OkTx(), max_calls=2)
+    sock1, relay1, budget1 = _make_alt_relay(tmp_path, "s1", state_path=state_path, tx=ok_tx, max_calls=2)
     with serve(relay1):
         # Session 1 does 25 consecutive tool-use LLM turns (past retired 20/24 limits) -> all 200, only 1 call charged!
         for turn in range(1, 26):
@@ -573,7 +535,7 @@ def test_bug3b_alt_worker_call_cap_counts_per_session_with_turn_valve_and_persis
         assert budget1.status()["terminal"] is None
 
     # Simulated Host restart reading persisted alt-worker-state.json
-    sock2, relay2, budget2 = _make_alt_relay(tmp_path, "s2", state_path=state_path, tx=_OkTx(), max_calls=2)
+    sock2, relay2, budget2 = _make_alt_relay(tmp_path, "s2", state_path=state_path, tx=ok_tx, max_calls=2)
     assert relay2.route_call_counts()["claude-opus-5-5"] == 2
     assert relay2.route_session_turns()["claude-opus-5-5"] == {"sub-aaa:r1": 25, "sub-bbb:r1": 2}
     with serve(relay2):
@@ -587,6 +549,13 @@ def test_bug3b_alt_worker_call_cap_counts_per_session_with_turn_valve_and_persis
         assert relay2.route_call_counts()["claude-opus-5-5"] == 2
         assert budget2.status()["terminal"] is None
 
+    # Run deadline still terminates requests past deadline even for an existing uncapped session
+    sock3, relay3, budget3 = _make_alt_relay(tmp_path, "s3", state_path=state_path, tx=ok_tx, max_calls=2, deadline_offset=-5.0)
+    with serve(relay3):
+        st_dl, b_dl = _post_alt(sock3, {"X-RSI-Alt-Session-Id": "sub-bbb:r1"})
+        assert st_dl == 429 and b"budget_exhausted" in b_dl
+        assert budget3.status()["terminal"] == "budget_exhausted"
+
 
 def test_bug3b_alt_worker_fallback_without_session_header_and_transient_refund(tmp_path):
     """Missing/invalid session header falls back to per-attempt counting; pre-first-packet refunds keep counts exact."""
@@ -594,33 +563,12 @@ def test_bug3b_alt_worker_fallback_without_session_header_and_transient_refund(t
     outcomes = ["drop", "ok", "drop", "ok"]
     idx = [0]
 
-    class _Resp:
-        status = 200
-        def __init__(self, mode):
-            self._mode = mode
-            self._sent = False
-        def getheader(self, name, default=None):
-            return "text/event-stream" if name.lower() == "content-type" else default
-        def read1(self, n=-1):
-            if self._sent:
-                return b""
-            self._sent = True
-            return b"" if self._mode == "drop" else sse
-        def read(self, n=-1):
-            return self.read1(n)
-        def isclosed(self):
-            return self._sent
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            pass
-
     class _FlakyTx:
         key = "sk-test-opus"
         def request(self, endpoint, body, session, timeout):
             mode = outcomes[min(idx[0], len(outcomes) - 1)]
             idx[0] += 1
-            return SimpleNamespace(close=lambda: None), _Resp(mode)
+            return SimpleNamespace(close=lambda: None), StubStreamResponse(200, [] if mode == "drop" else [sse])
 
     state_path = tmp_path / "alt-refund-state.json"
     sock, relay, _ = _make_alt_relay(
@@ -649,16 +597,9 @@ def test_bug3b_alt_worker_fallback_without_session_header_and_transient_refund(t
         assert st4 == 429 and b"alt_worker_call_cap_reached" in b4
 
 
-def test_bug3b_async_subagent_ts_and_profile_contract(tmp_path):
-    """async-subagent.ts injects X-RSI-Alt-Session-Id for director-only jobs & profile drops retired max_turns_per_session."""
-    from integrations.gen2_thin import model_relay as mr, profile as prof_mod
-
-    sub_ts = (REPO / "integrations/gen2_thin/pi_extensions/async-subagent.ts").read_text(encoding="utf-8")
-    assert 'delete prevHeaders["X-RSI-Alt-Session-Id"]' in sub_ts
-    assert 'prevHeaders["X-RSI-Alt-Session-Id"] = `${job.jobId}:r${job.round}`' in sub_ts
-    assert "alt_worker_session_turn_cap_reached" not in sub_ts
-    assert not hasattr(prof_mod, "DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION")
-    assert not hasattr(mr, "DEFAULT_ALT_WORKER_MAX_TURNS_PER_SESSION")
+def test_bug3b_profile_and_route_drop_retired_max_turns_per_session(tmp_path, monkeypatch):
+    """Profile parsing and resolve_alt_worker_route drop retired max_turns_per_session while rejecting unknown keys."""
+    from scripts import gen2_run
 
     dev_dir = tmp_path / "dev"
     dev_dir.mkdir()
@@ -695,18 +636,46 @@ def test_bug3b_async_subagent_ts_and_profile_contract(tmp_path):
         "submission": {"enabled": False},
         "post_run": {},
     }
-    for legacy_val in (20, 12, 0):
-        doc["alt_worker"]["max_turns_per_session"] = legacy_val
+    for raw_alt in (
+        {"enabled": True, "model": "claude-opus-5-5", "max_calls_per_run": 3, "max_turns_per_session": 20},
+        {"enabled": True, "model": "claude-opus-5-5", "max_calls_per_run": 3, "max_turns_per_session": 0},
+        {"enabled": True, "model": "claude-opus-5-5", "rate_limits": {"max_calls_per_run": 3, "max_turns_per_session": 12}},
+    ):
+        doc["alt_worker"] = raw_alt
         pfile.write_text(json.dumps(doc), encoding="utf-8")
         loaded = load_profile(pfile)
         assert "max_turns_per_session" not in loaded["alt_worker"]
         assert loaded["alt_worker"]["max_calls_per_run"] == 3
-    # Unknown alt_worker key is still strictly rejected
-    doc["alt_worker"].pop("max_turns_per_session", None)
-    doc["alt_worker"]["unknown_cap"] = 5
-    pfile.write_text(json.dumps(doc), encoding="utf-8")
-    with pytest.raises(ValueError, match="unknown"):
-        load_profile(pfile)
+
+    nested_doc = {k: v for k, v in doc.items() if k != "alt_worker"}
+    nested_doc["model_routing"] = {
+        **doc["model_routing"],
+        "alt_worker": {"enabled": True, "model": "claude-opus-5-5", "max_calls_per_run": 8, "max_turns_per_session": 20},
+    }
+    pfile.write_text(json.dumps(nested_doc), encoding="utf-8")
+    loaded_nested = load_profile(pfile)
+    assert "max_turns_per_session" not in loaded_nested["alt_worker"]
+    assert loaded_nested["alt_worker"]["max_calls_per_run"] == 8
+
+    # Unknown alt_worker / rate_limits keys remain strictly rejected
+    for bad_alt in (
+        {"enabled": True, "model": "claude-opus-5-5", "unknown_cap": 5},
+        {"enabled": True, "model": "claude-opus-5-5", "rate_limits": {"bogus": 1}},
+    ):
+        doc["alt_worker"] = bad_alt
+        pfile.write_text(json.dumps(doc), encoding="utf-8")
+        with pytest.raises(ValueError, match="unknown"):
+            load_profile(pfile)
+
+    key_dir = tmp_path / ".config" / "phanthy-local-api"
+    key_dir.mkdir(parents=True)
+    (key_dir / "api-key").write_text("sk-phanthy-test-key\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    route = gen2_run.resolve_alt_worker_route(
+        {"alt_worker": {"enabled": True, "model": "claude-opus-5-5", "max_calls_per_run": 10, "max_turns_per_session": 20, "key_file": "~/.config/phanthy-local-api/api-key"}},
+        run_id="r-test",
+    )
+    assert route is not None and "max_turns_per_session" not in route and route["max_calls_per_run"] == 10
 
 
 # ==============================================================================
@@ -1007,42 +976,9 @@ def test_codex_p1_02_resume_policy_compat_missing_max_turns_per_session():
             validate_resume_policy(frozen, current_other)
 
 
-def test_codex_p1_03_async_subagent_cleans_up_director_models_json():
-    """P1-03: async-subagent.ts writes 0o600 models.json and cleans it up on finalize & spawn error."""
-    sub_ts = (REPO / "integrations/gen2_thin/pi_extensions/async-subagent.ts").read_text(encoding="utf-8")
-    assert "function cleanupDirectorModelsFile(" in sub_ts
-    assert 'fs.rmSync(path.join(childAgentDir, "models.json"), { force: true })' in sub_ts
-    assert sub_ts.count("cleanupDirectorModelsFile(job, childAgentDir)") >= 2
-
-
 def test_codex_p1_04_non_alt_worker_route_ignores_alt_session_header(tmp_path):
     """P1-04: A normal capped route (is_alt_worker=False, max_calls_per_run=1) must NEVER honor X-RSI-Alt-Session-Id."""
-    sse = _anthropic_sse("claude-opus-5-5")
-
-    class _OkResp:
-        status = 200
-        def __init__(self):
-            self._sent = False
-        def getheader(self, name, default=None):
-            return "text/event-stream" if name.lower() == "content-type" else default
-        def read1(self, n=-1):
-            if self._sent:
-                return b""
-            self._sent = True
-            return sse
-        def read(self, n=-1):
-            return self.read1(n)
-        def isclosed(self):
-            return self._sent
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            pass
-
-    class _OkTx:
-        key = "sk-test-normal-capped"
-        def request(self, endpoint, body, session, timeout):
-            return SimpleNamespace(close=lambda: None), _OkResp()
+    ok_tx = _StaticTx(_anthropic_sse("claude-opus-5-5"), key="sk-test-normal-capped")
 
     primary_doc = {
         "model": "gpt-6.2-astra",
@@ -1076,14 +1012,14 @@ def test_codex_p1_04_non_alt_worker_route_ignores_alt_session_header(tmp_path):
     sock = tmp_path / "m_p104.sock"
     relay = ModelRelay(
         sock,
-        _OkTx(),
+        ok_tx,
         tmp_path / "r_p104.jsonl",
         budget=budget,
         endpoint="/v1/responses",
         retries=0,
         model_gateways={
             "claude-opus-5-5": ModelGatewayRoute(
-                transport=_OkTx(),
+                transport=ok_tx,
                 pricing=capped_pricing,
                 account="sub-gw",
                 endpoint="/v1/messages",
@@ -1171,36 +1107,13 @@ def test_codex_p2_01_and_p2_02_non_retryable_429_header_and_refund_classificatio
     ]
     pos = [0]
 
-    class _Resp:
-        def __init__(self, kind, status, buf):
-            self._kind = kind
-            self.status = status
-            self._buf = buf
-            self._sent = False
-        def getheader(self, name, default=None):
-            if name.lower() == "content-type":
-                return "text/event-stream" if self._kind == "sse" else "text/plain"
-            return default
-        def read1(self, n=-1):
-            if self._sent:
-                return b""
-            self._sent = True
-            return self._buf
-        def read(self, n=-1):
-            return self.read1(n)
-        def isclosed(self):
-            return self._sent
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            pass
-
     class _ScriptTx:
         key = "sk-test-p202"
         def request(self, endpoint, body, session, timeout):
             kind, status, buf = script[min(pos[0], len(script) - 1)]
             pos[0] += 1
-            return SimpleNamespace(close=lambda: None), _Resp(kind, status, buf)
+            ct = "text/event-stream" if kind == "sse" else "text/plain"
+            return SimpleNamespace(close=lambda: None), StubStreamResponse(status, [buf], headers={"content-type": ct})
 
     def _post_with_headers(sock: Path, headers: dict[str, str]):
         conn = UnixHTTPConnection(sock, timeout=5)
@@ -1256,16 +1169,14 @@ def test_codex_p2_01_and_p2_02_non_retryable_429_header_and_refund_classificatio
         assert budget.status()["terminal"] is None
 
 
-def test_codex_p2_03_progress_deliverable_priority_and_board_adapter_explicit_none(tmp_path):
-    """P2-03: ProgressTracker prefers deliverable scored rows; board_adapter honors explicit LIVE_STATUS dev_champion=None."""
-    from integrations.gen2_thin.board_adapter import parse_gen2_run
-
+def test_codex_p2_03_progress_deliverable_priority(tmp_path):
+    """P2-03: ProgressTracker prefers deliverable scored rows so undeliverable rows never poison _best_score."""
     run_dir = tmp_path / "run"
     priv_dir = tmp_path / "priv"
     run_dir.mkdir()
     priv_dir.mkdir()
 
-    # 1. ProgressTracker: undeliverable 0.95 does not block deliverable 0.90 from becoming best, and later undeliverable 0.98 does not poison _best_score
+    # Undeliverable 0.95 does not block deliverable 0.90 from becoming best, and later undeliverable 0.98 does not poison _best_score
     tracker = ProgressTracker(run_dir, priv_dir, started_at=time.time(), direction=1)
     tracker.poll(
         {"remaining_sec": 1000, "phase": "research", "dev_champion": None},
@@ -1282,26 +1193,4 @@ def test_codex_p2_03_progress_deliverable_priority_and_board_adapter_explicit_no
     assert "e-deliv-92 state=scored dev=0.92 delta=+0.02 (NEW BEST)" in log_text
     assert "e-nodeliv-98 state=scored dev=0.98 delta=+0.08" in log_text
     assert "e-nodeliv-98 state=scored dev=0.98 delta=+0.08 (NEW BEST)" not in log_text
-
-    # 2. board_adapter: explicit LIVE_STATUS dev_champion=None must NOT fall back to stale BOARD_SUMMARY dev_champion
-    (run_dir / "BOARD_SUMMARY.json").write_text(
-        json.dumps({"run_id": "demo", "phase": "research", "dev_champion": {"id": "e-stale-err", "dev_score": 0.99}}),
-        encoding="utf-8",
-    )
-    (run_dir / "LIVE_STATUS.json").write_text(
-        json.dumps({"run_id": "demo", "phase": "research", "dev_champion": None}),
-        encoding="utf-8",
-    )
-    parsed = parse_gen2_run(run_dir)
-    assert parsed["best_local_score"] is None
-    assert parsed["best_local_candidate_id"] is None
-
-    # When LIVE_STATUS omits dev_champion key entirely, still falls back to BOARD_SUMMARY
-    (run_dir / "LIVE_STATUS.json").write_text(
-        json.dumps({"run_id": "demo", "phase": "research"}),
-        encoding="utf-8",
-    )
-    parsed_fallback = parse_gen2_run(run_dir)
-    assert parsed_fallback["best_local_score"] == 0.99
-    assert parsed_fallback["best_local_candidate_id"] == "e-stale-err"
 

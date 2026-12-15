@@ -1,8 +1,10 @@
 import { experimentLink } from "./experiments.js?v=20261213-336-337";
 import { renderArcGauge, renderSparkline } from "./charts.js?v=20261213-336-337";
 import {
+  aggregateCompetitionActivity,
   compColor,
   compMonogram,
+  computeOverviewRunningCount,
   computeStandingsStats,
   escapeHtml,
   fmtCompactScore,
@@ -13,15 +15,21 @@ import {
   fmtRelativeAgo,
   fmtScore,
   fmtScoreLatency,
+  formatBeatOsStat,
   formatMedalTooltip,
   formatScoreLatencyTooltip,
+  getCompetitionActivity,
+  getGen2LifecycleInfo,
   getRankPctInfo,
   hasMedalCutoffs,
   iconArchive,
   iconChevron,
+  isGen1ActiveOrCrashed,
+  isHarvestJobActive,
   isScoreAtLeast,
   isScoreStrictlyBetter,
   nextMedalTarget,
+  parseDeadlineRemainingSec,
   renderDeadlineBadge,
   renderMedalCountChips,
   renderMedalCutoffs,
@@ -37,8 +45,6 @@ import {
   renderGen2RunsSection,
   renderRsiResearchLineView,
 } from "./gen2_ui.js?v=20261213-336-337";
-
-const ACTIVE_SET = new Set(["running", "closeout", "crashed"]);
 
 function isBetterScore(a, b, mode) {
   if (typeof a !== "number" || !Number.isFinite(a)) return false;
@@ -705,101 +711,149 @@ function formatAwardRewardTooltip(s) {
   return parts.join(" · ");
 }
 
-function renderStandingsRows(list, summaries, openSummarySlugs, nowEpoch, focusSlugSet = null, showFocusBtn = false) {
+function buildStandingRowShared(s, { summaries, openSummarySlugs, nowEpoch, focusSlugSet, showFocusBtn, compAgg }) {
+  const inFocus = Boolean(focusSlugSet && focusSlugSet.has(s.competition));
+  const accent = compColor(s.competition);
+  const dir = s.direction || "max";
+  const hasMy = isFiniteNum(s.my_public);
+  const beatOs = hasMy && isScoreStrictlyBetter(s.my_public, s.open_source_best, dir);
+  const behindOs = hasMy && isScoreStrictlyBetter(s.open_source_best, s.my_public, dir);
+  const myCls = beatOs ? "is-win" : behindOs ? "is-chase" : "";
+  const liveMark = renderMyPublicBadge(s);
+  const act = getCompetitionActivity(s, compAgg);
+  const endedMark = s.ended && act.running === 0 ? `<span class="ended-micro">截榜</span>` : "";
+  const rankInfo = getRankPctInfo(s.rank, s.total_teams, typeof s.medal_tier === "string" ? s.medal_tier : undefined);
+  const rankDeltaHtml = renderRankDelta(s.rank_delta, s.rank_delta_date);
+  const pctBadgeHtml = renderRankPctBadge(s.rank, s.total_teams);
+  const dlPillHtml = renderDeadlineBadge(s.deadline, s.ended, nowEpoch);
+  const sl = s.score_latency || null;
+  const latShort = fmtScoreLatency(sl);
+  const latTip = formatScoreLatencyTooltip(sl);
+  const latSubTxt =
+    sl && latShort
+      ? typeof sl.avg_total_seconds === "number" && sl.avg_total_seconds - sl.avg_seconds >= 300
+        ? `全程 ${fmtScoreLatency(sl.avg_total_seconds)}`
+        : `n=${sl.sample_count || 1}`
+      : "";
+  const pctBarHtml = rankInfo
+    ? `<div class="sb-pct-bar"><span class="sb-pct-fill ${rankInfo.tier}" style="width:${rankInfo.barPct.toFixed(0)}%"></span></div>`
+    : "";
+  const osTag = s.open_source_source === "baseline" ? "基线" : "";
+  const medalTip = formatMedalTooltip(s);
+  const sumObj = summaries ? summaries[s.competition] : null;
+  const isOpen = Boolean(openSummarySlugs && openSummarySlugs.has(s.competition));
+  const hasRuns = act.total > 0;
+  const sumIndicator =
+    sumObj && sumObj.generating
+      ? `<span class="sb-sum-dot pulsing" title="方案总结生成中"></span>`
+      : `<span class="sb-chev ${isOpen ? "open" : ""}" aria-hidden="true">${iconChevron(isOpen ? "up" : "down")}</span>`;
+  const focusBtnHtml = showFocusBtn
+    ? `<button class="fc-star-btn ${inFocus ? "is-on" : ""}" type="button" data-toggle-focus="${escapeHtml(s.competition)}" title="${inFocus ? "点击移出当前 Focus" : "点击加入当前 Focus"}">${inFocus ? "★ 已聚焦" : "☆ 聚焦"}</button>`
+    : "";
+  const medalCellHtml = renderMedalCutoffs(s, { compact: true }) || `<span class="t-dim mono">—</span>`;
+  return {
+    accent,
+    hasMy,
+    beatOs,
+    behindOs,
+    myCls,
+    liveMark,
+    act,
+    endedMark,
+    rankInfo,
+    rankDeltaHtml,
+    pctBadgeHtml,
+    dlPillHtml,
+    latShort,
+    latTip,
+    latSubTxt,
+    pctBarHtml,
+    osTag,
+    medalTip,
+    sumObj,
+    isOpen,
+    hasRuns,
+    sumIndicator,
+    focusBtnHtml,
+    medalCellHtml,
+    rowTone: beatOs ? "ok" : behindOs ? "over" : "mid",
+    rowPct: rankInfo ? rankInfo.barPct.toFixed(1) : "0",
+  };
+}
+
+function renderStandingTailCells(s, sh) {
+  return `
+          <td class="sb-num-cell mono" title="${escapeHtml(openSourceTooltip(s))}">
+            <div class="sb-val t-sec">${escapeHtml(fmtCompactScore(s.open_source_best))}</div>
+            ${sh.osTag ? `<div class="sb-sub">${sh.osTag}</div>` : ""}
+          </td>
+          <td class="sb-medal-cell mono" title="${escapeHtml(sh.medalTip || "同步公榜 CSV 后自动显示金/银/铜线")}">
+            ${sh.medalCellHtml}
+          </td>
+          <td class="sb-num-cell mono">
+            <div class="sb-val">${escapeHtml(fmtCompactScore(s.lb_top1))}</div>
+            ${isFiniteNum(s.lb_top10) ? `<div class="sb-sub">T10 ${escapeHtml(fmtCompactScore(s.lb_top10))}</div>` : ""}
+          </td>
+          <td class="sb-num-cell mono" title="${escapeHtml(sh.latTip || "暂无本地提交计时样本")}">
+            <div class="sb-val t-sec">${escapeHtml(sh.latShort || "—")}</div>
+            ${sh.latSubTxt ? `<div class="sb-sub">${escapeHtml(sh.latSubTxt)}</div>` : ""}
+          </td>`;
+}
+
+function renderStandingsRows(list, summaries, openSummarySlugs, nowEpoch, focusSlugSet = null, showFocusBtn = false, compAgg = null) {
   return list
     .map((s) => {
-      const inFocus = Boolean(focusSlugSet && focusSlugSet.has(s.competition));
-      const accent = compColor(s.competition);
-      const dir = s.direction || "max";
-      const beatOs = isScoreStrictlyBetter(s.my_public, s.open_source_best, dir);
-      const behindOs = isScoreStrictlyBetter(s.open_source_best, s.my_public, dir);
-      const myCls = beatOs ? "is-win" : behindOs ? "is-chase" : "";
-      const liveMark = renderMyPublicBadge(s);
-      const endedMark = s.ended && s.active_count === 0 ? `<span class="ended-micro">截榜</span>` : "";
-      const rankInfo = getRankPctInfo(s.rank, s.total_teams);
+      const sh = buildStandingRowShared(s, { summaries, openSummarySlugs, nowEpoch, focusSlugSet, showFocusBtn, compAgg });
       const rankLine = s.rank && s.total_teams ? `#${s.rank}/${s.total_teams}` : s.has_numeric_lb === false ? "非数值榜" : s.direction === "min" ? "min" : "max";
-      const rankDeltaHtml = renderRankDelta(s.rank_delta, s.rank_delta_date);
-      const pctBadgeHtml = renderRankPctBadge(s.rank, s.total_teams);
       const sq = s.submission_quota || null;
       const quotaPillHtml =
         sq && !s.ended && isFiniteNum(sq.remaining_today) && isFiniteNum(sq.daily_limit)
           ? `<span class="sb-quota-pill ${sq.remaining_today === 0 ? "crit" : sq.remaining_today <= 1 ? "warn" : "ok"} mono" title="今日 UTC 剩余 ${sq.remaining_today}/${sq.daily_limit} 次${sq.pending_today ? ` (评测中 ${sq.pending_today})` : ""}${isFiniteNum(sq.total_remaining_until_deadline) ? ` · 截榜前余 ~${sq.total_remaining_until_deadline} 次` : ""}">余${sq.remaining_today}/${sq.daily_limit}</span>`
           : "";
-      const dlPillHtml = renderDeadlineBadge(s.deadline, s.ended, nowEpoch);
-      const sl = s.score_latency || null;
-      const latShort = fmtScoreLatency(sl);
-      const latTip = formatScoreLatencyTooltip(sl);
-      const latSubTxt =
-        sl && latShort
-          ? typeof sl.avg_total_seconds === "number" && sl.avg_total_seconds - sl.avg_seconds >= 300
-            ? `全程 ${fmtScoreLatency(sl.avg_total_seconds)}`
-            : `n=${sl.sample_count || 1}`
-          : "";
-      const pctBarHtml = rankInfo
-        ? `<div class="sb-pct-bar"><span class="sb-pct-fill ${rankInfo.tier}" style="width:${rankInfo.barPct.toFixed(0)}%"></span></div>`
-        : "";
-      const osTag = s.open_source_source === "baseline" ? "基线" : "";
-      const medalTip = formatMedalTooltip(s);
       const t10Tip = isFiniteNum(s.lb_top10) ? `Top 10: ${fmtScore(s.lb_top10)}` : "";
       const rewardCompact = fmtRewardCompact(s.reward, s.prize_usd);
       const awardBadgeHtml = renderAwardBadge(s.awards_points);
       const prizeTip = formatAwardRewardTooltip(s);
-      const sumObj = summaries ? summaries[s.competition] : null;
-      const isOpen = Boolean(openSummarySlugs && openSummarySlugs.has(s.competition));
       const rowTip = [
         s.title || s.competition,
         prizeTip,
-        isFiniteNum(s.my_public) && isFiniteNum(s.open_source_best)
-          ? `本人公榜 ${fmtScore(s.my_public)} · ${beatOs ? "领先" : behindOs ? "落后" : "持平"}${osTag || "开源"} ${fmtScore(s.open_source_best)}`
+        sh.hasMy && isFiniteNum(s.open_source_best)
+          ? `本人公榜 ${fmtScore(s.my_public)} · ${sh.beatOs ? "领先" : sh.behindOs ? "落后" : "持平"}${sh.osTag || "开源"} ${fmtScore(s.open_source_best)}`
           : "",
-        rankInfo ? `${rankLine} (${rankInfo.label})` : rankLine,
+        sh.rankInfo ? `${rankLine} (${sh.rankInfo.label})` : rankLine,
         sq && !s.ended && isFiniteNum(sq.remaining_today) && isFiniteNum(sq.daily_limit)
           ? `今日余 ${sq.remaining_today}/${sq.daily_limit} 次`
           : "",
-        latTip,
+        sh.latTip,
         openSourceTooltip(s),
-        medalTip || t10Tip,
+        sh.medalTip || t10Tip,
         s.deadline ? `截榜 ${s.deadline} UTC` : "",
         "点击展开方案与卡点总结",
       ]
         .filter(Boolean)
         .join(" | ");
-
-      const hasRuns = (s.total_runs || 0) > 0;
-      const sumIndicator =
-        sumObj && sumObj.generating
-          ? `<span class="sb-sum-dot pulsing" title="方案总结生成中"></span>`
-          : `<span class="sb-chev ${isOpen ? "open" : ""}" aria-hidden="true">${iconChevron(isOpen ? "up" : "down")}</span>`;
-
-      const detailRow = isOpen
-        ? `<tr class="sb-sum-row" data-sum-slug="${escapeHtml(s.competition)}"><td colspan="7">${renderSummaryBody(s.competition, sumObj, hasRuns, nowEpoch, false)}</td></tr>`
+      const detailRow = sh.isOpen
+        ? `<tr class="sb-sum-row" data-sum-slug="${escapeHtml(s.competition)}"><td colspan="7">${renderSummaryBody(s.competition, sh.sumObj, sh.hasRuns, nowEpoch, false)}</td></tr>`
         : "";
-
-      const focusBtnHtml = showFocusBtn
-        ? `<button class="fc-star-btn ${inFocus ? "is-on" : ""}" type="button" data-toggle-focus="${escapeHtml(s.competition)}" title="${inFocus ? "点击移出当前 Focus" : "点击加入当前 Focus"}">${inFocus ? "★ 已聚焦" : "☆ 聚焦"}</button>`
-        : "";
-      const medalCellHtml = renderMedalCutoffs(s, { compact: true }) || `<span class="t-dim mono">—</span>`;
-      const rowTone = beatOs ? "ok" : behindOs ? "over" : "mid";
-      const rowPct = rankInfo ? rankInfo.barPct.toFixed(1) : "0";
 
       return `
-        <tr class="sb-row clickable ${isOpen ? "is-open" : ""}" data-toggle-summary="${escapeHtml(s.competition)}" data-row-tone="${rowTone}" style="--row-pct:${rowPct}%" aria-expanded="${isOpen ? "true" : "false"}" title="${escapeHtml(rowTip)}">
+        <tr class="sb-row clickable ${sh.isOpen ? "is-open" : ""}" data-toggle-summary="${escapeHtml(s.competition)}" data-row-tone="${sh.rowTone}" style="--row-pct:${sh.rowPct}%" aria-expanded="${sh.isOpen ? "true" : "false"}" title="${escapeHtml(rowTip)}">
           <td class="sb-comp-cell">
             <div class="sb-comp-main">
-              <span class="comp-dot ${s.active_count > 0 ? "is-live" : ""}" style="background:${escapeHtml(accent)}" aria-hidden="true"></span>
+              <span class="comp-dot ${sh.act.running > 0 ? "is-live" : ""}" style="background:${escapeHtml(sh.accent)}" aria-hidden="true"></span>
               <span class="sb-comp-name">${escapeHtml(shortComp(s.competition))}</span>
-              ${s.active_count > 0 ? `<span class="sb-act mono">${s.active_count}跑</span>` : endedMark}
-              ${focusBtnHtml}
-              ${sumIndicator}
+              ${sh.act.running > 0 ? `<span class="sb-act mono">${sh.act.running}跑</span>` : sh.endedMark}
+              ${sh.focusBtnHtml}
+              ${sh.sumIndicator}
             </div>
             <div class="sb-rank-row mono">
               <span class="sb-sub">${escapeHtml(rankLine)}</span>
-              ${rankDeltaHtml}
-              ${pctBadgeHtml}
+              ${sh.rankDeltaHtml}
+              ${sh.pctBadgeHtml}
               ${quotaPillHtml}
-              ${dlPillHtml}
+              ${sh.dlPillHtml}
             </div>
-            ${pctBarHtml}
+            ${sh.pctBarHtml}
           </td>
           <td class="sb-prize-cell mono" title="${escapeHtml(prizeTip)}">
             <div class="sb-prize-stack">
@@ -808,23 +862,9 @@ function renderStandingsRows(list, summaries, openSummarySlugs, nowEpoch, focusS
             </div>
           </td>
           <td class="sb-num-cell mono">
-            <div class="sb-val ${myCls}">${escapeHtml(fmtCompactScore(s.my_public))}${liveMark}</div>
+            <div class="sb-val ${sh.myCls}">${escapeHtml(fmtCompactScore(s.my_public))}${sh.liveMark}</div>
           </td>
-          <td class="sb-num-cell mono" title="${escapeHtml(openSourceTooltip(s))}">
-            <div class="sb-val t-sec">${escapeHtml(fmtCompactScore(s.open_source_best))}</div>
-            ${osTag ? `<div class="sb-sub">${osTag}</div>` : ""}
-          </td>
-          <td class="sb-medal-cell mono" title="${escapeHtml(medalTip || "同步公榜 CSV 后自动显示金/银/铜线")}">
-            ${medalCellHtml}
-          </td>
-          <td class="sb-num-cell mono">
-            <div class="sb-val">${escapeHtml(fmtCompactScore(s.lb_top1))}</div>
-            ${isFiniteNum(s.lb_top10) ? `<div class="sb-sub">T10 ${escapeHtml(fmtCompactScore(s.lb_top10))}</div>` : ""}
-          </td>
-          <td class="sb-num-cell mono" title="${escapeHtml(latTip || "暂无本地提交计时样本")}">
-            <div class="sb-val t-sec">${escapeHtml(latShort || "—")}</div>
-            ${latSubTxt ? `<div class="sb-sub">${escapeHtml(latSubTxt)}</div>` : ""}
-          </td>
+          ${renderStandingTailCells(s, sh)}
         </tr>${detailRow}`;
     })
     .join("");
@@ -841,33 +881,26 @@ function fmtPrizeCompact(prizeUsd, rewardStr) {
   return rewardStr ? String(rewardStr) : "";
 }
 
-function renderCuratedMedalRows(list, summaries, openSummarySlugs, nowEpoch, focusSlugSet = null) {
+function renderCuratedMedalRows(list, summaries, openSummarySlugs, nowEpoch, focusSlugSet = null, compAgg = null) {
   return list
     .map((s) => {
-      const inFocus = Boolean(focusSlugSet && focusSlugSet.has(s.competition));
-      const focusStarBtn = focusSlugSet
-        ? `<button class="fc-star-btn ${inFocus ? "is-on" : ""}" type="button" data-toggle-focus="${escapeHtml(s.competition)}" title="${inFocus ? "点击移出当前 Focus" : "点击加入当前 Focus"}">${inFocus ? "★ 已聚焦" : "☆ 聚焦"}</button>`
-        : "";
-      const accent = compColor(s.competition);
-      const dir = s.direction || "max";
-      const hasMy = isFiniteNum(s.my_public);
-      const beatOs = hasMy && isScoreStrictlyBetter(s.my_public, s.open_source_best, dir);
-      const behindOs = hasMy && isScoreStrictlyBetter(s.open_source_best, s.my_public, dir);
-      const myCls = beatOs ? "is-win" : behindOs ? "is-chase" : "";
-      const liveMark = renderMyPublicBadge(s);
-      const endedMark = s.ended && s.active_count === 0 ? `<span class="ended-micro">截榜</span>` : "";
-      const rankInfo = getRankPctInfo(s.rank, s.total_teams);
+      const sh = buildStandingRowShared(s, {
+        summaries,
+        openSummarySlugs,
+        nowEpoch,
+        focusSlugSet,
+        showFocusBtn: Boolean(focusSlugSet),
+        compAgg,
+      });
       const teamsTxt = isFiniteNum(s.total_teams) ? `${Number(s.total_teams).toLocaleString()}队` : "";
       const rankLine =
         s.rank && s.total_teams
           ? `#${s.rank}/${s.total_teams}`
           : teamsTxt
-            ? `${teamsTxt} · ${hasMy ? "已提交" : "未参赛"}`
+            ? `${teamsTxt} · ${sh.hasMy ? "已提交" : "未参赛"}`
             : s.direction === "min"
               ? "min"
               : "max";
-      const rankDeltaHtml = renderRankDelta(s.rank_delta, s.rank_delta_date);
-      const pctBadgeHtml = renderRankPctBadge(s.rank, s.total_teams);
       const sq = s.submission_quota || null;
       const quotaPillHtml =
         sq && !s.ended && isFiniteNum(sq.remaining_today) && isFiniteNum(sq.daily_limit)
@@ -875,16 +908,6 @@ function renderCuratedMedalRows(list, summaries, openSummarySlugs, nowEpoch, foc
           : isFiniteNum(s.max_daily_submissions)
             ? `<span class="cur-pill mono" title="每日提交上限">日限${s.max_daily_submissions}/天</span>`
             : "";
-      const dlPillHtml = renderDeadlineBadge(s.deadline, s.ended, nowEpoch);
-      const sl = s.score_latency || null;
-      const latShort = fmtScoreLatency(sl);
-      const latTip = formatScoreLatencyTooltip(sl);
-      const latSubTxt =
-        sl && latShort
-          ? typeof sl.avg_total_seconds === "number" && sl.avg_total_seconds - sl.avg_seconds >= 300
-            ? `全程 ${fmtScoreLatency(sl.avg_total_seconds)}`
-            : `n=${sl.sample_count || 1}`
-          : "";
       const mergerShort = s.merger_deadline ? String(s.merger_deadline).slice(5, 10) : "";
       const mergerPillHtml = mergerShort
         ? `<span class="cur-pill ${s.closing_soon ? "is-urgent" : ""} mono" title="合队截止 ${escapeHtml(s.merger_deadline)} UTC">合队${escapeHtml(mergerShort)}</span>`
@@ -899,52 +922,37 @@ function renderCuratedMedalRows(list, summaries, openSummarySlugs, nowEpoch, foc
         ? `<span class="cur-badge ${statusCls} mono">${statusPrefix}${escapeHtml(s.status_badge)}</span>`
         : "";
       const runsBtn =
-        (s.total_runs || 0) > 0
-          ? `<button class="cur-runs-btn mono" type="button" data-open-comp="${escapeHtml(s.competition)}" title="点击查看本机 ${s.total_runs} 轮实验对比">本机${s.total_runs}轮${s.tree_path ? " · 有树" : ""} →</button>`
+        sh.act.total > 0
+          ? `<button class="cur-runs-btn mono" type="button" data-open-comp="${escapeHtml(s.competition)}" title="点击查看本机 ${sh.act.total} 轮实验对比">本机${sh.act.total}轮${s.tree_path ? " · 有树" : ""} →</button>`
           : "";
       const extLink = s.kaggle_url
         ? `<a class="cur-ext-link mono" href="${escapeHtml(s.kaggle_url)}" target="_blank" rel="noopener noreferrer" data-stop-prop="1" title="在 Kaggle 打开 ${escapeHtml(s.competition)}">Kaggle ↗</a>`
         : "";
-      const pctBarHtml = rankInfo
-        ? `<div class="sb-pct-bar"><span class="sb-pct-fill ${rankInfo.tier}" style="width:${rankInfo.barPct.toFixed(0)}%"></span></div>`
+      const detailRow = sh.isOpen
+        ? `<tr class="sb-sum-row" data-sum-slug="${escapeHtml(s.competition)}"><td colspan="6">${renderSummaryBody(s.competition, sh.sumObj, sh.hasRuns, nowEpoch, false)}</td></tr>`
         : "";
-      const osTag = s.open_source_source === "baseline" ? "基线" : "";
-      const medalTip = formatMedalTooltip(s);
-      const sumObj = summaries ? summaries[s.competition] : null;
-      const isOpen = Boolean(openSummarySlugs && openSummarySlugs.has(s.competition));
-      const hasRuns = (s.total_runs || 0) > 0;
-      const sumIndicator =
-        sumObj && sumObj.generating
-          ? `<span class="sb-sum-dot pulsing" title="方案总结生成中"></span>`
-          : `<span class="sb-chev ${isOpen ? "open" : ""}" aria-hidden="true">${iconChevron(isOpen ? "up" : "down")}</span>`;
-      const detailRow = isOpen
-        ? `<tr class="sb-sum-row" data-sum-slug="${escapeHtml(s.competition)}"><td colspan="6">${renderSummaryBody(s.competition, sumObj, hasRuns, nowEpoch, false)}</td></tr>`
-        : "";
-      const medalCellHtml = renderMedalCutoffs(s, { compact: true }) || `<span class="t-dim mono">—</span>`;
-      const rowTone = beatOs ? "ok" : behindOs ? "over" : "mid";
-      const rowPct = rankInfo ? rankInfo.barPct.toFixed(1) : "0";
-      const myCellHtml = hasMy
-        ? `<div class="sb-val ${myCls}">${escapeHtml(fmtCompactScore(s.my_public))}${liveMark}</div>`
+      const myCellHtml = sh.hasMy
+        ? `<div class="sb-val ${sh.myCls}">${escapeHtml(fmtCompactScore(s.my_public))}${sh.liveMark}</div>`
         : `<div class="cur-unentered mono">未参赛</div><div class="sb-sub">待侦察</div>`;
 
       return `
-        <tr class="sb-row clickable cur-row ${isOpen ? "is-open" : ""}" data-toggle-summary="${escapeHtml(s.competition)}" data-row-tone="${rowTone}" style="--row-pct:${rowPct}%" aria-expanded="${isOpen ? "true" : "false"}" title="${escapeHtml(`${s.title || s.competition} | 点击展开方案与卡点总结`)}">
+        <tr class="sb-row clickable cur-row ${sh.isOpen ? "is-open" : ""}" data-toggle-summary="${escapeHtml(s.competition)}" data-row-tone="${sh.rowTone}" style="--row-pct:${sh.rowPct}%" aria-expanded="${sh.isOpen ? "true" : "false"}" title="${escapeHtml(`${s.title || s.competition} | 点击展开方案与卡点总结`)}">
           <td class="sb-comp-cell">
             <div class="sb-comp-main">
-              <span class="comp-dot ${s.active_count > 0 ? "is-live" : ""}" style="background:${escapeHtml(accent)}" aria-hidden="true"></span>
+              <span class="comp-dot ${sh.act.running > 0 ? "is-live" : ""}" style="background:${escapeHtml(sh.accent)}" aria-hidden="true"></span>
               <span class="sb-comp-name" title="${escapeHtml(s.title || s.competition)}">${escapeHtml(shortComp(s.competition))}</span>
               ${statusPill}
-              ${focusStarBtn}
-              ${s.active_count > 0 ? `<span class="sb-act mono">${s.active_count}跑</span>` : endedMark}
+              ${sh.focusBtnHtml}
+              ${sh.act.running > 0 ? `<span class="sb-act mono">${sh.act.running}跑</span>` : sh.endedMark}
               ${extLink}
-              ${sumIndicator}
+              ${sh.sumIndicator}
             </div>
             <div class="sb-rank-row mono">
               <span class="sb-sub">${escapeHtml(rankLine)}</span>
-              ${rankDeltaHtml}
-              ${pctBadgeHtml}
+              ${sh.rankDeltaHtml}
+              ${sh.pctBadgeHtml}
               ${quotaPillHtml}
-              ${dlPillHtml}
+              ${sh.dlPillHtml}
               ${mergerPillHtml}
             </div>
             <div class="cur-meta-row">
@@ -954,26 +962,12 @@ function renderCuratedMedalRows(list, summaries, openSummarySlugs, nowEpoch, foc
               ${runsBtn}
             </div>
             ${s.curated_note ? `<div class="cur-note">${escapeHtml(s.curated_note)}</div>` : ""}
-            ${pctBarHtml}
+            ${sh.pctBarHtml}
           </td>
           <td class="sb-num-cell mono">
             ${myCellHtml}
           </td>
-          <td class="sb-num-cell mono" title="${escapeHtml(openSourceTooltip(s))}">
-            <div class="sb-val t-sec">${escapeHtml(fmtCompactScore(s.open_source_best))}</div>
-            ${osTag ? `<div class="sb-sub">${osTag}</div>` : ""}
-          </td>
-          <td class="sb-medal-cell mono" title="${escapeHtml(medalTip || "同步公榜 CSV 后自动显示金/银/铜线")}">
-            ${medalCellHtml}
-          </td>
-          <td class="sb-num-cell mono">
-            <div class="sb-val">${escapeHtml(fmtCompactScore(s.lb_top1))}</div>
-            ${isFiniteNum(s.lb_top10) ? `<div class="sb-sub">T10 ${escapeHtml(fmtCompactScore(s.lb_top10))}</div>` : ""}
-          </td>
-          <td class="sb-num-cell mono" title="${escapeHtml(latTip || "暂无本地提交计时样本")}">
-            <div class="sb-val t-sec">${escapeHtml(latShort || "—")}</div>
-            ${latSubTxt ? `<div class="sb-sub">${escapeHtml(latSubTxt)}</div>` : ""}
-          </td>
+          ${renderStandingTailCells(s, sh)}
         </tr>${detailRow}`;
     })
     .join("");
@@ -1049,7 +1043,7 @@ function renderCuratedSpecialSection(specialItems, summaries, openSummarySlugs, 
     </div>`;
 }
 
-function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, summaryStatus, uiState, nowEpoch, activeFocus = null) {
+function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, summaryStatus, uiState, nowEpoch, activeFocus = null, compAgg = null) {
   const cgList = Array.isArray(curatedGroups) ? curatedGroups : [];
   const focusSet = activeFocus ? activeFocus.slugSet : null;
   if ((!standings || !standings.length) && !cgList.length && (!activeFocus || activeFocus.isEmpty)) return "";
@@ -1158,7 +1152,7 @@ function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, s
                 <th class="num sb-lat-th">平均出分</th>
               </tr>
             </thead>
-            <tbody>${renderCuratedMedalRows(medalItems, summaries, uiState.openSummarySlugs, nowEpoch, focusSet)}</tbody>
+            <tbody>${renderCuratedMedalRows(medalItems, summaries, uiState.openSummarySlugs, nowEpoch, focusSet, compAgg)}</tbody>
           </table>
           ${renderCuratedSpecialSection(specialItems, summaries, uiState.openSummarySlugs, nowEpoch, focusSet)}
         </div>
@@ -1166,11 +1160,11 @@ function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, s
   } else if (!activeFocus || !activeFocus.egguoOnly) {
     if (boardList.length || cgList.length || activeFocus) {
     const boardStats = computeStandingsStats(boardList);
+    const beatOsStat = formatBeatOsStat(boardStats);
     const scoreTip =
       boardStats.avgScore100 !== null
         ? `百分制 = 100 - (rank / total × 100)，越高越好 · 均位前 ${boardStats.avgPct.toFixed(1)}% · 中位百分制 ${boardStats.medianScore100.toFixed(1)} 分（前 ${boardStats.medianPct.toFixed(1)}%）`
         : "暂无有效排名";
-    const beatOsPct = boardStats.osComparable > 0 ? Math.round((boardStats.beatOs / boardStats.osComparable) * 100) : 0;
 
     const boardSummaryStrip =
       boardStats.rankedCount > 0
@@ -1193,8 +1187,8 @@ function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, s
         </div>
         <div class="sb-kpi-cell">
           <span class="sb-kpi-lbl">领先开源</span>
-          <span class="sb-kpi-val mono is-ok">${boardStats.beatOs}<small>/${boardStats.osComparable || boardStats.total}</small></span>
-          <span class="sb-kpi-sub mono">胜率 ${beatOsPct}%</span>
+          <span class="sb-kpi-val mono is-ok">${beatOsStat.beatOs}<small>/${beatOsStat.osComparable}</small></span>
+          <span class="sb-kpi-sub mono">${beatOsStat.hasComparable ? `胜率 ${beatOsStat.pct}%` : "无可比开源基线"}${boardStats.top1 > 0 ? ` · 榜首 ${boardStats.top1}` : ""}</span>
         </div>
       </div>`
         : "";
@@ -1217,7 +1211,7 @@ function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, s
               <th class="num sb-lat-th">平均出分</th>
             </tr>
           </thead>
-          <tbody>${renderStandingsRows(boardList, summaries, uiState.openSummarySlugs, nowEpoch, focusSet, true)}</tbody>
+          <tbody>${renderStandingsRows(boardList, summaries, uiState.openSummarySlugs, nowEpoch, focusSet, true, compAgg)}</tbody>
         </table>`
       : `
         <div class="bs-empty-focus">
@@ -1348,7 +1342,7 @@ function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, s
               <th class="num sb-lat-th">平均出分</th>
             </tr>
           </thead>
-          <tbody>${renderStandingsRows(filteredScored, summaries, uiState.openSummarySlugs, nowEpoch, focusSet, true)}</tbody>
+          <tbody>${renderStandingsRows(filteredScored, summaries, uiState.openSummarySlugs, nowEpoch, focusSet, true, compAgg)}</tbody>
         </table>`
       : "";
 
@@ -1415,16 +1409,6 @@ function renderStandingsBoard(standings, curatedGroups, syncStatus, summaries, s
 
   return `${group1Html}${group2Html}`;
 }
-
-const HV_ACTIVE_PHASES = new Set([
-  "queued",
-  "dataset_push",
-  "dataset_wait",
-  "kernel_push",
-  "kernel_wait",
-  "submit_pending",
-  "score_wait",
-]);
 
 function hvPhaseInfo(job) {
   const ph = String((job && job.phase) || "");
@@ -1552,10 +1536,10 @@ function renderHarvestSection(harvestQueue, harvestJobs, submitEnabled, uiState,
   const outsideConfirmed = focusSet ? allConfirmed.filter((h) => !focusSet.has(h.competition)) : [];
   const outsidePending = focusSet ? allPending.filter((p) => !focusSet.has(p.competition)) : [];
   const jobs = Array.isArray(harvestJobs) ? harvestJobs : [];
-  const activeJobs = jobs.filter((j) => HV_ACTIVE_PHASES.has(j.phase));
+  const activeJobs = jobs.filter((j) => isHarvestJobActive(j));
   const recentCutoff = (nowEpoch || Date.now() / 1000) - 24 * 3600;
   const recentJobs = jobs.filter(
-    (j) => HV_ACTIVE_PHASES.has(j.phase) || Number(j.updated_epoch || j.created_epoch || 0) >= recentCutoff
+    (j) => isHarvestJobActive(j) || Number(j.updated_epoch || j.created_epoch || 0) >= recentCutoff
   );
   if (
     !confirmed.length &&
@@ -1573,7 +1557,7 @@ function renderHarvestSection(harvestQueue, harvestJobs, submitEnabled, uiState,
     if (
       tier === "pending_verify" &&
       (item.calibration_only || item.main_promotion_eligible === false) &&
-      !(job && (HV_ACTIVE_PHASES.has(job.phase) || job.phase === "scored"))
+      !(job && (isHarvestJobActive(job) || job.phase === "scored"))
     ) {
       const tip = "该候选仅验证过本地分数，尚未确认公榜增益";
       if (job) {
@@ -1586,7 +1570,7 @@ function renderHarvestSection(harvestQueue, harvestJobs, submitEnabled, uiState,
     if (job) {
       matchedJobIds.add(job.job_id);
       const pInfo = hvPhaseInfo(job);
-      if (HV_ACTIVE_PHASES.has(job.phase)) {
+      if (isHarvestJobActive(job)) {
         return `<span class="hv-job-pill ${pInfo.cls} mono" title="${escapeHtml(job.last_transient_error || "")}"><i class="live-mini-dot"></i>${escapeHtml(pInfo.text)}</span>`;
       }
       if (job.phase === "scored") {
@@ -1697,7 +1681,7 @@ function renderHarvestSection(harvestQueue, harvestJobs, submitEnabled, uiState,
     const byKey = new Map();
     const rankOf = (j) => {
       const ph = String((j && j.phase) || "");
-      if (HV_ACTIVE_PHASES.has(ph)) return 3;
+      if (isHarvestJobActive(j)) return 3;
       if (ph === "scored") return 2;
       return 1;
     };
@@ -1725,10 +1709,10 @@ function renderHarvestSection(harvestQueue, harvestJobs, submitEnabled, uiState,
     .slice(0, 10);
   const nowSec = nowEpoch || Date.now() / 1000;
   const urgentRecent = extraJobs.filter(
-    (j) => HV_ACTIVE_PHASES.has(j.phase) || nowSec - Number(j.updated_epoch || j.created_epoch || 0) <= 600
+    (j) => isHarvestJobActive(j) || nowSec - Number(j.updated_epoch || j.created_epoch || 0) <= 600
   );
   const settledRecent = extraJobs.filter(
-    (j) => !HV_ACTIVE_PHASES.has(j.phase) && nowSec - Number(j.updated_epoch || j.created_epoch || 0) > 600
+    (j) => !isHarvestJobActive(j) && nowSec - Number(j.updated_epoch || j.created_epoch || 0) > 600
   );
   const renderRecentRow = (j) => {
     const pInfo = hvPhaseInfo(j);
@@ -1912,7 +1896,8 @@ function renderHeroDeck(
   curatedGroups,
   gpuWaiters,
   nowEpoch,
-  activeFocus = null
+  activeFocus = null,
+  gen2Runs = null
 ) {
   const totalGpus = gpuMachines.reduce((acc, m) => acc + (m.gpu_total || 0), 0);
   const busyGpus = gpuMachines.reduce((acc, m) => acc + (m.gpu_busy || 0), 0);
@@ -1921,9 +1906,10 @@ function renderHeroDeck(
 
   const boardList = activeFocus ? activeFocus.standings : (standings || []).filter((s) => s.group === "board");
   const boardStats = computeStandingsStats(boardList);
-  const beatOsCount = boardStats.beatOs;
+  const beatOsStat = formatBeatOsStat(boardStats);
+  const beatOsCount = beatOsStat.beatOs;
   const top20Count = boardStats.top20;
-  const activeCount = (summary.active_count ?? activeRuns.length) + (summary.gen2_active_count || 0);
+  const activeCount = computeOverviewRunningCount(summary, activeRuns, gen2Runs);
   const focusPrefix = activeFocus && activeFocus.isCustomOrFiltered ? `Focus · ${escapeHtml(activeFocus.shortLabel)}` : "主榜";
 
   const liveCrit = summary.live_critical_count ?? 0;
@@ -1937,9 +1923,11 @@ function renderHeroDeck(
 
   const headlineHtml =
     boardList.length > 0
-      ? `${focusPrefix} <em class="hl-hot">${beatOsCount}</em>/${boardList.length} 领先开源 · ${
-          activeCount > 0 ? `<em class="hl-hot">${activeCount}</em> 路在跑` : "集群待命"
-        }`
+      ? `${focusPrefix} ${
+          beatOsStat.hasComparable
+            ? `<em class="hl-hot">${beatOsCount}</em>/${beatOsStat.osComparable} 领先开源`
+            : `开源无可比 (0/0)`
+        } · ${activeCount > 0 ? `<em class="hl-hot">${activeCount}</em> 路在跑` : "集群待命"}`
       : `当前 Focus 为空 · <button class="hero-curated-btn mono" type="button" data-focus-preset="board">一键恢复主榜</button>`;
 
   const deckParts = [];
@@ -2003,7 +1991,7 @@ function renderHeroDeck(
       <div class="hero-top">
         <div class="hero-lead">
           <div class="hero-eyebrow mono">
-            <span class="live-dot ${activeRuns.length > 0 ? "pulsing" : ""}" style="width:6px;height:6px;"></span>
+            <span class="live-dot ${activeCount > 0 ? "pulsing" : ""}" style="width:6px;height:6px;"></span>
             <span>LIVE DISPATCH · OUROBOROS TELEMETRY</span>
             ${healthHtml}
             ${curatedQuickJump}
@@ -2032,12 +2020,8 @@ function renderHeroDeck(
 function bsFormatDaysLeft(deadline, ended, nowEpoch) {
   if (ended) return "已截榜";
   if (!deadline) return "长期";
-  const raw = String(deadline).trim();
-  const iso = raw.includes("T") ? raw : raw.replace(" ", "T");
-  const ms = Date.parse(iso.endsWith("Z") || /[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
-  if (!Number.isFinite(ms)) return raw.slice(5, 10);
-  const nowMs = typeof nowEpoch === "number" && Number.isFinite(nowEpoch) ? nowEpoch * 1000 : Date.now();
-  const remSec = (ms - nowMs) / 1000;
+  const remSec = parseDeadlineRemainingSec(deadline, nowEpoch);
+  if (remSec === null) return String(deadline).trim().slice(5, 10);
   if (remSec <= 0) return "已截榜";
   const days = remSec / 86400;
   if (days < 1) return `剩 ${Math.max(1, Math.round(remSec / 3600))}h`;
@@ -2047,13 +2031,8 @@ function bsFormatDaysLeft(deadline, ended, nowEpoch) {
 
 function bsDeadlineRemainingSec(deadline, ended, nowEpoch) {
   if (ended) return Infinity;
-  if (!deadline) return Number.MAX_SAFE_INTEGER / 2;
-  const raw = String(deadline).trim();
-  const iso = raw.includes("T") ? raw : raw.replace(" ", "T");
-  const ms = Date.parse(iso.endsWith("Z") || /[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
-  if (!Number.isFinite(ms)) return Number.MAX_SAFE_INTEGER / 2;
-  const nowMs = typeof nowEpoch === "number" && Number.isFinite(nowEpoch) ? nowEpoch * 1000 : Date.now();
-  const rem = (ms - nowMs) / 1000;
+  const rem = parseDeadlineRemainingSec(deadline, nowEpoch);
+  if (rem === null) return Number.MAX_SAFE_INTEGER / 2;
   return rem <= 0 ? Infinity : rem;
 }
 
@@ -2210,11 +2189,11 @@ function bsSortBoardList(list, sortKey, harvestByComp, nowEpoch) {
   return arr;
 }
 
-function bsRenderCellDrawer(s, harvestByComp, summaries, nowEpoch, inFocus, submitEnabled) {
+function bsRenderCellDrawer(s, harvestByComp, summaries, nowEpoch, inFocus, submitEnabled, compAgg = null) {
   const hv = harvestByComp.get(s.competition) || null;
   const dir = s.direction || "max";
   const beatOs = isScoreStrictlyBetter(s.my_public, s.open_source_best, dir);
-  const rankInfo = getRankPctInfo(s.rank, s.total_teams);
+  const rankInfo = getRankPctInfo(s.rank, s.total_teams, typeof s.medal_tier === "string" ? s.medal_tier : undefined);
   const rankStr = s.rank && s.total_teams ? `#${s.rank}/${s.total_teams}${rankInfo ? ` · ${rankInfo.label}` : ""}` : s.has_numeric_lb === false ? "非数值公榜" : "暂无排名";
   const sq = s.submission_quota || null;
   const quotaStr =
@@ -2239,14 +2218,15 @@ function bsRenderCellDrawer(s, harvestByComp, summaries, nowEpoch, inFocus, subm
   }
   const medalHtml = renderMedalCutoffs(s, { showRanks: true }) || `<span class="t-dim">—</span>`;
   const sumObj = summaries ? summaries[s.competition] : null;
-  const hasRuns = (s.total_runs || 0) > 0;
+  const act = getCompetitionActivity(s, compAgg);
+  const hasRuns = act.total > 0;
 
   const hvBtn =
     hv && submitEnabled && hv.artifact_path
       ? `<button class="bs-btn is-primary" type="button" data-hv-submit="1" data-hv-tier="confirmed" data-hv-comp="${escapeHtml(hv.competition)}" data-hv-run="${escapeHtml(hv.run_id || "")}" data-hv-cand="${escapeHtml(hv.candidate_id || "")}" data-hv-retry="0">一键提交 →</button>`
       : "";
   const compBtn = hasRuns
-    ? `<button class="bs-btn" type="button" data-open-comp="${escapeHtml(s.competition)}">实验对比 (${s.total_runs} 轮) →</button>`
+    ? `<button class="bs-btn" type="button" data-open-comp="${escapeHtml(s.competition)}">实验对比 (${act.total} 轮) →</button>`
     : "";
   const kaggleBtn = s.kaggle_url
     ? `<a class="bs-btn" href="${escapeHtml(s.kaggle_url)}" target="_blank" rel="noopener noreferrer">Kaggle ↗</a>`
@@ -2332,17 +2312,22 @@ function bsRenderHero(
   uiState,
   deliveryGuard = null,
   gpuLeases = null,
-  isLouie = false
+  isLouie = false,
+  gen2Runs = null,
+  compAgg = null
 ) {
   const focusList = activeFocus ? activeFocus.standings : [];
   const focusSet = activeFocus ? activeFocus.slugSet : new Set();
   const boardStats = computeStandingsStats(focusList);
+  const beatOsStat = formatBeatOsStat(boardStats);
   const confirmedHarvest = ((harvestQueue && harvestQueue.confirmed) || []).filter(
     (h) => isUnsubmittedCandidate(h) && focusSet.has(h.competition)
   );
-  const focusActiveRuns = activeRuns.filter((r) => focusSet.has(r.competition));
-  const gen2ActiveCount = summary.gen2_active_count || 0;
-  const activeCount = (summary.active_count ?? activeRuns.length) + gen2ActiveCount;
+  const focusRunningCount = focusList.reduce((acc, s) => acc + getCompetitionActivity(s, compAgg).running, 0);
+  const gen2ActiveCount = Array.isArray(gen2Runs)
+    ? gen2Runs.filter((r) => getGen2LifecycleInfo(r).isActive).length
+    : summary.gen2_active_count || 0;
+  const activeCount = computeOverviewRunningCount(summary, activeRuns, gen2Runs);
 
   const totalGpus = gpuMachines.reduce((acc, m) => acc + (m.gpu_total || 0), 0);
   const busyGpus = gpuMachines.reduce((acc, m) => acc + (m.gpu_busy || 0), 0);
@@ -2360,11 +2345,13 @@ function bsRenderHero(
     line2 = `自选赛题或 <span class="bs-accent bs-h1-act" data-focus-preset="board">一键恢复主榜</span>。`;
   } else {
     if (activeFocus.isDefaultBoard) {
-      line1 = `${boardStats.beatOs}/${focusList.length} 领先开源。`;
-    } else if (boardStats.osComparable > 0) {
-      line1 = `${escapeHtml(activeFocus.shortLabel)} ${focusList.length} 场 · ${boardStats.beatOs}/${boardStats.osComparable} 领先开源。`;
+      line1 = beatOsStat.hasComparable
+        ? `${beatOsStat.beatOs}/${beatOsStat.osComparable} 领先开源。`
+        : `主榜 ${focusList.length} 场 · 开源无可比 (0/0)。`;
+    } else if (beatOsStat.hasComparable) {
+      line1 = `${escapeHtml(activeFocus.shortLabel)} ${focusList.length} 场 · ${beatOsStat.beatOs}/${beatOsStat.osComparable} 领先开源。`;
     } else {
-      line1 = `${escapeHtml(activeFocus.shortLabel)} · ${focusList.length} 场聚焦中。`;
+      line1 = `${escapeHtml(activeFocus.shortLabel)} · ${focusList.length} 场聚焦中（开源无可比）。`;
     }
 
     if (confirmedHarvest.length > 0) {
@@ -2372,8 +2359,8 @@ function bsRenderHero(
       const sign = h.direction === "min" ? "-" : "+";
       const more = confirmedHarvest.length > 1 ? ` 等 ${confirmedHarvest.length} 项` : "";
       line2 = `<span class="bs-accent bs-h1-act" data-hv-submit="1" data-hv-tier="confirmed" data-hv-comp="${escapeHtml(h.competition)}" data-hv-run="${escapeHtml(h.run_id || "")}" data-hv-cand="${escapeHtml(h.candidate_id || "")}" data-hv-retry="0" title="点击确认提交本地新解">${escapeHtml(shortComp(h.competition))} ${sign}${escapeHtml(fmtCompactScore(h.gain))}</span>${more}，确定新解可交。`;
-    } else if (focusActiveRuns.length > 0) {
-      line2 = `<span class="bs-accent">${focusActiveRuns.length} 路实验在跑</span>，当前 Focus 推进中。`;
+    } else if (focusRunningCount > 0) {
+      line2 = `<span class="bs-accent">${focusRunningCount} 路实验在跑</span>，当前 Focus 推进中。`;
     } else if (gen2ActiveCount > 0) {
       line2 = `<span class="bs-accent">${gen2ActiveCount} 路 Ouroboros 在跑</span> · ${boardStats.gold} 金 ${boardStats.silver} 银 ${boardStats.bronze} 铜。`;
     } else if (boardStats.avgScore100 !== null) {
@@ -2607,7 +2594,8 @@ function bsRenderStandingsSection(
   uiState,
   nowEpoch,
   focusPool,
-  activeFocus
+  activeFocus,
+  compAgg = null
 ) {
   const cgList = Array.isArray(curatedGroups) ? curatedGroups : [];
   const focusList = activeFocus ? activeFocus.standings : (standings || []).filter((s) => s.group === "board");
@@ -2712,7 +2700,7 @@ function bsRenderStandingsSection(
                 <th class="num sb-lat-th">平均出分</th>
               </tr>
             </thead>
-            <tbody>${renderCuratedMedalRows(medalItems, summaries, uiState.openSummarySlugs, nowEpoch, focusSet)}</tbody>
+            <tbody>${renderCuratedMedalRows(medalItems, summaries, uiState.openSummarySlugs, nowEpoch, focusSet, compAgg)}</tbody>
           </table>
           ${renderCuratedSpecialSection(specialItems, summaries, uiState.openSummarySlugs, nowEpoch, focusSet)}
         </div>
@@ -2772,7 +2760,7 @@ function bsRenderStandingsSection(
                 <th class="num sb-lat-th">平均出分</th>
               </tr>
             </thead>
-            <tbody>${renderStandingsRows(sortedBoard, summaries, uiState.openSummarySlugs, nowEpoch, focusSet, true)}</tbody>
+            <tbody>${renderStandingsRows(sortedBoard, summaries, uiState.openSummarySlugs, nowEpoch, focusSet, true, compAgg)}</tbody>
           </table>
         </div>`;
     } else {
@@ -2798,9 +2786,10 @@ function bsRenderStandingsSection(
           poolItem && !poolItem.isBoard
             ? `<span class="bs-tag-dim">${escapeHtml(poolItem.isCurated ? "精选" : "egguo")}</span>`
             : "";
+        const act = getCompetitionActivity(s, compAgg);
         const microTag =
-          s.active_count > 0
-            ? `<span class="bs-tag-dim">${s.active_count}跑</span>`
+          act.running > 0
+            ? `<span class="bs-tag-dim">${act.running}跑</span>`
             : srcMicro;
         const latShort = fmtScoreLatency(s.score_latency);
         const latTip = formatScoreLatencyTooltip(s.score_latency);
@@ -2848,7 +2837,8 @@ function bsRenderStandingsSection(
                 summaries,
                 nowEpoch,
                 focusSet.has(item.competition),
-                submitEnabled
+                submitEnabled,
+                compAgg
               )
             );
           }
@@ -2880,7 +2870,7 @@ function bsRenderStandingsSection(
         ...activeFocus,
         standings: [],
         egguoOnly: true,
-      })
+      }, compAgg)
     : "";
 
   return `${mainBoardHtml}${egguoHtml}`;
@@ -2898,11 +2888,12 @@ export function renderOverview(container, data, uiState, handlers) {
   const benchmarkSync = data.benchmark_sync || null;
   const summaries = data.summaries || {};
   const summaryStatus = data.summary_status || null;
-  const activeRuns = runs.filter((r) => ACTIVE_SET.has(r.effective_status)).sort(stableActiveSort);
+  const activeRuns = runs.filter((r) => isGen1ActiveOrCrashed(r)).sort(stableActiveSort);
   const gpuMachines = data.gpu_machines || [];
   const gpuWaiters = data.gpu_waiters || [];
   const gpuLeases = data.gpu_leases || null;
   const gen2Runs = Array.isArray(data.gen2_runs) ? data.gen2_runs : [];
+  const compAgg = aggregateCompetitionActivity(data);
   const deliveryGuard = data.delivery_guard || null;
   const linesData = data.lines || {};
   const darvinData = linesData.darvin || null;
@@ -2917,11 +2908,11 @@ export function renderOverview(container, data, uiState, handlers) {
   const isArch = isBasement || isLouie || isLonelyPixel;
 
   const liveAlerts = alerts.filter(
-    (a) => ACTIVE_SET.has(a.effective_status) || a.code !== "RUN_FAILED"
+    (a) => isGen1ActiveOrCrashed(a) || a.code !== "RUN_FAILED"
   );
 
   const groups = groupActiveByComp(activeRuns);
-  const archivedPool = runs.filter((r) => !ACTIVE_SET.has(r.effective_status));
+  const archivedPool = runs.filter((r) => !isGen1ActiveOrCrashed(r));
   const competitions = Array.from(new Set(archivedPool.map((r) => r.competition).filter(Boolean))).sort();
   const statuses = Array.from(new Set(archivedPool.map((r) => r.effective_status).filter(Boolean))).sort();
   const historyTotal = Math.max(0, (summary.total_discovered ?? runs.length) - activeRuns.length);
@@ -3084,7 +3075,7 @@ export function renderOverview(container, data, uiState, handlers) {
   }
 
   let nextHtml = "";
-  const gen2ActiveCnt = gen2Runs.filter((r) => r.effective_status === "running").length;
+  const gen2ActiveCnt = gen2Runs.filter((r) => getGen2LifecycleInfo(r).isActive).length;
   const darvinBoards = (darvinData && darvinData.boards) || [];
   const darvinScoredCnt = darvinBoards.filter((b) => typeof b.best_score === "number" || (b.online_best && typeof b.online_best.score === "number")).length;
   const rsiCampaigns = (rsiResearchData && rsiResearchData.campaigns) || [];
@@ -3112,6 +3103,30 @@ export function renderOverview(container, data, uiState, handlers) {
         </div>`
       : "";
 
+  const gen2OverviewSectionHtml = renderGen2RunsSection(gen2Runs, nowEpoch, {
+    title: "Ouroboros / Pi 1.8.0 实跑直显",
+    maxItems: 6,
+    collapseFinished: true,
+    finishedOpen: Boolean(uiState.gen2FinishedOpen),
+    uiState,
+  });
+  const deliveryGuardCompactHtml = renderDeliveryGuardStrip(deliveryGuard, "compact");
+  const archivePlateHtml = `
+        <section class="plate archive-plate">
+          <button id="btn-toggle-history" class="archive-bar ${uiState.historyOpen ? "open" : ""}" type="button" aria-expanded="${uiState.historyOpen ? "true" : "false"}">
+            <span class="ab-left">
+              <span class="ab-ico">${iconArchive()}</span>
+              <span class="ab-title">历史实验归档</span>
+              <span class="ab-meta mono">${escapeHtml(historyTotal)} 次归档 · ${escapeHtml(competitions.length)} 赛题</span>
+            </span>
+            <span class="ab-right">
+              <span>${uiState.historyOpen ? "收起" : "展开检索"}</span>
+              ${iconChevron(uiState.historyOpen ? "up" : "down")}
+            </span>
+          </button>
+          ${archiveBodyHtml}
+        </section>`;
+
   if (isArch) {
     const totalGpus = gpuMachines.reduce((acc, m) => acc + (m.gpu_total || 0), 0);
     const activePane = uiState.bsOverviewPane === "gpu" ? "gpu" : "board";
@@ -3137,7 +3152,7 @@ export function renderOverview(container, data, uiState, handlers) {
     let paneBodyHtml = "";
 
     if (activePane === "gpu") {
-      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState, deliveryGuard, gpuLeases, isLouie || isLonelyPixel);
+      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState, deliveryGuard, gpuLeases, isLouie || isLonelyPixel, gen2Runs, compAgg);
       paneBodyHtml = bsRenderGpuPane(gpuMachines, gpuWaiters, gpuLeases, uiState, nowEpoch);
     } else if (activeLine === "darvin") {
       heroHtml = `
@@ -3167,17 +3182,11 @@ export function renderOverview(container, data, uiState, handlers) {
         </section>`;
       paneBodyHtml = renderRsiResearchLineView(rsiResearchData, gen2Runs, nowEpoch, uiState);
     } else {
-      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState, deliveryGuard, gpuLeases, isLouie || isLonelyPixel);
+      heroHtml = bsRenderHero(summary, activeRuns, groups, gpuMachines, activeFocus, data.harvest_queue, uiState, deliveryGuard, gpuLeases, isLouie || isLonelyPixel, gen2Runs, compAgg);
       paneBodyHtml = `
         ${threeLineStripHtml}
-        ${renderGen2RunsSection(gen2Runs, nowEpoch, {
-          title: "Ouroboros / Pi 1.8.0 实跑直显",
-          maxItems: 6,
-          collapseFinished: true,
-          finishedOpen: Boolean(uiState.gen2FinishedOpen),
-          uiState,
-        })}
-        ${renderDeliveryGuardStrip(deliveryGuard, "compact")}
+        ${gen2OverviewSectionHtml}
+        ${deliveryGuardCompactHtml}
         ${bsRenderHarvest(data.harvest_queue, data.harvest_jobs, Boolean(data.harvest_submit_enabled), uiState, nowEpoch, activeFocus)}
         ${bsRenderStandingsSection(
           standings,
@@ -3190,22 +3199,10 @@ export function renderOverview(container, data, uiState, handlers) {
           uiState,
           nowEpoch,
           focusPool,
-          activeFocus
+          activeFocus,
+          compAgg
         )}
-        <section class="plate archive-plate">
-          <button id="btn-toggle-history" class="archive-bar ${uiState.historyOpen ? "open" : ""}" type="button" aria-expanded="${uiState.historyOpen ? "true" : "false"}">
-            <span class="ab-left">
-              <span class="ab-ico">${iconArchive()}</span>
-              <span class="ab-title">历史实验归档</span>
-              <span class="ab-meta mono">${escapeHtml(historyTotal)} 次归档 · ${escapeHtml(competitions.length)} 赛题</span>
-            </span>
-            <span class="ab-right">
-              <span>${uiState.historyOpen ? "收起" : "展开检索"}</span>
-              ${iconChevron(uiState.historyOpen ? "up" : "down")}
-            </span>
-          </button>
-          ${archiveBodyHtml}
-        </section>`;
+        ${archivePlateHtml}`;
     }
 
     const pillHtml = `
@@ -3228,16 +3225,10 @@ export function renderOverview(container, data, uiState, handlers) {
       nextHtml = `${renderRsiResearchLineView(rsiResearchData, gen2Runs, nowEpoch, uiState)}`;
     } else {
       nextHtml = `
-        ${renderHeroDeck(summary, activeRuns, gpuMachines, standings, curatedGroups, gpuWaiters, nowEpoch, activeFocus)}
+        ${renderHeroDeck(summary, activeRuns, gpuMachines, standings, curatedGroups, gpuWaiters, nowEpoch, activeFocus, gen2Runs)}
         ${threeLineStripHtml}
-        ${renderGen2RunsSection(gen2Runs, nowEpoch, {
-          title: "Ouroboros / Pi 1.8.0 实跑直显",
-          maxItems: 6,
-          collapseFinished: true,
-          finishedOpen: Boolean(uiState.gen2FinishedOpen),
-          uiState,
-        })}
-        ${renderDeliveryGuardStrip(deliveryGuard, "compact")}
+        ${gen2OverviewSectionHtml}
+        ${deliveryGuardCompactHtml}
         ${alertHtml}
 
         <section class="sec-block">
@@ -3260,22 +3251,9 @@ export function renderOverview(container, data, uiState, handlers) {
         </section>
 
         ${renderHarvestSection(data.harvest_queue, data.harvest_jobs, Boolean(data.harvest_submit_enabled), uiState, nowEpoch, activeFocus)}
-        ${renderStandingsBoard(standings, curatedGroups, benchmarkSync, summaries, summaryStatus, uiState, nowEpoch, activeFocus)}
+        ${renderStandingsBoard(standings, curatedGroups, benchmarkSync, summaries, summaryStatus, uiState, nowEpoch, activeFocus, compAgg)}
 
-        <section class="plate archive-plate">
-          <button id="btn-toggle-history" class="archive-bar ${uiState.historyOpen ? "open" : ""}" type="button" aria-expanded="${uiState.historyOpen ? "true" : "false"}">
-            <span class="ab-left">
-              <span class="ab-ico">${iconArchive()}</span>
-              <span class="ab-title">历史实验归档</span>
-              <span class="ab-meta mono">${escapeHtml(historyTotal)} 次归档 · ${escapeHtml(competitions.length)} 赛题</span>
-            </span>
-            <span class="ab-right">
-              <span>${uiState.historyOpen ? "收起" : "展开检索"}</span>
-              ${iconChevron(uiState.historyOpen ? "up" : "down")}
-            </span>
-          </button>
-          ${archiveBodyHtml}
-        </section>
+        ${archivePlateHtml}
         ${renderHarvestModal(uiState.harvestModal, standings)}`;
     }
   }

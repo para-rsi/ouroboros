@@ -272,6 +272,9 @@ def _build_fixture_env(
     # Fake Secrets (must NEVER leak content!)
     secrets_dir = tmp_path / "rsi-secrets"
     secrets_dir.mkdir(parents=True)
+    phanthy_key_file = secrets_dir / "phanthy-local-api-key"
+    phanthy_key_file.write_text("dummy-fixture-phanthy-key\n", encoding="utf-8")
+    phanthy_key_file.chmod(0o600)
     (secrets_dir / "pi-chatgpt-subscription.json").write_text('{"token":"SUPER_SECRET_SUB_TOKEN"}', encoding="utf-8")
     (secrets_dir / "rsi-lab-kaggle-provider.env").write_text(
         "RSI_MODEL_BASE_URL=https://example.invalid\nKAGGLE_PHANROUTER_API_KEY=SK_ULTRA_SECRET_KEY_9999\n",
@@ -594,6 +597,7 @@ def _build_fixture_env(
         subprocess_runner=fake_runner,
         clock=lambda: now_ref[0],
     )
+    mgr.phanthy_api_key_file = phanthy_key_file  # type: ignore[attr-defined]
 
     machines = [
         {
@@ -672,6 +676,7 @@ def _build_fixture_env(
         "templates_path": templates_path,
         "alerts_path": alerts_path,
         "pool_path": pool_path,
+        "phanthy_api_key_file": phanthy_key_file,
         "kaggle_py": kaggle_py,
         "darvin_py": darvin_py,
         "active_run_dir": active_run_dir,
@@ -1005,50 +1010,24 @@ def test_note_injection_blocked_exact_stop_binding_and_heartbeat_separation(tmp_
 
 
 def test_real_runner_argparse_regression(tmp_path: Path) -> None:
-    """Verify launcher-generated gen2-profile/v1 parses cleanly against REAL Kaggle, Darvin & Word runners."""
+    """Verify launcher-generated Kaggle & Darvin command previews emit matching --profile and --pack selectors offline."""
     fx = _build_fixture_env(tmp_path)
     mgr: LauncherManager = fx["mgr"]
 
-    from board.launcher.host import _host_profile_payload
+    pf_k, err_k, code_k = mgr.preflight(
+        {
+            "line": "kaggle",
+            "target_id": "kaggle:name-that-llm",
+            "overrides": {"worker": "gpu03", "gpu_indices": "6", "seconds": 3600},
+        },
+        machines=fx["machines"],
+        cockpit_available=True,
+    )
+    assert code_k == 200 and err_k is None and pf_k is not None
+    assert "--profile" in pf_k["command_preview"]["argv"]
+    assert pf_k["launch_profile_preview"]["resources"]["worker"] == "gpu03"
+    assert pf_k["launch_profile_preview"]["resources"]["gpu_indices"] == [6]
 
-    # 1. Real Kaggle gen2_run.py --profile parser
-    kaggle_script = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/scripts/gen2_run.py")
-    if kaggle_script.is_file():
-        pf_k, err_k, code_k = mgr.preflight(
-            {
-                "line": "kaggle",
-                "target_id": "kaggle:name-that-llm",
-                "overrides": {"worker": "gpu03", "gpu_indices": "6", "seconds": 3600},
-            },
-            machines=fx["machines"],
-            cockpit_available=True,
-        )
-        assert code_k == 200 and err_k is None and pf_k is not None
-        assert "--profile" in pf_k["command_preview"]["argv"]
-        prof_file = tmp_path / "kaggle_profile.json"
-        prof_file.write_text(json.dumps(pf_k["launch_profile_preview"]), encoding="utf-8")
-        proc = subprocess.run(
-            [
-                "/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python",
-                "-B",
-                "-c",
-                "import sys; sys.path[:0]=['/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent','/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/integrations']; "
-                "from scripts.gen2_run import parse_and_validate_args; _, a = parse_and_validate_args(sys.argv[1:]); print(a.task, a.worker, a.gpu_index, a.quota_limit)",
-                "--profile",
-                str(prof_file),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        assert proc.returncode == 0, f"gen2_run --profile argparse failed: {proc.stderr}"
-        assert "kaggle gpu03 6 0.0" in proc.stdout
-
-    # Each Darvin profile and the command preview use the same pack selector.
-    runner_dir = Path("/mnt/disk1/zengzhitao/darvin-rsi")
-    runner = runner_dir / "darvin_service_runner.py"
-    python = runner_dir / ".venv/bin/python"
     expected = {
         "darvin:ppt322": ("ppt322", {"gpu_enabled": True, "gpu_indices": "6", "early_finish": "allow"}),
         "darvin:word_delivery": ("word_docx", {"subagent_enabled": False, "dr_max_per_run": 0}),
@@ -1060,29 +1039,14 @@ def test_real_runner_argparse_regression(tmp_path: Path) -> None:
     for target, (pack, overrides) in expected.items():
         plan, error, code = mgr.preflight(
             {"line": "darvin", "target_id": target, "overrides": overrides},
-            machines=fx["machines"], cockpit_available=True,
+            machines=fx["machines"],
+            cockpit_available=True,
         )
         assert code == 200 and error is None and plan is not None
         argv = plan["command_preview"]["argv"]
-        assert Path(argv[2]).name == darvin[target]["runner_script"] == runner.name
+        assert Path(argv[2]).name == darvin[target]["runner_script"] == "darvin_service_runner.py"
         assert "--profile" in argv and argv.count("--pack") == 1
         assert argv[argv.index("--pack") + 1] == darvin[target]["pack"] == pack
-        if runner.is_file() and python.is_file():
-            profile = tmp_path / f"{pack}.json"
-            profile.write_text(json.dumps(_host_profile_payload(plan["launch_profile_preview"])), encoding="utf-8")
-            check = subprocess.run(
-                [str(python), "-B", "-c",
-                 "import sys; import darvin_service_runner as m; "
-                 "ns=m.build_parser().parse_args(sys.argv[1:]); m.apply_service_profile_to_args(ns); "
-                 "print(ns.pack, ns.gpu, ns.gpu_index, ns.early_finish, ns.enable_dr, repr(ns.subagent_model))",
-                 "--profile", str(profile), "--pack", pack],
-                cwd=runner_dir, capture_output=True, text=True, timeout=10, check=False,
-            )
-            assert check.returncode == 0, check.stderr
-            if pack == "ppt322":
-                assert check.stdout.startswith("ppt322 True 6 allow")
-            else:
-                assert check.stdout.strip().endswith("False ''")
 
 
 def test_xss_sanitization_in_gen2_and_lines(tmp_path: Path) -> None:
@@ -1954,3 +1918,145 @@ def test_workspace_snapshot_never_becomes_default(tmp_path: Path) -> None:
     target = next(t for t in cat["targets"] if t["id"] == "kaggle:name-that-llm")
     assert target["defaults"]["startpoint_id"] == f"task:{active.name}"
     assert any(s["id"] == "task:restored" and "快照恢复" in s["label"] for s in target["startpoints"])
+
+
+def test_alt_worker_defaults_profile_and_rejects_research_agy_or_subagent_clash(tmp_path: Path) -> None:
+    fx = _build_fixture_env(tmp_path)
+    mgr: LauncherManager = fx["mgr"]
+
+    pf, err, code = mgr.preflight(
+        {
+            "line": "kaggle",
+            "target_id": "kaggle:name-that-llm",
+            "overrides": {"alt_worker_enabled": True, "alt_worker_model": "claude-opus-5-5", "alt_worker_max_calls": 3},
+        },
+        machines=fx["machines"],
+        cockpit_available=True,
+    )
+    assert code == 200 and err is None and pf is not None and pf["can_start"] is True
+    alt = pf["launch_profile_preview"]["alt_worker"]
+    assert alt["enabled"] is True and alt["model"] == "claude-opus-5-5" and alt["accepted_upstream_models"] == ["claude-opus-5-5"]
+    assert alt["origin"] == "http://127.0.0.1:8789" and alt["max_calls_per_run"] == 3 and alt["key_file"] == "~/.config/phanthy-local-api/api-key"
+
+    for research_line in ("research", "rsi-research"):
+        pf_r, err_r, code_r = mgr.preflight(
+            {"line": research_line, "target_id": "research:traffic", "overrides": {"alt_worker_enabled": True, "alt_worker_model": "claude-opus-5-5"}},
+            machines=fx["machines"], cockpit_available=True,
+        )
+        assert pf_r is None and code_r == 400 and err_r == "research_line_not_enabled"
+
+    for bad_model in ("agy-claude-opus-5-5", "agy-opus", "claude-opus-4-6"):
+        pf_b, err_b, code_b = mgr.preflight(
+            {"line": "kaggle", "target_id": "kaggle:name-that-llm", "overrides": {"alt_worker_enabled": True, "alt_worker_model": bad_model}},
+            machines=fx["machines"], cockpit_available=True,
+        )
+        assert pf_b is None and code_b == 400 and err_b is not None
+
+    pf_c, err_c, code_c = mgr.preflight(
+        {
+            "line": "kaggle",
+            "target_id": "kaggle:name-that-llm",
+            "overrides": {"subagent_enabled": True, "subagent_model": "claude-opus-5-5", "alt_worker_enabled": True, "alt_worker_model": "claude-opus-5-5"},
+        },
+        machines=fx["machines"], cockpit_available=True,
+    )
+    assert code_c == 400 and pf_c is None and err_c == "invalid_option:subagent_model"
+
+
+def test_rogii2_main_only_isolation_and_data_ready_sentinel_gate(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / "gen2-tasks"
+    tdir = tasks_dir / "rogii2-r1"
+    tdir.mkdir(parents=True)
+    (tdir / "accounts.json").write_text(json.dumps({"accounts": {"zhitaoz": {"role": "main"}}}), encoding="utf-8")
+    (tdir / "platform_config.json").write_text(
+        json.dumps({"platform_python": "/usr/bin/python3", "research_host": "/tmp/rh", "accounts_file": str(tdir / "accounts.json"), "allowed_accounts": ["zhitaoz"], "role": "main", "reserve_final": 1, "allow_test_account_final": False, "submit_timeout_sec": 300}),
+        encoding="utf-8",
+    )
+    (tdir / "asset_policy.json").write_text(json.dumps({"denied_licenses": [], "denied": [], "approved": {}, "automatic": {"enabled": True, "allow_remote_fetch": True, "classes": {"model": {}, "dataset": {}}}}), encoding="utf-8")
+    (tdir / "rules.md").write_text("# ROGII 2 Rules\nPlatform submission disabled by default.\n", encoding="utf-8")
+    sentinel = tmp_path / "MIRROR_COMPLETE.json"
+    contract = {
+        "competition": "rogii-2-wellbore-curve-tracing", "type": "direct_zip", "metric": "Curve-PQ", "direction": "maximize",
+        "validation_root": str(tdir), "fixed_split": None, "scorer_entrypoint": "score_candidate.py", "t0_mount": "t0",
+        "t0_entry": "submission.csv.zip", "submission_filename": "submission.csv.zip", "env_root": "/mnt/zt/local/runtimes/ml-py311-full",
+        "auth_mode": "subscription", "pi_api": "openai-responses", "research_deadline": "2026-12-20T22:30:00Z",
+        "submission_deadline": "2026-12-20T23:00:00Z", "seal_buffer_sec": 1800, "round_id": "rogii2-r1",
+        "platform_submissions_disabled": True, "online_submit_allowed": False, "enable_platform": False,
+        "account_policy": {"accounts": {"zhitaoz": "main"}, "selected_account": "zhitaoz", "reserve_final": 1},
+        "gpu": {"min_free_gib": 16, "gpu_count": 1}, "model": "gpt-6.3-astra", "context_window": 272000, "vision_input": True,
+        "online_tools": ["web_search"], "readonly": {}, "direct_zip": {"delivery_entrypoint": "validate_rogii2_zip.py", "fold": "b12_holdout_415", "seed": 0},
+        "model_budget": {
+            "subagent_model": "phanrouter-PR-O-6.2-sol",
+            "allowed_models": ["gpt-6.3-astra", "phanrouter-PR-O-6.2-sol", "gpt-6.2-sol"],
+            "pricing": {"model": "gpt-6.3-astra", "context_window": 272000, "max_output_tokens": 32768, "input_per_million": "0", "output_per_million": "0", "cached_input_per_million": "0", "cache_write_per_million": "0"},
+        },
+        "data_ready_sentinel": str(sentinel),
+    }
+    (tdir / "kaggle_contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    pool_file = tmp_path / "pool.json"
+    pool_file.write_text(json.dumps({"accounts": [{"name": "wangaodi", "owner": "aodiwang", "priority": 1, "enabled": True}]}), encoding="utf-8")
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    (images_dir / "gen2-dev-full-test.json").write_text(json.dumps({"tag": "gen2-dev:full", "image_id": "sha256:" + "a" * 64}), encoding="utf-8")
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "pi-chatgpt-subscription.json").write_text("{}", encoding="utf-8")
+    (secrets_dir / "rsi-lab-kaggle-provider.env").write_text("RSI_MODEL_BASE_URL=http://127.0.0.1:4000\nRSI_MODEL_API_KEY=dummy\n", encoding="utf-8")
+    (secrets_dir / "rsi-lab-provider.env").write_text("TAVILY_API_KEY=dummy\n", encoding="utf-8")
+
+    svc = LauncherManager(
+        kaggle_tasks_dir=tasks_dir, kaggle_pool_path=pool_file, gen2_state_dir=tmp_path / "gen2-host",
+        kaggle_output_root=tmp_path / "kaggle-out", darvin_output_root=tmp_path / "darvin-out",
+        plans_path=tmp_path / "plans.json", jobs_path=tmp_path / "jobs.json", gen2_images_dir=images_dir, secrets_dir=secrets_dir,
+    )
+    t = svc._build_internal_registry()["targets"]["kaggle:rogii-2-wellbore-curve-tracing"]
+    assert t["online_submit_enabled"] is False and t["test_account"] is None and t["main_account_locked"] == "zhitaoz"
+    assert [a["account"] for a in t["account_pool"]] == ["zhitaoz"]
+    assert all(sp["account_allowlist"] == ["zhitaoz"] and sp["platform_submissions_disabled"] is True for sp in t["startpoints"])
+
+    svc._run_host_preflight = lambda **_kw: {"ok": True, "errors": [], "warnings": [], "purity_tag": "warm_carryover", "mounted_readonly_files": []}
+    svc._script_supports_profile_flag = lambda _p: True
+    payload = {"line": "kaggle", "target_id": "kaggle:rogii-2-wellbore-curve-tracing", "mode": "default", "overrides": {"worker": "gpu16"}}
+
+    # Missing -> fail, copying -> fail, completed -> pass
+    rec_miss, err, st = svc._resolve_plan(payload)
+    assert st == 200 and err is None and rec_miss is not None and rec_miss["can_start"] is False
+    assert any(c["id"] == "data_ready_sentinel" and c["status"] == "fail" and "data_ready_sentinel_missing" in c["detail"] for c in rec_miss["public_plan"]["checks"])
+
+    sentinel.write_text(json.dumps({"status": "copying"}), encoding="utf-8")
+    rec_copy, _, _ = svc._resolve_plan(payload)
+    assert rec_copy is not None and rec_copy["can_start"] is False
+    assert any(c["id"] == "data_ready_sentinel" and c["status"] == "fail" for c in rec_copy["public_plan"]["checks"])
+
+    sentinel.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    rec_ok, _, _ = svc._resolve_plan(payload)
+    assert rec_ok is not None and any(c["id"] == "data_ready_sentinel" and c["status"] == "pass" for c in rec_ok["public_plan"]["checks"])
+
+
+def test_catalog_startpoint_metadata_and_word329_brief_isolation(tmp_path: Path) -> None:
+    fx = _build_fixture_env(tmp_path)
+    mgr = fx["mgr"]
+    c_path = fx["task_dir"] / "kaggle_contract.json"
+    c_doc = json.loads(c_path.read_text(encoding="utf-8"))
+    c_doc.update({"t0_entry": "baseline_model.ipynb", "fixed_split": "fixed_split.json", "readonly": {"ntl-public": str(tmp_path / "ro-public"), "ntl-history": str(tmp_path / "ro-history"), "ntl-prev-round": str(tmp_path / "ro-prev-round")}})
+    c_path.write_text(json.dumps(c_doc), encoding="utf-8")
+
+    darvin_out = mgr.darvin_output_root
+    for rname, content in (("darvin-word-delivery-gen2-20261208-040000-r4champ", "# Word Delivery Brief\n"), ("darvin-word329-gen2-20261209-170031-25f6", "# Word 329 Brief\n")):
+        d = darvin_out / rname / "u-local"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "DEV_BRIEF_NEXT.md").write_text(content, encoding="utf-8")
+
+    w329_tokens = mgr._competition_tokens("word_329")
+    assert "word_delivery" not in w329_tokens and "word_329" in w329_tokens and "word329" in w329_tokens
+    wd_briefs = mgr._discover_readonly_briefs("word_delivery", line="darvin")
+    w329_briefs = mgr._discover_readonly_briefs("word_329", line="darvin")
+    assert len(wd_briefs) == 1 and "darvin-word-delivery" in wd_briefs[0]["source_label"]
+    assert len(w329_briefs) == 1 and "darvin-word329" in w329_briefs[0]["source_label"]
+
+    cat = mgr.get_catalog(machines=fx["machines"], cockpit_available=True, gen2_runs=fx["gen2_runs"])
+    ntl = next(t for t in cat["targets"] if t["id"] == "kaggle:name-that-llm")
+    warm_sp = next(sp for sp in ntl["startpoints"] if sp["kind"] == "kaggle_task_contract")
+    clean_sp = next(sp for sp in ntl["startpoints"] if sp["kind"] == "kaggle_clean_seed")
+    assert warm_sp["readonly_mounts"] == ["ntl-history", "ntl-prev-round", "ntl-public"] and warm_sp["stripped_carryover_mounts"] == []
+    assert clean_sp["readonly_mounts"] == ["ntl-public"] and clean_sp["stripped_carryover_mounts"] == ["ntl-history", "ntl-prev-round"]

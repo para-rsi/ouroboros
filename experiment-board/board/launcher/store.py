@@ -24,6 +24,7 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None  # type: ignore
 
+from board.io_utils import atomic_write_json_secure as _atomic_write_json
 from board.launcher import astra63
 from board.launcher.schema import (
     _ACTIVE_PHASES,
@@ -37,24 +38,6 @@ from board.launcher.schema import (
     _coerce_param,
     _redact_secrets,
 )
-
-def _atomic_write_json(path: Path, payload: Any, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
 
 @contextlib.contextmanager
 def _flock_path(path: Optional[Path]) -> Iterator[None]:
@@ -192,26 +175,114 @@ def _is_valid_image_id(raw: Any) -> bool:
     return isinstance(raw, str) and bool(_IMAGE_ID_RE.match(raw.strip()))
 
 
-def _file_fingerprint(path: Path) -> Optional[Dict[str, Any]]:
+def _hash_file_bytes(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _dir_tree_sha256(root: Path) -> str:
+    """Deterministic digest over a directory tree without following symlinks."""
+    h = hashlib.sha256()
+
+    def _walk(cur: Path, prefix: str) -> None:
+        with os.scandir(cur) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            rel = f"{prefix}/{entry.name}" if prefix else entry.name
+            st = os.lstat(entry.path)
+            if stat.S_ISLNK(st.st_mode):
+                target = os.readlink(entry.path)
+                h.update(f"L\0{rel}\0{target}\n".encode("utf-8", errors="surrogateescape"))
+            elif stat.S_ISDIR(st.st_mode):
+                h.update(f"D\0{rel}\0{int(st.st_mtime_ns)}\n".encode("utf-8", errors="surrogateescape"))
+                _walk(Path(entry.path), rel)
+            elif stat.S_ISREG(st.st_mode):
+                fhash = _hash_file_bytes(Path(entry.path))
+                h.update(
+                    f"F\0{rel}\0{int(st.st_size)}\0{int(st.st_mtime_ns)}\0{fhash}\n".encode(
+                        "utf-8", errors="surrogateescape"
+                    )
+                )
+            else:
+                h.update(f"O\0{rel}\0{int(st.st_mode)}\n".encode("utf-8", errors="surrogateescape"))
+
+    _walk(root, "")
+    return h.hexdigest()
+
+
+def _input_fingerprint(path: Path, *, allow_dir: bool = True) -> Optional[Dict[str, Any]]:
+    """Single canonical fingerprint generator for regular files and (optionally) directories.
+
+    Rejects symlinks and special files. Preserves mtime_ns and content digest for both
+    regular files and directory trees so unchanged inputs never false-409 while real drift
+    (content, mtime_ns, missing, symlink swap, or nested dir change) is rejected fail-closed.
+    """
     try:
-        if path.is_symlink() or not path.is_file():
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
             return None
-        st = path.stat()
-        h = hashlib.sha256()
-        with path.open("rb") as fh:
-            while True:
-                chunk = fh.read(65536)
-                if not chunk:
-                    break
-                h.update(chunk)
-        return {
-            "path": str(path.resolve()),
-            "mtime_ns": int(st.st_mtime_ns),
-            "size": int(st.st_size),
-            "sha256": h.hexdigest(),
-        }
+        resolved_str = str(path.resolve())
+        if stat.S_ISREG(st.st_mode):
+            return {
+                "path": resolved_str,
+                "kind": "file",
+                "mtime_ns": int(st.st_mtime_ns),
+                "size": int(st.st_size),
+                "sha256": _hash_file_bytes(path),
+            }
+        if allow_dir and stat.S_ISDIR(st.st_mode):
+            return {
+                "path": resolved_str,
+                "kind": "dir",
+                "mtime_ns": int(st.st_mtime_ns),
+                "tree_sha256": _dir_tree_sha256(path),
+            }
+        return None
     except OSError:
         return None
+
+
+def _file_fingerprint(path: Path) -> Optional[Dict[str, Any]]:
+    return _input_fingerprint(path, allow_dir=False)
+
+
+def _verify_input_fingerprints(fps: Sequence[Dict[str, Any]]) -> Optional[str]:
+    """Verify frozen preflight input fingerprints (files, directories, and legacy file entries)."""
+    for item in fps:
+        if not isinstance(item, dict):
+            return "changed:invalid"
+        raw_path = str(item.get("path") or "").strip()
+        if not raw_path:
+            return "missing:"
+        p = Path(raw_path)
+        kind = str(item.get("kind") or "file")
+        if kind == "dir":
+            cur = _input_fingerprint(p, allow_dir=True)
+            if cur is None or cur.get("kind") != "dir":
+                return f"missing:{p.name}"
+            if cur["path"] != raw_path:
+                return f"changed:{p.name}"
+            if cur["mtime_ns"] != item.get("mtime_ns"):
+                return f"changed:{p.name}"
+            if "tree_sha256" in item and cur.get("tree_sha256") != item.get("tree_sha256"):
+                return f"changed:{p.name}"
+            continue
+        if kind == "file":
+            cur = _input_fingerprint(p, allow_dir=False)
+            if cur is None:
+                return f"missing:{p.name}"
+            if cur["path"] != raw_path:
+                return f"changed:{p.name}"
+            if cur["sha256"] != item.get("sha256") or cur["mtime_ns"] != item.get("mtime_ns"):
+                return f"changed:{p.name}"
+            if "size" in item and cur["size"] != item.get("size"):
+                return f"changed:{p.name}"
+            continue
+        return f"changed:{p.name}"
+    return None
 
 
 def _parse_iso_utc(raw: Any) -> Optional[float]:

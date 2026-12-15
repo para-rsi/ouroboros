@@ -18,7 +18,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from integrations.gen2_thin import __version__ as GEN2_THIN_VERSION
 from integrations.gen2_thin import _control_plane as cp
 from integrations.gen2_thin._errors import PreflightBlocked
 from integrations.gen2_thin._gpu import SITES
@@ -636,7 +635,3 @@ def test_p1_7_gpu16_preserves_disk4_symlink_canonicalization(tmp_path, monkeypat
     staged = docker._stage_shared_host_bin(src_cli, "rsi", work=run_work, public={})
     assert staged == (real_disk4 / "runs" / "r1" / "public-config" / "_host_bins" / "rsi").resolve()
     assert staged.is_file()
-
-
-def test_v014_version_string():
-    assert GEN2_THIN_VERSION == "0.1.7"

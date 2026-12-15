@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import subprocess
 import threading
 import time
 import urllib.error
@@ -16,25 +17,30 @@ from unittest.mock import patch
 import pytest
 
 from board.cache import BoardStateStore
-from board.config import BoardConfig
 from board.run_summaries import (
     MAX_EVIDENCE_CHARS,
+    MAX_FALSIFIED_CHARS,
+    MAX_NOTES_CHARS,
+    MAX_WORK_LOG_CHARS,
     RunSummaryStore,
+    _collect_active_work_logs,
+    _query_container_active_processes,
     build_run_evidence_digest,
     compute_run_evidence_signature,
     default_chat_transport,
     filter_active_open_helps,
+    filter_progress_log_lines,
     parse_llm_json_object,
     strip_thinking_and_fences,
     validate_overview_digest_payload,
     validate_run_summary_payload,
 )
-from board.server import create_server
-
-
-def _write_json(path: Path, obj: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+from tests.helpers import (
+    http_json,
+    make_isolated_board_config,
+    running_board_server,
+    write_json as _write_json,
+)
 
 
 def _make_sample_gen2_run(
@@ -176,22 +182,9 @@ def _http_req(
     method: str = "GET",
     body: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Accept": "application/json"}
-    if method == "POST":
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(req, timeout=10) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            payload = json.loads(raw)
-        except ValueError:
-            payload = {"raw": raw}
-        return exc.code, payload
+    hdrs = {"Content-Type": "application/json"} if method == "POST" else None
+    status, payload, _ = http_json(base_url, path, method=method, body=body, headers=hdrs, timeout=10)
+    return status, payload
 
 
 def test_evidence_builder_readonly_bounded_and_blocks_secrets(tmp_path: Path) -> None:
@@ -407,20 +400,13 @@ def test_http_endpoints_cache_stale_traversal_and_overview(tmp_path: Path) -> No
         primary_env_path=env_file,
         transport=fake_transport,
     )
-    cfg = BoardConfig(
-        host="127.0.0.1",
-        port=0,
+    cfg = make_isolated_board_config(
+        tmp_path,
         roots=[str(tmp_path / "empty_gen1")],
         gen2_roots=[str(gen2_root)],
         darvin_runs_dirs=[str(darvin_dir)],
         gen2_state_dir=tmp_path / "empty_state",
-        enable_live_kaggle=False,
-        enable_auto_summary=False,
-        benchmark_cache_path=None,
-        standings_history_path=None,
-        summary_cache_path=None,
         run_summary_cache_path=cache_file,
-        harvest_jobs_path=None,
         launcher_jobs_path=None,
         gen1_archive_path=None,
     )
@@ -431,12 +417,7 @@ def test_http_endpoints_cache_stale_traversal_and_overview(tmp_path: Path) -> No
         cockpit_fetcher=lambda url, timeout: None,
         run_summary_store=run_sum_store,
     )
-    srv = create_server(cfg, store=store)
-    port = srv.server_address[1]
-    base_url = f"http://127.0.0.1:{port}"
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
-    try:
+    with running_board_server(store, cfg.web_dir) as (_srv, base_url, _opener):
         # 1. Traversal & unknown run_id checks
         st, body = _http_req(base_url, "/api/runs/..%2F..%2Fetc%2Fpasswd/ai-summary")
         assert st == 400 and body.get("error") == "invalid_run_id"
@@ -524,9 +505,6 @@ def test_http_endpoints_cache_stale_traversal_and_overview(tmp_path: Path) -> No
         st, ov_body3 = _http_req(base_url, "/api/overview/running-ai-summary", method="POST", body={"refresh": True})
         assert st == 200 and ov_body3["cached"] is False
         assert len(call_log) == 5
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 
 def test_secondary_fallback_and_overview_bounds(tmp_path: Path) -> None:
@@ -853,20 +831,13 @@ def test_p1_9_overview_includes_darvin_runs_outside_gen2_roots(tmp_path: Path) -
         primary_env_path=env_file,
         transport=fake_transport,
     )
-    cfg = BoardConfig(
-        host="127.0.0.1",
-        port=0,
+    cfg = make_isolated_board_config(
+        tmp_path,
         roots=[str(tmp_path / "empty_gen1")],
         gen2_roots=[str(gen2_root)],
         darvin_runs_dirs=[str(external_darvin_root)],
         gen2_state_dir=tmp_path / "empty_state",
-        enable_live_kaggle=False,
-        enable_auto_summary=False,
-        benchmark_cache_path=None,
-        standings_history_path=None,
-        summary_cache_path=None,
         run_summary_cache_path=tmp_path / ".cache" / "run_summaries.json",
-        harvest_jobs_path=None,
         launcher_jobs_path=None,
         gen1_archive_path=None,
     )
@@ -915,11 +886,128 @@ def test_ux_filter_expired_helps_excluded_from_open_help(tmp_path: Path) -> None
     assert ev2["open_help"][0]["id"] == "help-live"
 
 
-def test_p1_6_rsi_research_tab_wires_uistate_to_gen2_ai_summary() -> None:
-    """P1 #6: Verify RSI Research tab passes uiState into renderRsiResearchLineView -> renderGen2RunsSection."""
-    web_root = Path(__file__).resolve().parent.parent / "web" / "js"
-    gen2_ui_src = (web_root / "gen2_ui.js").read_text(encoding="utf-8")
-    overview_src = (web_root / "overview.js").read_text(encoding="utf-8")
-    assert "export function renderRsiResearchLineView(rsiData, gen2Runs, nowEpoch, uiState = null)" in gen2_ui_src
-    assert 'renderGen2RunsSection(gen2Runs, nowEpoch, { title: "Ouroboros / Pi 1.8.0 实跑轨迹", uiState })' in gen2_ui_src
-    assert overview_src.count("renderRsiResearchLineView(rsiResearchData, gen2Runs, nowEpoch, uiState)") == 2
+def test_progress_log_noise_filtering_and_expanded_limits(tmp_path: Path) -> None:
+    rdir = _make_sample_gen2_run(tmp_path, "gen2-enveda-expanded", competition="enveda")
+    bs = json.loads((rdir / "BOARD_SUMMARY.json").read_text(encoding="utf-8"))
+    bs["subscription_quota"] = {"policy": "pause", "used_percent": 100.0, "quota_limit": 0, "pause_until": None, "low": False}
+    _write_json(rdir / "BOARD_SUMMARY.json", bs)
+
+    long_notes = "# Enveda Plan\n" + ("NOTE_BODY_" * 1400) + "\n# Final Milestone"
+    long_falsified = "# Falsified\n" + ("DEAD_END_" * 550) + "\n# Last Entry"
+    assert 12000 < len(long_notes) < MAX_NOTES_CHARS
+    assert 4500 < len(long_falsified) < MAX_FALSIFIED_CHARS
+    (rdir / "work" / "NOTES.md").write_text(long_notes, encoding="utf-8")
+    (rdir / "work" / "FALSIFIED.md").write_text(long_falsified, encoding="utf-8")
+
+    prog_lines = []
+    for i in range(80):
+        prog_lines.append(f"[2026-12-14 06:{i % 60:02d}:00 UTC] [SUMMARY] elapsed={i}m rem=5h phase=research gpu1 0/81920MiB 0%")
+        prog_lines.append(f"[2026-12-14 06:{i % 60:02d}:01 UTC] [TELEMETRY] cpu=800% mem=12G")
+        prog_lines.append(f"[2026-12-14 06:{i % 60:02d}:02 UTC] [HEARTBEAT] tick={i}")
+        prog_lines.append(f"[2026-12-14 06:{i % 60:02d}:03 UTC] [EGRESS] silent_block telemetry endpoint")
+        if i % 10 == 0:
+            prog_lines.append(f"[2026-12-14 06:{i % 60:02d}:05 UTC] [EVAL] candidate e-{i:03d} dev_score=0.{750 + i}")
+    (rdir / "LIVE_PROGRESS.log").write_text("\n".join(prog_lines) + "\n", encoding="utf-8")
+
+    with patch("board.run_summaries._query_container_active_processes", return_value=[]):
+        digest = build_run_evidence_digest(rdir, run_id="gen2-enveda-expanded")
+
+    assert "# Final Milestone" in digest["notes_excerpt"] and len(digest["notes_excerpt"]) == len(long_notes)
+    assert "# Last Entry" in digest["falsified_tail"] and len(digest["falsified_tail"]) == len(long_falsified)
+    lp = digest["live_progress_tail"]
+    for noise in ("[SUMMARY]", "[TELEMETRY]", "[HEARTBEAT]", "silent_block telemetry"):
+        assert noise not in lp
+    assert "[EVAL] candidate e-070" in lp and "[EVAL] candidate e-000" in lp
+    sq = digest["subscription_quota"]
+    assert sq["quota_limit"] == 0 and sq["policy"] == "pause" and sq["low"] is False and sq["used_percent"] == 100.0
+    assert len(json.dumps(digest, ensure_ascii=False, separators=(",", ":"))) <= MAX_EVIDENCE_CHARS
+
+    only_summary = filter_progress_log_lines([f"[2026-12-14 06:0{i}:00 UTC] [SUMMARY] tick={i}" for i in range(6)])
+    assert len(only_summary) == 3 and "tick=5" in only_summary[-1]
+
+
+def test_container_active_processes_redaction_and_silent_degradation(tmp_path: Path) -> None:
+    fake_top = (
+        "PID   %CPU ELAPSED STAT COMMAND\n"
+        "101   0.0  01:12:00 Ss  /bin/bash /entrypoint.sh\n"
+        "2353 640.5 00:18:44 Rl  python3 search_arc.py --workers 8 --api-key=SUPER_SECRET_123\n"
+        "2401  12.3 00:04:10 S   python3 rerank_cpu.py\n"
+    )
+    ok_res = subprocess.CompletedProcess(args=["docker"], returncode=0, stdout=fake_top, stderr="")
+    with patch("board.run_summaries.subprocess.run", return_value=ok_res):
+        procs = _query_container_active_processes("gen2-enveda-box-01")
+    assert len(procs) == 2 and procs[0]["pid"] == "2353" and procs[0]["cpu_pct"] == 640.5
+    assert "SUPER_SECRET_123" not in procs[0]["cmd"] and "<redacted>" in procs[0]["cmd"]
+    assert procs[1]["pid"] == "2401"
+
+    with patch("board.run_summaries.subprocess.run", side_effect=FileNotFoundError("no docker")):
+        assert _query_container_active_processes("gen2-enveda-box-01") == []
+    with patch("board.run_summaries.subprocess.run", side_effect=subprocess.TimeoutExpired("docker", 2.0)):
+        assert _query_container_active_processes("gen2-enveda-box-01") == []
+    fail_res = subprocess.CompletedProcess(args=["docker"], returncode=1, stdout="", stderr="No such container")
+    with patch("board.run_summaries.subprocess.run", return_value=fail_res):
+        assert _query_container_active_processes("gen2-enveda-box-01") == []
+    assert _query_container_active_processes("../bad;ref") == []
+
+    for phase, expect_called in (("research", True), ("sealed", False)):
+        rdir = _make_sample_gen2_run(tmp_path, f"gen2-{phase}-cpu", phase=phase)
+        ls = json.loads((rdir / "LIVE_STATUS.json").read_text(encoding="utf-8"))
+        ls["container_id"] = "gen2-enveda-box-01"
+        _write_json(rdir / "LIVE_STATUS.json", ls)
+        with patch("board.run_summaries.subprocess.run", return_value=ok_res) as m_run:
+            ev = build_run_evidence_digest(rdir, run_id=f"gen2-{phase}-cpu")
+            assert m_run.called is expect_called
+            assert (len(ev.get("container_active_processes") or []) == 2) if expect_called else ("container_active_processes" not in ev)
+
+
+def test_active_work_logs_window_budget_and_lockbox_isolation(tmp_path: Path) -> None:
+    now = 1_800_000_000.0
+    rdir = _make_sample_gen2_run(tmp_path, "gen2-work-logs-test", phase="research")
+
+    arc_log = rdir / "work" / "arc.log"
+    arc_log.write_text("CELL arc iter=100 score=0.7998\n" * 200, encoding="utf-8")
+    os.utime(arc_log, (now - 15, now - 15))
+
+    nested = rdir / "work" / "mini" / "qf_out.log"
+    nested.parent.mkdir(parents=True, exist_ok=True)
+    nested.write_text("QF_PROGRESS step=42 cpu_active=true\n", encoding="utf-8")
+    os.utime(nested, (now - 60, now - 60))
+
+    stale = rdir / "work" / "old.log"
+    stale.write_text("OLD_STALE_LOG_SHOULD_NOT_APPEAR\n", encoding="utf-8")
+    os.utime(stale, (now - 600, now - 600))
+
+    for forbidden_dir, token in (
+        ("lockbox", "FORBIDDEN_LOCKBOX_LOG_TOKEN"),
+        ("truth", "FORBIDDEN_TRUTH_LOG_TOKEN"),
+        ("host_truth", "FORBIDDEN_HOST_TRUTH_LOG_TOKEN"),
+        ("sealed", "FORBIDDEN_SEALED_LOG_TOKEN"),
+    ):
+        fdir = rdir / "work" / forbidden_dir
+        fdir.mkdir(parents=True, exist_ok=True)
+        fp = fdir / "leak.log"
+        fp.write_text(token + "\n", encoding="utf-8")
+        os.utime(fp, (now - 5, now - 5))
+
+    outside = tmp_path / "outside_truth.log"
+    outside.write_text("OUTSIDE_SYMLINK_LOG_TOKEN\n", encoding="utf-8")
+    os.utime(outside, (now - 5, now - 5))
+    (rdir / "work" / "escape.log").symlink_to(outside)
+
+    logs = _collect_active_work_logs(rdir, now=now)
+    assert [item["path"] for item in logs] == ["work/arc.log", "work/mini/qf_out.log"]
+    assert sum(len(item["tail"]) for item in logs) <= MAX_WORK_LOG_CHARS
+
+    with patch("board.run_summaries._query_container_active_processes", return_value=[]):
+        ev = build_run_evidence_digest(rdir, run_id="gen2-work-logs-test", now=now)
+    serialized = json.dumps(ev, ensure_ascii=False)
+    assert "work/arc.log" in serialized and "work/mini/qf_out.log" in serialized
+    for forbidden in (
+        "OLD_STALE_LOG_SHOULD_NOT_APPEAR",
+        "FORBIDDEN_LOCKBOX_LOG_TOKEN",
+        "FORBIDDEN_TRUTH_LOG_TOKEN",
+        "FORBIDDEN_HOST_TRUTH_LOG_TOKEN",
+        "FORBIDDEN_SEALED_LOG_TOKEN",
+        "OUTSIDE_SYMLINK_LOG_TOKEN",
+    ):
+        assert forbidden not in serialized

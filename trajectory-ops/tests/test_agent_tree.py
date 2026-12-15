@@ -10,11 +10,12 @@ import time
 
 import pytest
 
-from trajectory_ops.agent_tree import load_prior_tree
+from trajectory_ops.agent_tree import agent_redaction_context, assemble_agent_tree, load_prior_tree, verify_agent_tree
 from trajectory_ops.cli import main as cli_main
 from trajectory_ops.redactor import ChainRedactionContext
 from trajectory_ops.u_local import run_u_local
 
+from tests._helpers import u_local_payload_dir as _u_payload
 from tests.test_u_local_g5_g6 import _build_synthetic_kaggle_run
 
 
@@ -77,7 +78,7 @@ def test_u_local_agent_uses_env_and_keeps_local_numbers(tmp_path, monkeypatch, c
     args = ["u-local", "--run-id", run_id, "--lane", "live", "--state-root", str(state), "--output-dir", str(out)]
     assert cli_main(args) == 0
     report = json.loads(capsys.readouterr().out)
-    tree = (out / "TREE_NEXT.md").read_text(encoding="utf-8")
+    tree = (_u_payload(out) / "TREE_NEXT.md").read_text(encoding="utf-8")
     verification = report["agent_tree_verification"]
     assert report["status"] == "ok"
     assert report["tech_memory_summary"]["mode_effective"] == "agent"
@@ -99,15 +100,8 @@ def test_u_local_agent_uses_env_and_keeps_local_numbers(tmp_path, monkeypatch, c
     ("body", "reason", "gate"),
     [
         ("/home/zengzhitao/.local/state/cache", "agent_g2_rejected", "g2"),
-        ("/mnt/zt/disk4/judge-cache", "agent_g2_rejected", "g2"),
-        ("主账号zhitaoz", "agent_g2_rejected", "g2"),
-        ("锁箱真值：[0,1,0]", "agent_g2_rejected", "g2"),
-        ("token: sk-test_only4242fakeapikey", "agent_g2_rejected", "g2"),
         ("下一轮应该先测。建议**先试**。Priority 1", "agent_g5_rejected", "g5"),
         ("本轮公开榜为 **.93**。", "agent_authority_rejected", "authority"),
-        ("Public LB was 0.93.", "agent_authority_rejected", "authority"),
-        ("原 T0 的 dev_score = 0.85", "agent_authority_rejected", "authority"),
-        ("候选锁箱主分 0.80", "agent_authority_rejected", "authority"),
         ("过长" * 7000, "agent_tree_too_large", None),
     ],
 )
@@ -119,14 +113,39 @@ def test_u_local_agent_rejects_bad_tree_and_publishes_host_facts(tmp_path, monke
     assert report["status"] == "degraded"
     assert report["tech_memory_summary"]["fallback_reason_code"] == reason
     assert report["g2_dual_scan_verification"]["ok"]
-    assert "宿主机摘要" in (out / "TREE_NEXT.md").read_text(encoding="utf-8")
-    assert body not in (out / "TREE_NEXT.md").read_text(encoding="utf-8")
-    assert "上轮宿主机权威结算单" in (out / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
-    assert json.loads((out / "T0_PROMOTION.json").read_text())["action"] == "promote"
+    out_p = _u_payload(out)
+    assert "宿主机摘要" in (out_p / "TREE_NEXT.md").read_text(encoding="utf-8")
+    assert body not in (out_p / "TREE_NEXT.md").read_text(encoding="utf-8")
+    assert "上轮宿主机权威结算单" in (out_p / "DEV_BRIEF_NEXT.md").read_text(encoding="utf-8")
+    assert json.loads((out_p / "T0_PROMOTION.json").read_text())["action"] == "promote"
     if gate is not None:
         assert not report["agent_tree_verification"][gate]["ok"]
     else:
         assert report["agent_tree_verification"]["size_bytes"] > 12_288
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_err", "gate"),
+    [
+        ("/mnt/zt/disk4/judge-cache", "agent_g2_rejected", "g2"),
+        ("主账号zhitaoz", "agent_g2_rejected", "g2"),
+        ("锁箱真值：[0,1,0]", "agent_g2_rejected", "g2"),
+        ("token: sk-test_only4242fakeapikey", "agent_g2_rejected", "g2"),
+        ("Public LB was 0.93.", "agent_authority_rejected", "authority"),
+        ("原 T0 的 dev_score = 0.85", "agent_authority_rejected", "authority"),
+        ("候选锁箱主分 0.80", "agent_authority_rejected", "authority"),
+    ],
+)
+def test_verify_agent_tree_vectors_in_process(body: str, expected_err: str, gate: str) -> None:
+    settlement = "## 本轮宿主机结算\n- 轮次 `r1`，标尺 `auc`。"
+    assembled, err = assemble_agent_tree(f"# 树\n\n- {body}\n", settlement=settlement)
+    assert err is None and assembled is not None
+    v_err, v_rep = verify_agent_tree(
+        assembled,
+        settlement=settlement,
+        context=agent_redaction_context(ChainRedactionContext(lane="live", lane_salt="vec-salt-1234", chain_root="vec-test")),
+    )
+    assert v_err == expected_err and not v_rep[gate]["ok"]
 
 
 def test_u_local_agent_timeout_kills_descendant_and_preserves_host_output(tmp_path, monkeypatch, agent_run):
@@ -148,7 +167,7 @@ def test_u_local_agent_timeout_kills_descendant_and_preserves_host_output(tmp_pa
     assert time.monotonic() - started < 5
     assert report["status"] == "degraded"
     assert report["tech_memory_summary"]["fallback_reason_code"] == "agent_timeout"
-    assert (out / "DEV_BRIEF_NEXT.md").is_file()
+    assert (_u_payload(out) / "DEV_BRIEF_NEXT.md").is_file()
     stat_file = Path("/proc") / child_pid.read_text() / "stat"
     # An orphan may wait for PID 1 to reap its zombie, but must cease running.
     for _ in range(40):
@@ -211,7 +230,6 @@ def test_agent_mode_runs_without_note_synthesizer_and_skips_prior_handoff_loader
     assert report["status"] == "ok"
     assert report["tech_memory_summary"]["mode_effective"] == "agent"
     assert report["agent_tree_verification"]["ok"] is True
-    assert not hasattr(ns_mod, "_load_prior_dead_ends")
 
 
 def test_prepare_redacted_note_inputs_load_prior_tech_memory_false_skips_loader(tmp_path):
@@ -252,29 +270,6 @@ def test_prepare_redacted_note_inputs_load_prior_tech_memory_false_skips_loader(
     assert res.prior_sources_loaded == []
 
 
-def test_agent_modules_import_cleanly_without_loading_note_synthesizer():
-    """Importing note_bundle, agent_tree, and u_local must not pull in legacy note_synthesizer."""
-    import subprocess
-
-    repo_root = Path(__file__).resolve().parents[1]
-    code = (
-        "import sys\n"
-        "import trajectory_ops.note_bundle\n"
-        "import trajectory_ops.agent_tree\n"
-        "import trajectory_ops.u_local\n"
-        "assert 'trajectory_ops.note_synthesizer' not in sys.modules, "
-        "'legacy note_synthesizer must not be eagerly imported by agent/u_local modules'\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-
-
 def test_agent_redaction_context_exception_triggers_host_only_fallback_with_g2_scan(tmp_path, monkeypatch, agent_run):
     """If resolve_deny_list() raises inside agent_redaction_context, fall back cleanly while preserving mandatory G2 scans."""
     state, run_id, _ = agent_run
@@ -304,6 +299,7 @@ def test_agent_redaction_context_exception_triggers_host_only_fallback_with_g2_s
     assert report["tech_memory_summary"]["mode_effective"] == "fallback_host_only"
     assert report["tech_memory_summary"]["fallback_used"] is True
     assert report["g2_dual_scan_verification"]["ok"] is True
-    assert (out / "DEV_BRIEF_NEXT.md").is_file()
-    assert (out / "T0_PROMOTION.json").is_file()
-    assert "宿主机摘要" in (out / "TREE_NEXT.md").read_text(encoding="utf-8")
+    out_p = _u_payload(out)
+    assert (out_p / "DEV_BRIEF_NEXT.md").is_file()
+    assert (out_p / "T0_PROMOTION.json").is_file()
+    assert "宿主机摘要" in (out_p / "TREE_NEXT.md").read_text(encoding="utf-8")

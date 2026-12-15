@@ -76,36 +76,7 @@ def _anthropic_sse(model_id: str, resp_id: str = "msg_1", *, in_tok: int = 90, o
     ).encode("utf-8")
 
 
-class _StubResp:
-    def __init__(self, status: int, chunks: list[bytes], *, headers: dict[str, str] | None = None, on_mid_read=None):
-        self.status = status
-        self._chunks = list(chunks)
-        self._headers = {k.lower(): v for k, v in (headers or {"content-type": "text/event-stream"}).items()}
-        self._on_mid_read = on_mid_read
-        self._read_count = 0
-
-    def getheader(self, name, default=None):
-        return self._headers.get(name.lower(), default)
-
-    def isclosed(self):
-        return not self._chunks
-
-    def read(self, n=-1):
-        data = b"".join(self._chunks)
-        self._chunks.clear()
-        return data if n < 0 else data[:n]
-
-    def read1(self, n):
-        self._read_count += 1
-        if self._on_mid_read is not None and self._read_count == 2:
-            self._on_mid_read()
-        return self._chunks.pop(0) if self._chunks else b""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self._chunks.clear()
+from tests._gen2_test_helpers import StubStreamResponse as _StubResp, post_unix as _post
 
 
 class _ScriptedTx:
@@ -145,18 +116,6 @@ class _FakeSubTx:
                 raise res
             return SimpleNamespace(close=lambda: None), res
         return SimpleNamespace(close=lambda: None), _StubResp(200, [_responses_sse(parsed["model"], f"sub_{len(self.calls)}")])
-
-
-def _post(sock: Path, endpoint: str, payload: dict, extra_headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
-    conn = UnixHTTPConnection(sock, timeout=10)
-    raw = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Content-Length": str(len(raw)), **(extra_headers or {})}
-    try:
-        conn.request("POST", endpoint, raw, headers)
-        resp = conn.getresponse()
-        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
-    finally:
-        conn.close()
 
 
 def _make_budget(tmp_path: Path, run_id: str, *, primary_model: str = "gpt-6.3-astra", sub_model: str = "gpt-6.2-sol", alt_model: str | None = None) -> RequestBudget:

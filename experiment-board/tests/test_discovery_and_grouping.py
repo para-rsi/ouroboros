@@ -9,12 +9,7 @@ import unittest
 
 from board.discovery import discover_disk_runs, discover_runs, discover_systemd_runs
 from board.grouping import group_runs_by_competition
-
-
-def _touch_json(path: str, data: object) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh)
+from tests.helpers import write_json as _touch_json
 
 
 class DiscoveryAndGroupingTests(unittest.TestCase):

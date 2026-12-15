@@ -140,12 +140,7 @@ _FORBIDDEN_RELATIVE_PARTS = frozenset(
 )
 
 
-def _is_within_root(target: Path, root: Path) -> bool:
-    try:
-        target.resolve().relative_to(root.resolve())
-        return True
-    except (OSError, ValueError):
-        return False
+from board.io_utils import is_within_root as _is_within_root
 
 
 def _has_forbidden_path_component(resolved: Path, root_res: Path) -> bool:

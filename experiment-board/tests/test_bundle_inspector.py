@@ -28,13 +28,9 @@ from board.config import BoardConfig
 from board.gen2 import read_gen2_notes
 from board.launcher import LauncherManager
 from board.server import create_server
+from tests.helpers import http_json, running_board_server, write_json as _write_json
 from tests.test_launcher import _build_fixture_env
 from tests.test_v3_tree_next_and_json_writeban import _seed_published_tree_run
-
-
-def _write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
 def _write_text(path: Path, text: str) -> None:
@@ -241,48 +237,34 @@ def test_launcher_bundle_inspector_and_http_endpoints(tmp_path: Path) -> None:
         cockpit_fetcher=lambda _url, _to: None,
         launcher_manager=mgr,
     )
-    srv = create_server(cfg, store)
-    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-    th.start()
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    base = f"http://127.0.0.1:{srv.server_address[1]}"
-
-    def get_json(path: str) -> Tuple[int, Dict[str, Any]]:
-        try:
-            with opener.open(f"{base}{path}", timeout=5) as resp:
-                return resp.status, json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
-
-    try:
-        st, rb = get_json("/api/gen2/bundle?run_id=http-bundle-r1")
+    with running_board_server(store, cfg.web_dir, poll_interval=0.1) as (_srv, base, _opener):
+        st, rb, _ = http_json(base, "/api/gen2/bundle?run_id=http-bundle-r1", timeout=5)
         assert st == 200 and rb["skills_detected"] == ["rsi-breakthrough"]
 
-        st, rf = get_json("/api/gen2/bundle/file?run_id=http-bundle-r1&section=skills&path=00-rsi-breakthrough/SKILL.md")
+        st, rf, _ = http_json(base, "/api/gen2/bundle/file?run_id=http-bundle-r1&section=skills&path=00-rsi-breakthrough/SKILL.md", timeout=5)
         assert st == 200 and "Hello" in rf["content"]
 
-        st, rbad = get_json("/api/gen2/bundle/file?run_id=http-bundle-r1&section=skills&path=../secret")
+        st, rbad, _ = http_json(base, "/api/gen2/bundle/file?run_id=http-bundle-r1&section=skills&path=../secret", timeout=5)
         assert st == 400 and rbad["error"] == "invalid_path"
 
-        st, rmiss = get_json("/api/gen2/bundle?run_id=nonexistent-run")
+        st, rmiss, _ = http_json(base, "/api/gen2/bundle?run_id=nonexistent-run", timeout=5)
         assert st == 404 and rmiss["error"] == "run_not_found"
 
-        st, lb = get_json("/api/launcher/bundle?target_id=kaggle:name-that-llm")
+        st, lb, _ = http_json(base, "/api/launcher/bundle?target_id=kaggle:name-that-llm", timeout=5)
         assert st == 200 and lb["skills_detected"] == ["rsi-breakthrough", "rsi-verify-deliver"]
 
-        st, lf = get_json(
+        st, lf, _ = http_json(
+            base,
             "/api/launcher/bundle/file?target_id=kaggle:name-that-llm&section="
             + urllib.parse.quote("ro:ntl-public")
             + "&path="
-            + urllib.parse.quote("past-research/dr-ntl.md")
+            + urllib.parse.quote("past-research/dr-ntl.md"),
+            timeout=5,
         )
         assert st == 200 and "Insights." in lf["content"]
 
-        st, lforb = get_json("/api/launcher/bundle/file?target_id=kaggle:name-that-llm&section=task_contract&path=accounts.json")
+        st, lforb, _ = http_json(base, "/api/launcher/bundle/file?target_id=kaggle:name-that-llm&section=task_contract&path=accounts.json", timeout=5)
         assert st == 403 and lforb["error"] == "forbidden_path"
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 
 def test_http_gzip_compression_and_fast_run_dir_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -345,22 +327,16 @@ def test_http_gzip_compression_and_fast_run_dir_lookup(tmp_path: Path, monkeypat
         cockpit_fetcher=lambda _url, _to: None,
         launcher_manager=fx["mgr"],
     )
-    srv = create_server(cfg, store)
-    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-    th.start()
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    with running_board_server(store, cfg.web_dir, poll_interval=0.1) as (_srv, base, opener):
+        def _fetch(path: str, accept_encoding: Optional[str]) -> Tuple[int, Dict[str, str], bytes]:
+            headers = {}
+            if accept_encoding is not None:
+                headers["Accept-Encoding"] = accept_encoding
+            req = urllib.request.Request(f"{base}{path}", headers=headers)
+            with opener.open(req, timeout=5) as resp:
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, hdrs, resp.read()
 
-    def _fetch(path: str, accept_encoding: Optional[str]) -> Tuple[int, Dict[str, str], bytes]:
-        headers = {}
-        if accept_encoding is not None:
-            headers["Accept-Encoding"] = accept_encoding
-        req = urllib.request.Request(f"{base}{path}", headers=headers)
-        with opener.open(req, timeout=5) as resp:
-            hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            return resp.status, hdrs, resp.read()
-
-    try:
         st, hdrs, raw = _fetch(f"/api/gen2/notes?run_id={run_id}", "gzip, deflate")
         assert st == 200
         assert hdrs.get("content-encoding") == "gzip"
@@ -390,9 +366,6 @@ def test_http_gzip_compression_and_fast_run_dir_lookup(tmp_path: Path, monkeypat
         st_cached, _hdrs_cached, raw_cached = _fetch(f"/api/gen2/bundle?run_id={run_id}", "gzip")
         assert st_cached == 200
         assert json.loads(gzip.decompress(raw_cached).decode("utf-8"))["run_id"] == run_id
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 
 def test_summary_store_disabled_skips_evidence_io_and_launcher_prunes_expired_plans(

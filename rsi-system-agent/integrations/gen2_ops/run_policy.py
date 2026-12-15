@@ -37,6 +37,7 @@ from integrations.gen2_thin.egress_gate import (
     parse_proxy_url,
 )
 from integrations.gen2_thin.executor import opening
+from integrations.gen2_thin.service import _has_authorized_final_account
 from integrations.gen2_thin.model_budget import Pricing, decimal
 from integrations.gen2_thin.profile import (
     DEFAULT_ALT_WORKER_KEY_FILE,
@@ -66,59 +67,45 @@ def _validate_gpu_borrow_max_concurrent_jobs(val) -> int:
     return val
 
 
-def _apply_kaggle_alt_worker_profile_default(profile: dict, raw_doc: dict | None = None) -> dict:
-    """For kaggle-live profiles with alt_worker.enabled=true and no explicit model, default to claude-opus-5-5."""
-    if not isinstance(profile, dict) or profile.get("line") != "kaggle-live":
-        return profile
-    alt = profile.get("alt_worker")
-    if not isinstance(alt, dict) or not alt.get("enabled"):
-        return profile
-    raw_alt: dict = {}
-    if isinstance(raw_doc, dict):
-        if isinstance(raw_doc.get("alt_worker"), dict):
-            raw_alt = raw_doc["alt_worker"]
-        elif isinstance(raw_doc.get("model_routing"), dict) and isinstance(raw_doc["model_routing"].get("alt_worker"), dict):
-            raw_alt = raw_doc["model_routing"]["alt_worker"]
-        explicit_model = str(raw_alt.get("model") or "").strip()
-        explicit_accepted = raw_alt.get("accepted_upstream_models")
-    else:
-        explicit_model = str(alt.get("model") or "").strip()
-        explicit_accepted = alt.get("accepted_upstream_models")
-    if not explicit_model and not explicit_accepted:
-        alt = dict(alt)
-        alt["model"] = KAGGLE_DEFAULT_ALT_WORKER_MODEL
-        alt["accepted_upstream_models"] = [KAGGLE_DEFAULT_ALT_WORKER_MODEL]
-        profile = dict(profile)
-        profile["alt_worker"] = alt
-    return profile
-
-
 def _build_platform_policy(
     *,
     has_platform: bool,
     task=None,
     account_order=(),
     allow_test_account_final: bool = False,
+    allow_main_account_explicit_ack: bool = False,
     research_end: float | None = None,
     submission_end: float | None = None,
 ) -> dict:
     """Single source of truth for frozen platform submission capabilities (OPENING.md, Host.status, Submissions)."""
     mid_allowed = bool(has_platform)
+    task_accounts = getattr(task, "accounts", None) if task is not None else None
+    selected_account = getattr(task_accounts, "selected_account", None) if task_accounts is not None else None
+    policy_accounts = getattr(task_accounts, "accounts", None) if task_accounts is not None else None
     ordered = [str(a).strip().lower() for a in (account_order or ()) if str(a).strip()]
-    if mid_allowed and not ordered and task is not None and getattr(task, "accounts", None) is not None:
-        sel = getattr(task.accounts, "selected_account", None)
-        if sel:
-            ordered = [str(sel).strip().lower()]
+    if mid_allowed and not ordered and selected_account:
+        ordered = [str(selected_account).strip().lower()]
     reserve_final = 0
     if mid_allowed:
-        if task is not None and getattr(task, "accounts", None) is not None and getattr(task.accounts, "reserve_final", None) is not None:
-            reserve_final = int(task.accounts.reserve_final)
+        if task_accounts is not None and getattr(task_accounts, "reserve_final", None) is not None:
+            reserve_final = int(task_accounts.reserve_final)
         else:
             reserve_final = 1
     task_type = getattr(task, "type", None) if task is not None else None
+    final_allowed = bool(
+        mid_allowed
+        and _has_authorized_final_account(
+            ordered,
+            policy_accounts,
+            selected_account=selected_account,
+            allow_test_account_final=allow_test_account_final,
+            allow_main_account_explicit_ack=allow_main_account_explicit_ack,
+            locked_main_account=MAIN_ACCOUNT_NAME,
+        )
+    )
     return {
         "mid_allowed": mid_allowed,
-        "final_allowed": bool(mid_allowed and allow_test_account_final),
+        "final_allowed": final_allowed,
         "account_order": ordered if mid_allowed else [],
         "reserve_final": reserve_final,
         "research_end": research_end,
@@ -132,63 +119,137 @@ def _apply_final_submission_override(platform_config: dict, submission: dict) ->
         platform_config["allow_test_account_final"] = False
 
 
+def _apply_resume_gpu_borrow_share_scope(args, frozen_lp: dict | None) -> None:
+    """Keep legacy resume gpu_borrow_share_scope aligned with frozen LAUNCH_POLICY.json before policy build."""
+    if not isinstance(frozen_lp, dict) or not bool(getattr(args, "gpu_borrow_allow_idle_serving", False)):
+        return
+    if "gpu_borrow_share_scope" not in frozen_lp and bool(frozen_lp.get("gpu_borrow_allow_idle_serving", False)):
+        args._gpu_borrow_share_scope = "idle_serving_only"
+    elif "gpu_borrow_share_scope" in frozen_lp:
+        args._gpu_borrow_share_scope = str(frozen_lp["gpu_borrow_share_scope"])
+
+
+def extract_launch_feature_flags(
+    args,
+    controls: dict,
+    *,
+    task=None,
+    rules_text: str = "",
+    has_target: bool = False,
+    alt_worker_route=None,
+) -> dict:
+    """Single source of truth for runtime feature booleans shared by preflight_only and _run_impl."""
+    nr_ctrl = controls["network_research"]
+    sub_ctrl = controls["submission"]
+    has_platform = bool(has_target and sub_ctrl["effective_enabled"])
+    if has_platform and _contract_forbids_platform_submission(
+        task,
+        profile=getattr(args, "_profile", None),
+        rules_path=getattr(args, "rules", None),
+        rules_text=rules_text,
+    ) is not None:
+        has_platform = False
+    is_table_or_type_c = bool(task is not None and task.type in ("csv", "type_c"))
+    return {
+        "has_search": bool(nr_ctrl["l1_search"]["effective_enabled"]),
+        "has_egress": bool(nr_ctrl["l2_egress"]["enabled"]),
+        "egress_allow_public": bool(nr_ctrl["l2_egress"].get("allow_public", False)),
+        "has_dr": bool(nr_ctrl["l3_dr"]["effective_enabled"]),
+        "has_fetch": bool((nr_ctrl.get("fetch") or {}).get("enabled", False)),
+        "has_paper": bool((nr_ctrl.get("paper") or {}).get("enabled", False)),
+        "has_assets": bool(controls["asset_enabled"]),
+        "auto_assets": controls["automatic_asset_rules"] is not None,
+        "has_gpu_borrow": bool(args.mode == "live" and not getattr(args, "dry_run", False)),
+        "has_platform": has_platform,
+        "eval_needs_oof": is_table_or_type_c,
+        "eval_needs_test_pred": is_table_or_type_c,
+        "alt_worker_info": (
+            (alt_worker_route["name"], alt_worker_route["model"], alt_worker_route["max_calls_per_run"])
+            if alt_worker_route is not None
+            else None
+        ),
+    }
+
+
+def render_opening_from_controls(
+    args,
+    controls: dict,
+    flags: dict,
+    sk_bundle,
+    *,
+    task,
+    rules: str,
+    deadline: float,
+    has_tree: bool,
+    has_prior_notes: bool,
+    artifact: str,
+    entry: str,
+    has_dev_brief: bool,
+    subagent_model,
+    platform_policy: dict,
+    restored: bool,
+    started_at: float,
+    gpu_borrow_mode: str,
+    gpu_borrow_allow_idle_serving: bool,
+    gpu_borrow_max_concurrent_jobs: int,
+) -> str:
+    """Assemble OPENING.md from resolved controls + feature flags identically for preflight and live launch."""
+    nr_ctrl = controls["network_research"]
+    asset_rules = controls["automatic_asset_rules"]
+    return render_run_opening(
+        handoff=getattr(args, "_handoff", None),
+        rules=rules,
+        deadline=deadline,
+        has_tree=has_tree,
+        has_prior_notes=has_prior_notes,
+        has_platform=flags["has_platform"],
+        artifact=artifact,
+        entry=entry,
+        has_gm_memo=False,
+        has_dev_brief=has_dev_brief,
+        subagent_info=(args.subagent_name, subagent_model) if (subagent_model and sk_bundle.subagent_extensions) else None,
+        has_async_runtime=bool(sk_bundle.runtime_extensions),
+        early_finish=args.early_finish,
+        has_search=flags["has_search"],
+        has_fetch=flags["has_fetch"],
+        has_paper=flags["has_paper"],
+        has_assets=flags["has_assets"],
+        automatic_assets=flags["auto_assets"],
+        remote_assets=bool(asset_rules and asset_rules["allow_remote_fetch"]),
+        has_batch_llm=controls["batch_llm"]["enabled"],
+        has_prior_art=sk_bundle.has_prior_art,
+        has_dr=flags["has_dr"],
+        dr_providers=nr_ctrl["l3_dr"]["allowed_providers"],
+        dr_default_provider=nr_ctrl["l3_dr"]["default_provider"],
+        dr_allow_follow_up=nr_ctrl["l3_dr"]["allow_follow_up"],
+        has_egress=flags["has_egress"],
+        egress_allow_public=flags["egress_allow_public"],
+        goal_text=sk_bundle.goal_text,
+        alt_worker_info=flags["alt_worker_info"],
+        has_gpu_borrow=flags["has_gpu_borrow"],
+        gpu_borrow_mode=gpu_borrow_mode,
+        gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle_serving,
+        gpu_borrow_max_concurrent_jobs=gpu_borrow_max_concurrent_jobs,
+        eval_needs_oof=flags["eval_needs_oof"],
+        eval_needs_test_pred=flags["eval_needs_test_pred"],
+        platform_policy=platform_policy,
+        type_c=task.type_c if task else None,
+        restored=restored,
+        started_at=started_at,
+    )
+
+
 def render_run_opening(
     *,
     rules,
-    deadline,
-    has_tree,
-    has_platform,
-    artifact,
-    entry,
-    has_prior_notes: bool = False,
-    has_gm_memo=False,
-    has_dev_brief=False,
-    subagent_info=None,
-    has_async_runtime=True,
-    early_finish="allow",
-    has_search=False,
-    has_fetch=False,
-    has_paper=False,
-    has_assets=False,
-    automatic_assets=False,
-    has_prior_art=False,
-    has_dr=False,
-    dr_providers=DR_PROVIDERS,
-    dr_default_provider=LIVE_DEFAULT_DR_PROVIDER,
-    dr_allow_follow_up=True,
-    remote_assets=False,
-    has_batch_llm=False,
-    has_egress=False,
-    egress_allow_public=False,
-    goal_text=None,
-    alt_worker_info=None,
-    has_gpu_borrow=False,
-    gpu_borrow_mode="dedicated",
-    gpu_borrow_allow_idle_serving=False,
-    gpu_borrow_max_concurrent_jobs=1,
-    eval_needs_oof=False,
-    eval_needs_test_pred=False,
     platform_policy=None,
     type_c=None,
-    task_round_id=None,
     handoff=None,
     restored=False,
-    started_at=None,
+    **opening_kwargs,
 ):
     """Single source of truth for OPENING.md (used identically by --preflight-only and actual launch)."""
-    if task_round_id == "ntl-oot15-v2.1":
-        # The validation lock still binds the original rules. Launch policy supplies all platform authorization text.
-        rules = (
-            "## 赛题规则\n"
-            "- `name-that-llm` 是 18 类文本来源分类。主分为 `ba15_per_row`，"
-            "辅分为 `f1_18_per_row`，概率护栏为 `ll18_per_row`。\n"
-            "- `oof.csv` 须逐篇独立推理。盲测数据仅用于评测，"
-            "禁止跨样本耦合、用盲测数据训练、微调、校准或选择阈值。\n"
-            "- 同时交付 `test_pred.csv`。笔记本须在 Kaggle 双 T4 离线运行，输出 `submission.parquet`（列为 `id,model`）。\n"
-            "- 禁止探查或泄露宿主真值、私有路径、账号标识及凭据。"
-            "数据与文件细则见 `/inputs/ntl-oot15-v2-pack/DEV_BRIEF.md`。"
-        )
-    elif type_c:
+    if type_c:
         rules = rules.replace(str(STATE.parent), "the private Host state directory")
         if MAIN_ACCOUNT_NAME not in (platform_policy or {}).get("account_order", ()):
             rules = rules.replace(f" `{MAIN_ACCOUNT_NAME}`", "")
@@ -196,42 +257,9 @@ def render_run_opening(
         rules += "\n本轮从科研文件快照开启新会话。原轮客观评测见 /inputs/gen2/history.json，历史成绩不计入本轮。\n"
     return opening(
         rules=rules,
-        deadline=deadline,
-        has_tree=has_tree,
-        has_prior_notes=has_prior_notes,
-        has_platform=has_platform,
-        artifact=artifact,
-        entry=entry,
-        has_gm_memo=has_gm_memo,
-        has_dev_brief=has_dev_brief,
-        subagent_info=subagent_info,
-        has_async_runtime=has_async_runtime,
-        early_finish=early_finish,
-        has_search=has_search,
-        has_fetch=has_fetch,
-        has_paper=has_paper,
-        has_assets=has_assets,
-        automatic_assets=automatic_assets,
-        has_prior_art=has_prior_art,
-        has_dr=has_dr,
-        dr_providers=dr_providers,
-        dr_default_provider=dr_default_provider,
-        dr_allow_follow_up=dr_allow_follow_up,
-        remote_assets=remote_assets,
-        has_batch_llm=has_batch_llm,
-        has_egress=has_egress,
-        egress_allow_public=egress_allow_public,
-        goal_text=goal_text,
-        alt_worker_info=alt_worker_info,
-        has_gpu_borrow=has_gpu_borrow,
-        gpu_borrow_mode=gpu_borrow_mode,
-        gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle_serving,
-        gpu_borrow_max_concurrent_jobs=gpu_borrow_max_concurrent_jobs,
-        eval_needs_oof=eval_needs_oof,
-        eval_needs_test_pred=eval_needs_test_pred,
         platform_policy=platform_policy,
         type_c_source_bytes=int(type_c.get("max_kernel_source_bytes", 950_000)) if type_c else None,
-        started_at=started_at,
+        **opening_kwargs,
     ) + ("\n\n" + handoff["note"] + "\n" if handoff else "")
 
 
@@ -409,25 +437,34 @@ def apply_profile_to_args(args, profile: dict):
     return args
 
 
+def _validate_resume_model_consistency(args, task) -> None:
+    """Generic fail-closed resume check: frozen JUDGE.json model must match current task contract."""
+    if task is None or not getattr(args, "resume", False) or getattr(args, "task", None) != "kaggle":
+        return
+    if not args.run_dir:
+        raise ValueError("resume requires run_dir")
+    profile = getattr(args, "_profile", None) or {}
+    directory = Path(args.run_dir).resolve()
+    original = (profile.get("startpoint") or {}).get("resume_run_dir")
+    if original and Path(original).resolve() != directory:
+        raise ValueError("resume_run_dir_mismatch")
+    private = private_directory_readonly(Path(args.state_root) / identifier(directory.name))
+    frozen = read_object(private / "JUDGE.json", "frozen judge policy").get("kaggle")
+    if not isinstance(frozen, dict) or not frozen.get("model") or frozen["model"] != task.model:
+        raise ValueError("resume_model_mismatch: frozen JUDGE and current contract differ")
+    req_model = getattr(args, "model", None)
+    if req_model and str(req_model).strip() != frozen["model"]:
+        raise ValueError("resume_model_mismatch: requested model differs from frozen JUDGE")
+
+
 def _validate_astra63(args, task):
-    """Check the director on both preflight and live paths before any GPU lease."""
+    """Check gpt-6.3-astra director guardrails on both preflight and live paths before any GPU lease."""
     model = "gpt-6.3-astra"
     profile = getattr(args, "_profile", None) or {}
     batch = profile.get("batch_llm") or {}
     if (batch.get("enabled", getattr(args, "batch_llm_enabled", False))
             and str(batch.get("model", getattr(args, "batch_llm_model", ""))).strip() == model):
         raise ValueError("astra63_batch_forbidden")
-    if task is not None and getattr(args, "resume", False) and args.task == "kaggle":
-        if not args.run_dir:
-            raise ValueError("resume requires run_dir")
-        directory = Path(args.run_dir).resolve()
-        original = (profile.get("startpoint") or {}).get("resume_run_dir")
-        if original and Path(original).resolve() != directory:
-            raise ValueError("resume_run_dir_mismatch")
-        private = private_directory_readonly(Path(args.state_root) / identifier(directory.name))
-        frozen = read_object(private / "JUDGE.json", "frozen judge policy").get("kaggle")
-        if not isinstance(frozen, dict) or not frozen.get("model") or frozen["model"] != task.model:
-            raise ValueError("resume_model_mismatch: frozen JUDGE and current contract differ")
     if task is not None and getattr(args, "subagent_model", None) == model:
         raise ValueError("astra63_primary_only")
     if task is None or model not in (getattr(args, "model", None), getattr(task, "model", None)):
@@ -462,6 +499,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
     """Resolve authoritative L1/L2/L3, startpoint, tree writeback, and submission account controls."""
     profile = getattr(args, "_profile", None)
     eff_task = task or (binding.task if binding is not None else None)
+    _validate_resume_model_consistency(args, eff_task)
     _validate_astra63(args, eff_task)
     is_research_line = bool(
         (profile is not None and profile.get("line") == "rsi-research")
@@ -677,8 +715,7 @@ def resolve_launch_controls(args, *, binding=None, task=None):
 
     # 4c. Director-only heterogeneous alt-worker (Phanthy 8789 Pro half-credit claude-opus-5-5 default, strictly locked to Phanthy 8789)
     if profile is not None:
-        eff_profile = _apply_kaggle_alt_worker_profile_default(profile)
-        raw_alt = _enforce_locked_alt_worker_cfg(dict(eff_profile.get("alt_worker") or {}), check_key_dir=True)
+        raw_alt = _enforce_locked_alt_worker_cfg(dict(profile.get("alt_worker") or {}), check_key_dir=True)
         alt_resolved = {
             **raw_alt,
             "enabled": bool(raw_alt.get("enabled", False) and external_allowed),

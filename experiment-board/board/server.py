@@ -43,7 +43,7 @@ class ExperimentBoardHTTPServer(ThreadingHTTPServer):
         web_dir: Path,
     ) -> None:
         self.store = store
-        self.experiments = ExperimentIndex()
+        self.experiments = ExperimentIndex(store=store)
         self.phanthy_quota = PhanthyQuotaService()
         if hasattr(store, "_launcher") and store._launcher is not None:
             store._launcher.phanthy_quota_provider = lambda: self.phanthy_quota
@@ -303,6 +303,68 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
                 return HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported_charset"
         return None
 
+    def _send_store_result(
+        self,
+        res: Any,
+        err: Optional[str],
+        status_code: int,
+        fallback_err: str,
+        *,
+        head_only: bool = False,
+    ) -> None:
+        if err or res is None:
+            self._send_json(status_code, {"ok": False, "error": err or fallback_err}, head_only=head_only)
+            return
+        self._send_json(status_code, res, head_only=head_only)
+
+    def _parse_launcher_bundle_query(
+        self, query: Dict[str, list[str]]
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Any], Optional[str]]:
+        mem_spec, mem_q_err = self._parse_memory_query((query.get("memory") or [""])[0])
+        if mem_q_err:
+            return None, None, mem_q_err
+        params: Dict[str, Any] = {
+            "target_id": (query.get("target_id") or [""])[0].strip(),
+            "startpoint_id": (query.get("startpoint_id") or [""])[0].strip() or None,
+            "default_skills": self._parse_opt_bool_query((query.get("default_skills") or [""])[0]),
+            "tree_enabled": self._parse_opt_bool_query((query.get("tree_enabled") or [""])[0]),
+            "tree_source_id": (query.get("tree_source_id") or [""])[0].strip() or None,
+            "isolate_cache": self._parse_opt_bool_query((query.get("isolate_cache") or [""])[0]),
+            "dev_brief_id": (query.get("dev_brief_id") or [""])[0].strip() or None,
+        }
+        return params, mem_spec, None
+
+    def _serve_run_detail(self, store: BoardStateStore, run_id: str, *, head_only: bool) -> None:
+        if not run_id:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
+            return
+        detail = store.get_run_detail(run_id)
+        if detail is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
+            return
+        self._send_json(HTTPStatus.OK, detail, head_only=head_only)
+
+    def _serve_run_logs(
+        self, store: BoardStateStore, run_id: str, query: Dict[str, list[str]], *, head_only: bool
+    ) -> None:
+        if not run_id:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
+            return
+        source = (query.get("source") or ["events"])[0]
+        tail_raw = (query.get("tail") or ["120"])[0]
+        try:
+            tail = int(tail_raw)
+        except ValueError:
+            tail = 120
+        data, err = store.get_run_logs(run_id=run_id, source=source, tail=tail)
+        if err == "run_not_found":
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
+            return
+        if err == "invalid_log_source":
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_log_source"}, head_only=head_only)
+            return
+        self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
+
     def _handle_api(self, path: str, query: Dict[str, list[str]], head_only: bool) -> None:
         store: BoardStateStore = self.server.store  # type: ignore[attr-defined]
 
@@ -436,96 +498,30 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/api/launcher/bundle":
+        if path in ("/api/launcher/bundle", "/api/launcher/bundle/file"):
             if not self._enforce_operator_read_auth(head_only=head_only):
                 return
-            target_id = (query.get("target_id") or [""])[0].strip()
-            startpoint_id = (query.get("startpoint_id") or [""])[0].strip() or None
-            default_skills = self._parse_opt_bool_query((query.get("default_skills") or [""])[0])
-            tree_enabled = self._parse_opt_bool_query((query.get("tree_enabled") or [""])[0])
-            tree_source_id = (query.get("tree_source_id") or [""])[0].strip() or None
-            isolate_cache = self._parse_opt_bool_query((query.get("isolate_cache") or [""])[0])
-            dev_brief_id = (query.get("dev_brief_id") or [""])[0].strip() or None
-            mem_spec, mem_q_err = self._parse_memory_query((query.get("memory") or [""])[0])
-            if mem_q_err:
-                self._send_bundle_error(mem_q_err, head_only=head_only)
+            params, mem_spec, mem_q_err = self._parse_launcher_bundle_query(query)
+            if mem_q_err or params is None:
+                self._send_bundle_error(mem_q_err or "invalid_memory_spec", head_only=head_only)
                 return
+            is_file = path.endswith("/file")
+            if is_file:
+                params["section_id"] = (query.get("section") or [""])[0].strip()
+                params["rel_path"] = (query.get("path") or [""])[0].strip()
             if mem_spec is not None and hasattr(store, "_launcher"):
                 gen2_runs = self._refresh_gen2_runs_from_store(store)
-                data, err = inspect_launcher_bundle(
+                fn = read_launcher_bundle_file if is_file else inspect_launcher_bundle
+                data, err = fn(
                     store._launcher,
                     gen2_runs=gen2_runs,
-                    default_skills_dir=Path(getattr(store.config, "default_skills_dir", "/mnt/zt/disk4/runtimes/rsi-skills-2.0.0")),
-                    target_id=target_id,
-                    startpoint_id=startpoint_id,
-                    default_skills=default_skills,
-                    tree_enabled=tree_enabled,
-                    dev_brief_id=dev_brief_id,
-                    tree_source_id=tree_source_id,
-                    isolate_cache=isolate_cache,
+                    default_skills_dir=getattr(store.config, "default_skills_dir", None),
                     memory_spec=mem_spec,
+                    **params,
                 )
             else:
-                data, err = store.get_launcher_bundle(
-                    target_id=target_id,
-                    startpoint_id=startpoint_id,
-                    default_skills=default_skills,
-                    tree_enabled=tree_enabled,
-                    dev_brief_id=dev_brief_id,
-                    tree_source_id=tree_source_id,
-                    isolate_cache=isolate_cache,
-                )
-            if err:
-                self._send_bundle_error(err, head_only=head_only)
-                return
-            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
-            return
-
-        if path == "/api/launcher/bundle/file":
-            if not self._enforce_operator_read_auth(head_only=head_only):
-                return
-            target_id = (query.get("target_id") or [""])[0].strip()
-            section_id = (query.get("section") or [""])[0].strip()
-            rel_path = (query.get("path") or [""])[0].strip()
-            startpoint_id = (query.get("startpoint_id") or [""])[0].strip() or None
-            default_skills = self._parse_opt_bool_query((query.get("default_skills") or [""])[0])
-            tree_enabled = self._parse_opt_bool_query((query.get("tree_enabled") or [""])[0])
-            tree_source_id = (query.get("tree_source_id") or [""])[0].strip() or None
-            isolate_cache = self._parse_opt_bool_query((query.get("isolate_cache") or [""])[0])
-            dev_brief_id = (query.get("dev_brief_id") or [""])[0].strip() or None
-            mem_spec, mem_q_err = self._parse_memory_query((query.get("memory") or [""])[0])
-            if mem_q_err:
-                self._send_bundle_error(mem_q_err, head_only=head_only)
-                return
-            if mem_spec is not None and hasattr(store, "_launcher"):
-                gen2_runs = self._refresh_gen2_runs_from_store(store)
-                data, err = read_launcher_bundle_file(
-                    store._launcher,
-                    gen2_runs=gen2_runs,
-                    default_skills_dir=Path(getattr(store.config, "default_skills_dir", "/mnt/zt/disk4/runtimes/rsi-skills-2.0.0")),
-                    target_id=target_id,
-                    section_id=section_id,
-                    rel_path=rel_path,
-                    startpoint_id=startpoint_id,
-                    default_skills=default_skills,
-                    tree_enabled=tree_enabled,
-                    dev_brief_id=dev_brief_id,
-                    tree_source_id=tree_source_id,
-                    isolate_cache=isolate_cache,
-                    memory_spec=mem_spec,
-                )
-            else:
-                data, err = store.get_launcher_bundle_file(
-                    target_id=target_id,
-                    section_id=section_id,
-                    rel_path=rel_path,
-                    startpoint_id=startpoint_id,
-                    default_skills=default_skills,
-                    tree_enabled=tree_enabled,
-                    dev_brief_id=dev_brief_id,
-                    tree_source_id=tree_source_id,
-                    isolate_cache=isolate_cache,
-                )
+                fn_store = store.get_launcher_bundle_file if is_file else store.get_launcher_bundle
+                data, err = fn_store(**params)
             if err:
                 self._send_bundle_error(err, head_only=head_only)
                 return
@@ -542,10 +538,7 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
                 action="status",
                 gen2_runs=gen2_runs,
             )
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "context_reset_status_failed"}, head_only=head_only)
-                return
-            self._send_json(status_code, res, head_only=head_only)
+            self._send_store_result(res, err, status_code, "context_reset_status_failed", head_only=head_only)
             return
 
         if path == "/api/launcher/jobs":
@@ -612,36 +605,11 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/run":
-            run_id = (query.get("id") or [""])[0].strip()
-            if not run_id:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-                return
-            detail = store.get_run_detail(run_id)
-            if detail is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-                return
-            self._send_json(HTTPStatus.OK, detail, head_only=head_only)
+            self._serve_run_detail(store, (query.get("id") or [""])[0].strip(), head_only=head_only)
             return
 
         if path == "/api/run/logs":
-            run_id = (query.get("id") or [""])[0].strip()
-            if not run_id:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-                return
-            source = (query.get("source") or ["events"])[0]
-            tail_raw = (query.get("tail") or ["120"])[0]
-            try:
-                tail = int(tail_raw)
-            except ValueError:
-                tail = 120
-            data, err = store.get_run_logs(run_id=run_id, source=source, tail=tail)
-            if err == "run_not_found":
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-                return
-            if err == "invalid_log_source":
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_log_source"}, head_only=head_only)
-                return
-            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
+            self._serve_run_logs(store, (query.get("id") or [""])[0].strip(), query, head_only=head_only)
             return
 
         if path.startswith("/api/runs/"):
@@ -662,34 +630,11 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             if rest.endswith("/logs"):
                 raw_id = rest[: -len("/logs")]
                 run_id = urllib.parse.unquote(raw_id).strip("/")
-                if not run_id or "/" in run_id:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-                    return
-                source = (query.get("source") or ["events"])[0]
-                tail_raw = (query.get("tail") or ["120"])[0]
-                try:
-                    tail = int(tail_raw)
-                except ValueError:
-                    tail = 120
-                data, err = store.get_run_logs(run_id=run_id, source=source, tail=tail)
-                if err == "run_not_found":
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-                    return
-                if err == "invalid_log_source":
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_log_source"}, head_only=head_only)
-                    return
-                self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
+                self._serve_run_logs(store, "" if "/" in run_id else run_id, query, head_only=head_only)
                 return
 
             run_id = urllib.parse.unquote(rest).strip("/")
-            if not run_id or "/" in run_id:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-                return
-            detail = store.get_run_detail(run_id)
-            if detail is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-                return
-            self._send_json(HTTPStatus.OK, detail, head_only=head_only)
+            self._serve_run_detail(store, "" if "/" in run_id else run_id, head_only=head_only)
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"}, head_only=head_only)
@@ -873,10 +818,7 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
             res, err, status_code = store.generate_overview_running_ai_summary(
                 refresh=bool(body.get("refresh", False)),
             )
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "ai_summary_upstream_failed"})
-                return
-            self._send_json(status_code, res)
+            self._send_store_result(res, err, status_code, "ai_summary_upstream_failed")
             return
 
         if is_run_ai_summary_post:
@@ -893,54 +835,25 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
                 run_id,
                 refresh=bool(body.get("refresh", False)),
             )
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "ai_summary_upstream_failed"})
-                return
-            self._send_json(status_code, res)
+            self._send_store_result(res, err, status_code, "ai_summary_upstream_failed")
             return
 
         if path == "/api/launcher/auth/verify":
             self._send_json(HTTPStatus.OK, {"ok": True, **auth_state})
             return
 
-        if path == "/api/launcher/views":
-            res, err, status_code = store.save_launcher_view(body)
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "save_view_failed"})
-                return
-            self._send_json(status_code, res)
-            return
-
-        if path == "/api/launcher/views/delete":
-            res, err, status_code = store.delete_launcher_view(body)
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "delete_view_failed"})
-                return
-            self._send_json(status_code, res)
-            return
-
-        if path == "/api/launcher/templates":
-            res, err, status_code = store.save_launcher_template(body)
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "save_template_failed"})
-                return
-            self._send_json(status_code, res)
-            return
-
-        if path == "/api/launcher/templates/delete":
-            res, err, status_code = store.delete_launcher_template(body)
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "delete_template_failed"})
-                return
-            self._send_json(status_code, res)
-            return
-
-        if path == "/api/launcher/alerts/read":
-            res, err, status_code = store.mark_launcher_alerts_read(body)
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "alerts_read_failed"})
-                return
-            self._send_json(status_code, res)
+        simple_post_dispatch = {
+            "/api/launcher/views": (store.save_launcher_view, "save_view_failed"),
+            "/api/launcher/views/delete": (store.delete_launcher_view, "delete_view_failed"),
+            "/api/launcher/templates": (store.save_launcher_template, "save_template_failed"),
+            "/api/launcher/templates/delete": (store.delete_launcher_template, "delete_template_failed"),
+            "/api/launcher/alerts/read": (store.mark_launcher_alerts_read, "alerts_read_failed"),
+            "/api/launcher/preflight": (store.preflight_launcher, "preflight_failed"),
+        }
+        if path in simple_post_dispatch:
+            fn, fallback_err = simple_post_dispatch[path]
+            res, err, status_code = fn(body)
+            self._send_store_result(res, err, status_code, fallback_err)
             return
 
         if path == "/api/harvest/submit":
@@ -957,14 +870,6 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
                 self._send_json(status_code, resp)
                 return
             self._send_json(status_code, {"ok": True, "job": job})
-            return
-
-        if path == "/api/launcher/preflight":
-            plan, err, status_code = store.preflight_launcher(body)
-            if err or plan is None:
-                self._send_json(status_code, {"ok": False, "error": err or "preflight_failed"})
-                return
-            self._send_json(status_code, plan)
             return
 
         if path == "/api/launcher/start":
@@ -988,10 +893,7 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
                 text=str(body.get("text") or ""),
                 sender="owner",
             )
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "note_failed"})
-                return
-            self._send_json(status_code, res)
+            self._send_store_result(res, err, status_code, "note_failed")
             return
 
         if path == "/api/launcher/context-reset":
@@ -1006,10 +908,7 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
                 request_id=str(body.get("request_id") or "") or None,
                 gen2_runs=gen2_runs,
             )
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "context_reset_failed"})
-                return
-            self._send_json(status_code, res)
+            self._send_store_result(res, err, status_code, "context_reset_failed")
             return
 
         if path == "/api/launcher/stop":
@@ -1018,10 +917,7 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
                 confirm=body.get("confirm") is True,
                 reason=str(body.get("reason") or "owner_board_stop"),
             )
-            if err or res is None:
-                self._send_json(status_code, {"ok": False, "error": err or "stop_failed"})
-                return
-            self._send_json(status_code, res)
+            self._send_store_result(res, err, status_code, "stop_failed")
             return
 
     def do_PUT(self) -> None:

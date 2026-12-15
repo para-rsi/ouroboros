@@ -40,7 +40,15 @@ from .common import (
     validate_single_segment,
     verify_run_sealed_exit,
 )
-from .post_run_ledger import UNSUPPORTED_MEMORY_TASKS, read_publish_state, readonly_shared_lock
+from .post_run_ledger import (
+    GENERATIONS_DIRNAME,
+    UNSUPPORTED_MEMORY_TASKS,
+    publish_lock_path,
+    read_publish_state,
+    readonly_shared_lock,
+    resolve_u_local_generation,
+    resolve_u_local_root_for_artifact,
+)
 
 MEMORY_MERGE_MANIFEST_SCHEMA = "memory-merge-manifest-v1"
 DEFAULT_MAX_TREE_BYTES = 24_576
@@ -640,22 +648,28 @@ def merge_memory_sources(
         tree_path = str(raw_src["tree_path"]) if raw_src.get("tree_path") else None
         tree_sha = str(raw_src["tree_sha256"]) if raw_src.get("tree_sha256") else None
 
+        def _manifest_source_entry(
+            status: str,
+            *,
+            m_tree_path: str | None = None,
+            m_tree_sha256: str | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "source_id": sid,
+                "run_id": run_id,
+                "source_kind": src_kind,
+                "parts": parts,
+                "semantic_ruler_id": ruler_id,
+                "tree_path": m_tree_path,
+                "tree_sha256": m_tree_sha256,
+                "brief_path": brief_path,
+                "brief_sha256": brief_sha,
+                "status": status,
+            }
+
         if not wants_tree:
             # Non-tree source: preserved verbatim in `manifest["sources"]`, NOT validated as a tree!
-            manifest_sources.append(
-                {
-                    "source_id": sid,
-                    "run_id": run_id,
-                    "source_kind": src_kind,
-                    "parts": parts,
-                    "semantic_ruler_id": ruler_id,
-                    "tree_path": None,
-                    "tree_sha256": None,
-                    "brief_path": brief_path,
-                    "brief_sha256": brief_sha,
-                    "status": "non_tree_source",
-                }
-            )
+            manifest_sources.append(_manifest_source_entry("non_tree_source"))
             continue
 
         if raw_src.get("revoked") is True:
@@ -673,18 +687,7 @@ def merge_memory_sources(
                     }
                 )
             manifest_sources.append(
-                {
-                    "source_id": sid,
-                    "run_id": run_id,
-                    "source_kind": src_kind,
-                    "parts": parts,
-                    "semantic_ruler_id": ruler_id,
-                    "tree_path": None,
-                    "tree_sha256": None,
-                    "brief_path": brief_path,
-                    "brief_sha256": brief_sha,
-                    "status": "no_u_local" if miss_reason == "missing_u_local" else "missing_tree",
-                }
+                _manifest_source_entry("no_u_local" if miss_reason == "missing_u_local" else "missing_tree")
             )
             continue
 
@@ -704,18 +707,11 @@ def merge_memory_sources(
 
         eff_tree_sha = tree_sha or sha256_bytes(tree_text.encode("utf-8"))
         manifest_sources.append(
-            {
-                "source_id": sid,
-                "run_id": run_id,
-                "source_kind": src_kind,
-                "parts": parts,
-                "semantic_ruler_id": ruler_id,
-                "tree_path": tree_path,
-                "tree_sha256": eff_tree_sha,
-                "brief_path": brief_path,
-                "brief_sha256": brief_sha,
-                "status": "contract" if src_kind == "contract" else "ok",
-            }
+            _manifest_source_entry(
+                "contract" if src_kind == "contract" else "ok",
+                m_tree_path=tree_path,
+                m_tree_sha256=eff_tree_sha,
+            )
         )
         active_tree_sources.append(
             {
@@ -754,6 +750,17 @@ def merge_memory_sources(
     total_raw_entries = 0
     dedup_merged_count = 0
 
+    def _new_merged_item(entry_id: str | None, sec: str, raw_txt: str, norm: str, sid: str) -> dict[str, Any]:
+        return {
+            "entry_id": entry_id,
+            "section": sec,
+            "conflict": False,
+            "raw_text": raw_txt,
+            "normalized": norm,
+            "source_ids": [sid],
+            "variants": [{"normalized": norm, "raw_text": raw_txt, "source_ids": [sid]}],
+        }
+
     for tsrc in active_tree_sources:
         sid = tsrc["source_id"]
         parsed = _parse_tree_markdown(tsrc["tree_text"])
@@ -769,17 +776,7 @@ def merge_memory_sources(
             if eid is not None:
                 if eid not in index_by_id:
                     index_by_id[eid] = len(merged_items)
-                    merged_items.append(
-                        {
-                            "entry_id": eid,
-                            "section": sec,
-                            "conflict": False,
-                            "raw_text": raw_txt,
-                            "normalized": norm,
-                            "source_ids": [sid],
-                            "variants": [{"normalized": norm, "raw_text": raw_txt, "source_ids": [sid]}],
-                        }
-                    )
+                    merged_items.append(_new_merged_item(eid, sec, raw_txt, norm, sid))
                 else:
                     existing = merged_items[index_by_id[eid]]
                     matched_variant = None
@@ -808,17 +805,7 @@ def merge_memory_sources(
                     dedup_merged_count += 1
                 else:
                     index_by_norm_no_id[norm] = len(merged_items)
-                    merged_items.append(
-                        {
-                            "entry_id": None,
-                            "section": sec,
-                            "conflict": False,
-                            "raw_text": raw_txt,
-                            "normalized": norm,
-                            "source_ids": [sid],
-                            "variants": [{"normalized": norm, "raw_text": raw_txt, "source_ids": [sid]}],
-                        }
-                    )
+                    merged_items.append(_new_merged_item(None, sec, raw_txt, norm, sid))
 
     conflicts_meta = [
         {"entry_id": it["entry_id"], "sources": list(it["source_ids"])}
@@ -1111,16 +1098,7 @@ def merge_memory_from_paths(
         brief_path: Path | None = Path(brief_path_raw) if brief_path_raw else None
 
         if u_dir is None and tree_path is not None and tree_path.name == "TREE_NEXT.md" and (tree_path.parent / "U_REPORT.json").exists():
-            u_dir = tree_path.parent
-        if tree_path is None and u_dir is not None and "tree" in parts:
-            cand_tree = u_dir / "TREE_NEXT.md"
-            if cand_tree.exists():
-                tree_path = cand_tree
-        if brief_path is None and u_dir is not None and "brief" in parts:
-            cand_brief = u_dir / "DEV_BRIEF_NEXT.md"
-            if cand_brief.exists():
-                brief_path = cand_brief
-
+            u_dir = resolve_u_local_root_for_artifact(tree_path)
         # Determine source metadata (ruler, lane, task, revocation, publish_authorized) under shared lock when u-local exists
         ruler_id = str(raw_src.get("semantic_ruler_id") or raw_src.get("ruler_id") or "").strip() or None
         src_lane = str(raw_src.get("lane")) if raw_src.get("lane") is not None else None
@@ -1130,6 +1108,7 @@ def merge_memory_from_paths(
         brief_sha: str | None = None
         missing_tree_reason: str | None = None
         revoked = False
+        global_revoked = False
 
         if u_dir is not None:
             if not u_dir.exists():
@@ -1143,10 +1122,32 @@ def merge_memory_from_paths(
                 lock_p = u_dir.parent / f".{u_dir.name}.publish.lock"
                 with readonly_shared_lock(lock_p):
                     pub_state = read_publish_state(u_dir)
-                    if "tree" in parts and (pub_state.get("tree_revoked") or pub_state.get("revoked")):
+                    global_revoked = bool(pub_state.get("revoked") or pub_state.get("invalid_state_file"))
+                    if global_revoked or ("tree" in parts and pub_state.get("tree_revoked")):
                         revoked = True
 
-                    urep_p = u_dir / "U_REPORT.json"
+                    gen = resolve_u_local_generation(u_dir, allow_legacy_flat=True)
+                    if not gen["ok"]:
+                        if (u_dir / "CURRENT.json").exists() or (u_dir / "CURRENT.json").is_symlink():
+                            return {
+                                "status": "blocked",
+                                "blocked_reason": f"source_current_pointer_invalid:{gen.get('error_code')}",
+                                "source_id": sid,
+                            }
+                        payload_dir = u_dir
+                    else:
+                        payload_dir = Path(gen["payload_dir"])
+
+                    if tree_path is None and "tree" in parts:
+                        cand_tree = payload_dir / "TREE_NEXT.md"
+                        if cand_tree.exists():
+                            tree_path = cand_tree
+                    if brief_path is None and "brief" in parts:
+                        cand_brief = payload_dir / "DEV_BRIEF_NEXT.md"
+                        if cand_brief.exists():
+                            brief_path = cand_brief
+
+                    urep_p = payload_dir / "U_REPORT.json"
                     if urep_p.is_file() and not urep_p.is_symlink():
                         try:
                             urep = read_json_object(urep_p)
@@ -1161,7 +1162,7 @@ def merge_memory_from_paths(
                         if not ruler_id and isinstance(urep.get("semantic_ruler_id"), str) and urep["semantic_ruler_id"].strip():
                             ruler_id = urep["semantic_ruler_id"].strip()
 
-                    t0p_p = u_dir / "T0_PROMOTION.json"
+                    t0p_p = payload_dir / "T0_PROMOTION.json"
                     if not ruler_id and t0p_p.is_file() and not t0p_p.is_symlink():
                         try:
                             t0p = read_json_object(t0p_p)
@@ -1170,7 +1171,7 @@ def merge_memory_from_paths(
                         except Exception:
                             pass
 
-                    pub_meta_p = u_dir / "PUBLISH_META.json"
+                    pub_meta_p = payload_dir / "PUBLISH_META.json"
                     if "tree" in parts and pub_meta_p.is_file() and not pub_meta_p.is_symlink():
                         try:
                             pmeta = read_json_object(pub_meta_p)
@@ -1200,13 +1201,15 @@ def merge_memory_from_paths(
             elif not _check_path_allowed(tree_path, allowed_roots_tuple):
                 return {"status": "blocked", "blocked_reason": "source_outside_allowed_roots", "source_id": sid}
             else:
-                pub_state = read_publish_state(tree_path.parent)
-                if pub_state.get("tree_revoked") or pub_state.get("revoked"):
-                    revoked = True
-                else:
-                    raw_bytes = tree_path.read_bytes()
-                    tree_text = raw_bytes.decode("utf-8")
-                    tree_sha = sha256_bytes(raw_bytes)
+                owner_u = resolve_u_local_root_for_artifact(tree_path)
+                with readonly_shared_lock(owner_u.parent / f".{owner_u.name}.publish.lock"):
+                    pub_state = read_publish_state(owner_u)
+                    if pub_state.get("tree_revoked") or pub_state.get("revoked") or pub_state.get("invalid_state_file"):
+                        revoked = True
+                    else:
+                        raw_bytes = tree_path.read_bytes()
+                        tree_text = raw_bytes.decode("utf-8")
+                        tree_sha = sha256_bytes(raw_bytes)
         elif "tree" in parts:
             missing_tree_reason = "missing_u_local" if u_dir_raw is None else "missing_tree_next"
 
@@ -1237,7 +1240,15 @@ def merge_memory_from_paths(
 
         # Check brief
         if "brief" in parts:
-            if brief_path is not None and brief_path.is_file() and not brief_path.is_symlink():
+            if global_revoked:
+                missing_parts.append(
+                    {
+                        "part": "brief",
+                        "reason": "revoked",
+                        "detail": "Selected source is globally revoked in PUBLISH_STATE.json.",
+                    }
+                )
+            elif brief_path is not None and brief_path.is_file() and not brief_path.is_symlink():
                 if not _check_path_allowed(brief_path, allowed_roots_tuple):
                     return {"status": "blocked", "blocked_reason": "source_outside_allowed_roots", "source_id": sid}
                 brief_sha = sha256_file(brief_path)
@@ -1417,6 +1428,46 @@ def verify_merged_memory_bundle(
     if expected_ruler_id is not None and manifest.get("expected_ruler_id") != expected_ruler_id:
         errors.append("manifest_expected_ruler_mismatch")
 
+    def _verify_manifest_source_tree(tree_p: Path, *, expected_sha: Any, sid: str, missing_code: str) -> None:
+        is_u_local_tree = (
+            tree_p.parent.name == "u-local"
+            or (tree_p.parent.parent.name == GENERATIONS_DIRNAME and tree_p.parent.parent.parent.name == "u-local")
+        )
+        if is_u_local_tree:
+            u_root = resolve_u_local_root_for_artifact(tree_p)
+            with readonly_shared_lock(publish_lock_path(u_root)):
+                pstate = read_publish_state(u_root)
+                if pstate.get("invalid_state_file") or pstate.get("tree_revoked") or pstate.get("revoked"):
+                    errors.append(f"source_tree_revoked:{sid}")
+                    return
+                gen_info = resolve_u_local_generation(u_root, allow_legacy_flat=True)
+                if not gen_info["ok"] or gen_info["payload_dir"] is None:
+                    errors.append(f"source_tree_invalid_generation:{sid}")
+                    return
+                if not tree_p.is_file() or tree_p.is_symlink():
+                    errors.append(f"{missing_code}:{sid}")
+                    return
+                expected_active = Path(gen_info["payload_dir"]) / tree_p.name
+                try:
+                    if tree_p.resolve(strict=True) != expected_active.resolve(strict=True):
+                        errors.append(f"source_tree_generation_mismatch:{sid}")
+                        return
+                except OSError:
+                    errors.append(f"{missing_code}:{sid}")
+                    return
+                if sha256_file(tree_p) != expected_sha:
+                    errors.append(f"source_tree_drift:{sid}")
+            return
+
+        if not tree_p.is_file() or tree_p.is_symlink():
+            errors.append(f"{missing_code}:{sid}")
+        elif sha256_file(tree_p) != expected_sha:
+            errors.append(f"source_tree_drift:{sid}")
+        else:
+            pstate = read_publish_state(tree_p.parent)
+            if pstate.get("invalid_state_file") or pstate.get("tree_revoked") or pstate.get("revoked"):
+                errors.append(f"source_tree_revoked:{sid}")
+
     seen_manifest_sids: set[str] = set()
     for s in m_sources:
         if not isinstance(s, dict):
@@ -1445,24 +1496,19 @@ def verify_merged_memory_bundle(
                 exp_tp_p = Path(exp_tp)
                 if exp_sr is not None and s.get("semantic_ruler_id") != exp_sr:
                     errors.append(f"expected_tree_ruler_mismatch:{sid}")
-                if not exp_tp_p.is_file() or exp_tp_p.is_symlink():
-                    errors.append(f"expected_tree_missing:{sid}")
-                elif sha256_file(exp_tp_p) != s.get("tree_sha256"):
-                    errors.append(f"source_tree_drift:{sid}")
-                else:
-                    pstate = read_publish_state(exp_tp_p.parent)
-                    if pstate.get("tree_revoked") or pstate.get("revoked"):
-                        errors.append(f"source_tree_revoked:{sid}")
+                _verify_manifest_source_tree(
+                    exp_tp_p,
+                    expected_sha=s.get("tree_sha256"),
+                    sid=sid,
+                    missing_code="expected_tree_missing",
+                )
             elif isinstance(stree_raw, str) and stree_raw:
-                stree_p = Path(stree_raw)
-                if not stree_p.is_file() or stree_p.is_symlink():
-                    errors.append(f"source_tree_missing_on_disk:{sid}")
-                elif sha256_file(stree_p) != s.get("tree_sha256"):
-                    errors.append(f"source_tree_drift:{sid}")
-                else:
-                    pstate = read_publish_state(stree_p.parent)
-                    if pstate.get("tree_revoked") or pstate.get("revoked"):
-                        errors.append(f"source_tree_revoked:{sid}")
+                _verify_manifest_source_tree(
+                    Path(stree_raw),
+                    expected_sha=s.get("tree_sha256"),
+                    sid=sid,
+                    missing_code="source_tree_missing_on_disk",
+                )
 
     if expected_trees is not None:
         m_by_id = {str(s.get("source_id") or ""): s for s in m_sources if isinstance(s, dict)}

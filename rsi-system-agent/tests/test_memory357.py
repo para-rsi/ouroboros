@@ -443,3 +443,101 @@ def test_merged_tree_stays_read_only_on_resume(tmp_path):
     _, args = run.parse_and_validate_args(["--profile", str(tmp_path / "launch.json")])
     assert args.tree == merged and args.tree_writeback is None
     assert run.resolve_launch_controls(args)["effective_tree_writeback"] is None
+
+
+def test_item431_generations_current_pointer_freeze_lock_and_uniform_revocation(tmp_path):
+    binding = fixture_task(tmp_path, kind="type_c")
+    rid = "prev-gen-run"
+    u = tmp_path / rid / "u-local"
+    gen1 = u / "generations" / "att1-aaaaaaaaaaaaaaaa"
+    gen2 = u / "generations" / "att1-bbbbbbbbbbbbbbbb"
+    private = tmp_path / "state" / rid
+    for g, ver in ((gen1, "v1"), (gen2, "v2")):
+        (g / "readonly_notes_bundle").mkdir(parents=True)
+        (g / "TREE_NEXT.md").write_text(f"# tree {ver}\n", encoding="utf-8")
+        (g / "DEV_BRIEF_NEXT.md").write_text(f"# brief {ver}\n", encoding="utf-8")
+        (g / "readonly_notes_bundle/NOTES_REDACTED.md").write_text(f"notes {ver}\n", encoding="utf-8")
+        write_object(g / "U_REPORT.json", dict(run_id=rid, lane="live", task="kaggle", semantic_ruler_id="r1", status="ok"))
+        write_object(g / "PUBLISH_META.json", dict(run_id=rid, competition=binding.task.competition, line="kaggle", sealed=True, publish_authorized=True))
+    # Also place stale legacy flat files at root to prove corrupt CURRENT.json NEVER falls back to flat!
+    (u / "TREE_NEXT.md").write_text("# stale legacy flat\n", encoding="utf-8")
+    (u / "DEV_BRIEF_NEXT.md").write_text("# stale legacy brief\n", encoding="utf-8")
+    write_object(u / "U_REPORT.json", dict(run_id=rid, lane="live", task="kaggle", semantic_ruler_id="r1", status="ok"))
+    write_object(u / "PUBLISH_META.json", dict(run_id=rid, competition=binding.task.competition, line="kaggle", sealed=True, publish_authorized=True))
+    write_object(u / "CURRENT.json", dict(schema="u-local-current-v1", generation_id="att1-aaaaaaaaaaaaaaaa", generation_rel="generations/att1-aaaaaaaaaaaaaaaa"))
+    (private / "host").mkdir(parents=True)
+    write_object(private / "RUN.json", dict(run_id=rid, run_path=str(u.parent), phase="sealed", writer_exited_at=1))
+    write_object(private / "JUDGE.json", dict(task="kaggle", kaggle=asdict(binding.task)))
+
+    def _make_args(parts, *, payload=gen1):
+        b = dict(source_id="run:" + rid, run_id=rid)
+        if "tree" in parts:
+            b["tree_path"] = str(payload / "TREE_NEXT.md")
+        if "brief" in parts:
+            b["brief_path"] = str(payload / "DEV_BRIEF_NEXT.md")
+        if "materials" in parts:
+            b["materials"] = [dict(mount="source-A", path=str(payload / "readonly_notes_bundle"))]
+        profile = dict(
+            target=dict(competition_or_board=binding.task.competition),
+            memory=dict(sources=[dict(source_id="run:" + rid, parts=list(parts))], delivery_mode="manual"),
+            memory_bindings=[b],
+        )
+        return SimpleNamespace(
+            _profile=profile, state_root=private.parent, _startpoint_mode="warm", _startpoint_path=None,
+            dev_brief=(payload / "DEV_BRIEF_NEXT.md") if "brief" in parts else None,
+            tree=(payload / "TREE_NEXT.md") if "tree" in parts else None,
+            run_dir=tmp_path / "new-run",
+        )
+
+    # 1) Active generation resolves cleanly & freeze_lock succeeds when unchanged
+    args = _make_args(["tree", "brief", "materials"])
+    plan = memory.resolve(args, binding, None)
+    assert len(plan.pinned_u_local_sources) == 1 and plan.pinned_u_local_sources[0]["generation_id"] == "att1-aaaaaaaaaaaaaaaa"
+    with plan.freeze_lock():
+        frozen_mounts = plan.frozen_mounts(args.run_dir, resume=False)
+        assert (frozen_mounts["/inputs/source-A"] / "NOTES_REDACTED.md").read_text() == "notes v1\n"
+
+    # 2) P0-2: generation switch between resolve() and freeze_lock() is rejected fail-closed!
+    write_object(u / "CURRENT.json", dict(schema="u-local-current-v1", generation_id="att1-bbbbbbbbbbbbbbbb", generation_rel="generations/att1-bbbbbbbbbbbbbbbb"))
+    with pytest.raises(ValueError, match="generation changed"):
+        with plan.freeze_lock():
+            pass
+    # Frozen gen1 run continues unaffected while new resolve() sees gen2
+    assert (args.run_dir / "memory-materials/source-A/NOTES_REDACTED.md").read_text() == "notes v1\n"
+    plan2 = memory.resolve(_make_args(["tree", "brief", "materials"], payload=gen2), binding, None)
+
+    # 3) P0-2: revocation arriving between resolve() and freeze_lock() is rejected fail-closed!
+    write_object(u / "PUBLISH_STATE.json", dict(schema="post-run-publish-state-v1", revoked=True, tree_revoked=True, assets_revoked=True, pending_cancelled=True))
+    with pytest.raises(ValueError, match="withdrawn source"):
+        with plan2.freeze_lock():
+            pass
+
+    # 4) P0-3: uniform revocation semantics across brief/tree/materials/assets
+    for part in ("brief", "tree", "materials"):
+        with pytest.raises(ValueError, match="withdrawn source"):
+            memory.resolve(_make_args([part], payload=gen2), binding, None)
+    # tree_revoked only blocks tree; brief & materials stay allowed
+    write_object(u / "PUBLISH_STATE.json", dict(schema="post-run-publish-state-v1", revoked=False, tree_revoked=True, assets_revoked=False, pending_cancelled=False))
+    with pytest.raises(ValueError, match="withdrawn source"):
+        memory.resolve(_make_args(["tree"], payload=gen2), binding, None)
+    assert memory.resolve(_make_args(["brief", "materials"], payload=gen2), binding, None).summary["mode"] == "explicit"
+    # assets_revoked only blocks delivery/assets; brief, tree, materials stay allowed
+    write_object(u / "PUBLISH_STATE.json", dict(schema="post-run-publish-state-v1", revoked=False, tree_revoked=False, assets_revoked=True, pending_cancelled=False))
+    assert memory.resolve(_make_args(["tree", "brief", "materials"], payload=gen2), binding, None).summary["mode"] == "explicit"
+    with pytest.raises(ValueError, match="withdrawn source"):
+        memory.resolve(_make_args(["delivery"], payload=gen2), binding, None)
+    (u / "PUBLISH_STATE.json").unlink()
+
+    # 5) P1-1: corrupt CURRENT.json fails closed and NEVER falls back to legacy flat files!
+    (u / "CURRENT.json").write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError):
+        memory.resolve(_make_args(["brief"], payload=u), binding, None)
+    # Only when CURRENT.json is genuinely absent is legacy flat read-only allowed
+    (u / "CURRENT.json").unlink()
+    assert memory.resolve(_make_args(["tree", "brief"], payload=u), binding, None).summary["mode"] == "explicit"
+
+    # 6) Legacy --tree prior_notes is frozen locally (no live mount) & honors generations
+    write_object(u / "CURRENT.json", dict(schema="u-local-current-v1", generation_id="att1-bbbbbbbbbbbbbbbb", generation_rel="generations/att1-bbbbbbbbbbbbbbbb"))
+    frozen_pn = memory.freeze_legacy_prior_notes(gen2 / "TREE_NEXT.md", tmp_path / "legacy-run", resume=False)
+    assert frozen_pn == tmp_path / "legacy-run/memory-materials/prior-notes"
+    assert (frozen_pn / "NOTES_REDACTED.md").read_text() == "notes v2\n"

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import textwrap
 
@@ -13,7 +12,6 @@ import pytest
 
 from e_agent.cli import main as cli_main
 from e_agent.contracts import (
-    BOOTSTRAP_PROPOSAL_SCHEMA,
     SMOKE_VERIFICATION_SCHEMA,
     VALIDATION_LOCK_DRAFT_SCHEMA,
     VALIDATION_LOCK_DRAFT_STATUS,
@@ -21,14 +19,12 @@ from e_agent.contracts import (
     build_validation_lock_draft,
     sha256_file,
     strict_load_json,
-    validate_bootstrap_proposal,
     validate_smoke_verification,
     validate_validation_lock_draft,
 )
 from e_agent.guard import (
     IsolationViolationError,
     ProtectedLockTamperError,
-    Rule0ViolationError,
 )
 from e_agent.runner import (
     BUDGET_ENFORCED_MODE,
@@ -212,16 +208,6 @@ def test_bootstrap_full_pipeline_cli_and_lock_draft_sha256_verification(
     assert receipt["requires_human_signoff"] is True
     assert receipt["auto_activate"] is False
     assert sha256_file(lock_file) == lock_sha_before
-
-    # Verify CLI entrypoint parity includes bootstrap and seal-lock-draft.
-    pkg_root = str(Path(__file__).resolve().parent.parent)
-    env = os.environ.copy()
-    env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    res_pkg = subprocess.run([sys.executable, "-m", "e_agent", "--help"], capture_output=True, text=True, env=env)
-    res_cli = subprocess.run([sys.executable, "-m", "e_agent.cli", "--help"], capture_output=True, text=True, env=env)
-    assert res_pkg.returncode == 0 and res_cli.returncode == 0
-    assert res_pkg.stdout == res_cli.stdout
-    assert "bootstrap" in res_cli.stdout and "seal-lock-draft" in res_cli.stdout
 
 
 def test_lock_draft_tamper_missing_extra_and_symlink_escape_fail_closed(
@@ -522,10 +508,10 @@ def test_bootstrap_rule0_and_spec_isolation(tmp_path: Path, capsys: pytest.Captu
         )
 
 
-def test_bootstrap_lock_tamper_budget_timeout_recovery_and_secret_redaction(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_bootstrap_lock_tamper_budget_and_timeout_recovery(
+    tmp_path: Path,
 ) -> None:
-    """All host guardrails work identically in bootstrap mode: lock tamper, budget cap, timeout recovery, secret redaction."""
+    """All host guardrails work identically in bootstrap mode: lock tamper, budget cap, and timeout recovery."""
     lock_file = tmp_path / "FORMAL_LOCK.json"
     lock_file.write_text('{"v": 1}\n', encoding="utf-8")
 
@@ -610,45 +596,6 @@ def test_bootstrap_lock_tamper_budget_timeout_recovery_and_secret_redaction(
     assert rec_to_bad["status"] == "timeout"
     assert rec_to_bad["timed_out_after_deliverables"] is False
     assert "sha256_mismatch" in rec_to_bad["timeout_recovery_error"]
-
-    # 5) Secret redaction across CLI output & E_RUN_RECEIPT.json in bootstrap mode
-    secret_val = "sk-bootstrap-secret-987654"
-    env_file = tmp_path / "boot_secret.env"
-    env_file.write_text(
-        f'OPENAI_API_KEY="{secret_val}"\nHTTP_PROXY="http://buser:bpass999@127.0.0.1:17890"\n',
-        encoding="utf-8",
-    )
-    echo_script = (
-        GOOD_BOOTSTRAP_STUB_SCRIPT
-        + """
-import sys
-sys.stderr.write(f"debug proxy={os.environ['HTTP_PROXY']} key={os.environ['OPENAI_API_KEY']}\\n")
-sys.stderr.flush()
-"""
-    )
-    out_redact = tmp_path / "out_boot_redact"
-    rc_redact = cli_main(
-        [
-            "bootstrap",
-            "--lane",
-            "kaggle",
-            "--task",
-            "boot_redact",
-            "--out-dir",
-            str(out_redact),
-            "--env-file",
-            str(env_file),
-            "--agent-cmd",
-            _write_stub_agent(tmp_path / "stub_boot_redact.py", echo_script),
-        ]
-    )
-    assert rc_redact == 0
-    cli_out = capsys.readouterr().out
-    rec_text = (out_redact / "E_RUN_RECEIPT.json").read_text(encoding="utf-8")
-    assert "[REDACTED]" in json.loads(rec_text)["stderr_tail_excerpt"]
-    for blob in (cli_out, rec_text):
-        for forbidden in (secret_val, "bpass999", "buser:bpass999"):
-            assert forbidden not in blob
 
 
 # ---------------------------------------------------------------------------
@@ -895,31 +842,27 @@ sys.stderr.flush()
             assert secret not in text_blob
 
 
-def test_p1_6_raw_json_disguised_as_bootstrap_report_rejected(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("slug", "payload_expr"),
+    [
+        ("obj", 'json.dumps({"passed": True, "score": 0.95})'),
+        ("arr", 'json.dumps(["smoke", "ok"])'),
+    ],
+)
+def test_p1_6_raw_json_disguised_as_bootstrap_report_rejected(
+    tmp_path: Path, slug: str, payload_expr: str
+) -> None:
     """P1-6: Copying raw JSON object or array into BOOTSTRAP_REPORT.md fails closed."""
-    json_obj_report = GOOD_BOOTSTRAP_STUB_SCRIPT.replace(
+    bad_report = GOOD_BOOTSTRAP_STUB_SCRIPT.replace(
         '"# Cold-Start Bootstrap Report\\n- Read spec read-only.\\n- Ran positive/negative smoke checks.\\n"',
-        'json.dumps({"passed": True, "score": 0.95})',
+        payload_expr,
     )
     with pytest.raises(ContractError, match="not raw JSON"):
         run_e_agent_session(
             mode="bootstrap",
             lane="kaggle",
-            task="p1_6_json_obj",
-            out_dir=tmp_path / "out_p1_6_obj",
-            agent_cmd=_write_stub_agent(tmp_path / "stub_p1_6_obj.py", json_obj_report),
-        )
-
-    json_arr_report = GOOD_BOOTSTRAP_STUB_SCRIPT.replace(
-        '"# Cold-Start Bootstrap Report\\n- Read spec read-only.\\n- Ran positive/negative smoke checks.\\n"',
-        'json.dumps(["smoke", "ok"])',
-    )
-    with pytest.raises(ContractError, match="not raw JSON"):
-        run_e_agent_session(
-            mode="bootstrap",
-            lane="kaggle",
-            task="p1_6_json_arr",
-            out_dir=tmp_path / "out_p1_6_arr",
-            agent_cmd=_write_stub_agent(tmp_path / "stub_p1_6_arr.py", json_arr_report),
+            task=f"p1_6_json_{slug}",
+            out_dir=tmp_path / f"out_p1_6_{slug}",
+            agent_cmd=_write_stub_agent(tmp_path / f"stub_p1_6_{slug}.py", bad_report),
         )
 

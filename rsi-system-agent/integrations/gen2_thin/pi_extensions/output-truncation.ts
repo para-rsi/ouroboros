@@ -126,18 +126,6 @@ function sliceUtf8TailBuf(buf: Buffer, maxBytes: number): Buffer {
 	return buf.subarray(start);
 }
 
-function sliceUtf8Head(text: string, maxBytes: number): string {
-	const buf = Buffer.from(text, "utf-8");
-	if (buf.length <= maxBytes) return text;
-	return sliceUtf8HeadBuf(buf, maxBytes).toString("utf-8");
-}
-
-function sliceUtf8Tail(text: string, maxBytes: number): string {
-	const buf = Buffer.from(text, "utf-8");
-	if (buf.length <= maxBytes) return text;
-	return sliceUtf8TailBuf(buf, maxBytes).toString("utf-8");
-}
-
 function findHeadLineCapByte(buf: Buffer, maxLines: number): number {
 	if (maxLines <= 0) return 0;
 	let newlines = 0;
@@ -229,6 +217,13 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_switch", clearReadCache);
 
 	pi.on("tool_result", async (event, ctx) => {
+		const buildResult = (content: typeof event.content) => {
+			const res: { content: typeof event.content; structuredContent?: typeof event.structuredContent } = { content };
+			if (event.structuredContent !== undefined) {
+				res.structuredContent = event.structuredContent;
+			}
+			return res;
+		};
 		const toolName = String(event.toolName || "tool");
 		if (toolName === "write" || toolName === "edit") {
 			const mutatedPath = resolveInputPath(event.input?.path, ctx?.cwd);
@@ -282,13 +277,7 @@ export default function (pi: ExtensionAPI) {
 						const pointerText =
 							`[Duplicate read skipped: ${rawPath}${rangeInfo}, ${totalBytes}B/${totalLines}L unchanged ` +
 							`(size=${stat.size}); identical content already in current context window.]`;
-						const dedupResult: { content: typeof event.content; structuredContent?: typeof event.structuredContent } = {
-							content: [{ type: "text", text: pointerText }],
-						};
-						if (event.structuredContent !== undefined) {
-							dedupResult.structuredContent = event.structuredContent;
-						}
-						return dedupResult;
+						return buildResult([{ type: "text", text: pointerText }]);
 					}
 					if (readCache.size >= MAX_READ_CACHE_ENTRIES) {
 						const oldestKey = readCache.keys().next().value;
@@ -381,12 +370,6 @@ export default function (pi: ExtensionAPI) {
 						? `${notice}\n\n${tail}`
 						: notice;
 
-		const result: { content: typeof event.content; structuredContent?: typeof event.structuredContent } = {
-			content: [...nonTextParts, { type: "text", text: truncatedText }],
-		};
-		if (event.structuredContent !== undefined) {
-			result.structuredContent = event.structuredContent;
-		}
-		return result;
+		return buildResult([...nonTextParts, { type: "text", text: truncatedText }]);
 	});
 }

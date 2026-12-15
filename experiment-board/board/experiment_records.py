@@ -84,6 +84,7 @@ def resources(data, elapsed=None, cost=None):
 
 def status(raw):
     return {"sealed":"completed", "scored":"completed", "passed":"completed",
+            "closeout":"running",
             "error":"failed", "fault":"failed", "crashed":"failed", "withdrawn":"cancelled",
             "stopped":"cancelled", "rejected_quota":"failed", "kernel_wait":"pending",
             "submit_pending":"pending", "refuted":"completed", "cancelled_unlaunched":"cancelled",
@@ -105,69 +106,107 @@ def file_event(path, *args, **kwargs):
     return item
 
 
+def extract_legacy_run_records(path):
+    """Extract bounded, structured Gen 1 records from a raw run_dir for archive export or compat."""
+    warnings = set()
+    state = read(path / "STATE.json", warnings, 8388608) if path else {}
+    state_candidates = [
+        dict(id=ident(obj(c).get("id")), status=obj(obj(c).get("return")).get("status"),
+             saved_epoch=number(obj(obj(c).get("return")).get("saved_epoch")))
+        for c in (state.get("candidates") or [])
+    ]
+    evaluations, mid_items = [], []
+    if path:
+        for folder in children(path / "evaluations", warnings):
+            if not folder.is_dir():
+                continue
+            a = read(folder / "RECEIPT.json", warnings)
+            evaluations.append(dict(
+                folder=folder.name, has_error=(folder / "ERROR.json").is_file(),
+                receipt=dict(valid=a.get("valid"), value=number(a.get("value")), metric=ident(a.get("metric")),
+                             mode=a.get("mode") if a.get("mode") in ("min", "max") else None,
+                             ended_epoch=number(a.get("ended_epoch"))) if a else {},
+            ))
+        if not (path / "control").is_symlink():
+            for m in obj(read(path / "control/MID_LEDGER.json", warnings).get("items")).values():
+                m = obj(m)
+                mid_items.append(dict(
+                    submission_ref=str(m["submission_ref"]) if m.get("submission_ref") not in (None, "") else None,
+                    kaggle_owner=m.get("kaggle_owner"), candidate_record_id=ident(m.get("candidate_record_id")),
+                    public_score=number(m.get("public_score")), phase=m.get("phase"),
+                    updated_epoch=number(m.get("updated_epoch")),
+                ))
+    return dict(state_present=bool(state), candidates=state_candidates, evaluations=evaluations,
+                mid_ledger_items=mid_items, warnings=sorted(warnings))
+
+
 def legacy(row, confirmed=None):
     data, path = row["_data"], row["_path"]
     events, warnings = [], set()
     usage = resources(data, data.get("elapsed_seconds"), data.get("cost_usd"))
-    state = read(path / "STATE.json", warnings, 8388608) if path else {}
+    rec, reader = row.get("_legacy_records"), row.get("_archive_reader")
+    if rec is None and reader is not None:
+        rec, arch_err = reader.get_legacy_records(row["run_id"])
+        if rec is None and arch_err in ("detail_corrupt", "detail_missing"):
+            warnings.add("一代归档详情损坏，已按需回退原始目录" if arch_err == "detail_corrupt" else "一代归档缺少该轮详情，已按需回退原始目录")
+    if rec is None:
+        if path and path.is_dir():
+            rec = extract_legacy_run_records(path)
+        else:
+            rec = dict(state_present=False, candidates=[], evaluations=[], mid_ledger_items=[], warnings=[])
+            if reader is not None:
+                warnings.add("归档详情与原始目录均不可达，仅展示归档摘要")
+
+    warnings.update(rec.get("warnings") or [])
     candidates = {}
-    for i, c in enumerate(state.get("candidates") or []):
-        cid = ident(obj(c).get("id"))
-        name = cid or f"候选{i+1}"
-        ret = obj(obj(c).get("return"))
+    for i, c in enumerate(rec.get("candidates") or []):
+        c_obj = obj(c)
+        cid = ident(c_obj.get("id"))
+        name, st_val = cid or f"候选{i+1}", c_obj.get("status")
         if cid:
             candidates[cid.replace(":", "-")] = name
-        events.append(event("activity", ret.get("status"), "STATE.json", name, ret.get("saved_epoch"),
-                            label="已否决" if ret.get("status") == "refuted" else "候选记录"))
-    if path:
-        for i, folder in enumerate(children(path/"evaluations", warnings)):
-            if not folder.is_dir():
-                continue
-            receipt = folder/"RECEIPT.json"
-            a = read(receipt, warnings)
-            bad = (folder/"ERROR.json").is_file()
-            score = number(a.get("value")) if a.get("valid") is True else None
-            metric = ident(a.get("metric"))
-            matches = metric and metric == data.get("metric_name") and a.get("mode") == data.get("metric_mode")
-            candidate = candidates.get(folder.name, ident(folder.name) or f"评测{i+1}")
-            events.append(event("acceptance", "completed" if score is not None else
-                                "failed" if bad or a.get("valid") is False else "unknown",
-                                "RECEIPT.json" if a else "ERROR.json" if bad else "评测目录",
-                                candidate, a.get("ended_epoch"), eval_id=ident(folder.name),
-                                label="第一代本地验收", metric=metric, version="第一代本轮协议",
-                                direction=a.get("mode") if matches else None, score=score,
-                                baseline=number(data.get("baseline_score")) if matches else None))
-        if not (path/"control").is_symlink():
-            mids = read(path/"control/MID_LEDGER.json", warnings)
-            for m in obj(mids.get("items")).values():
-                m = obj(m)
-                score = number(m.get("public_score")) if m.get("phase")=="scored" else None
-                phase = m.get("phase")
-                if confirmed is not None:
-                    proof = confirmed.get(str(m.get("submission_ref"))) or {}
-                    if m.get("kaggle_owner") and m["kaggle_owner"] != proof.get("account"):
-                        proof = {}
-                    score = number(proof.get("score"))
-                    if score is not None:
-                        phase = "completed"
-                    elif proof.get("status") == "failed":
-                        phase = "failed"
-                    elif phase == "scored":
-                        phase = "unknown"
-                        warnings.add("旧提交缺少已核平台回执，暂不展示分数")
-                events.append(event("platform", phase, "MID_LEDGER.json",
-                                    ident(m.get("candidate_record_id")), m.get("updated_epoch"),
-                                    metric="Public LB", version="本轮公开榜", direction=data.get("metric_mode") if data.get("metric_mode") in ("min","max") else None,
-                                    baseline=number(data.get("t0_public_score")),
-                                    score=score))
-    for stage, key, who in [("acceptance","best_local_score","best_local_candidate_id"),
-                            ("platform","best_public_score","best_public_candidate_id")]:
+        events.append(event("activity", st_val, "STATE.json", name, c_obj.get("saved_epoch"),
+                            label="已否决" if st_val == "refuted" else "候选记录"))
+    for i, ev in enumerate(rec.get("evaluations") or []):
+        ev_obj = obj(ev)
+        folder_name, a, bad = str(ev_obj.get("folder") or ""), obj(ev_obj.get("receipt")), bool(ev_obj.get("has_error"))
+        score = number(a.get("value")) if a.get("valid") is True else None
+        metric = ident(a.get("metric"))
+        matches = metric and metric == data.get("metric_name") and a.get("mode") == data.get("metric_mode")
+        events.append(event("acceptance", "completed" if score is not None else "failed" if bad or a.get("valid") is False else "unknown",
+                            "RECEIPT.json" if a else "ERROR.json" if bad else "评测目录",
+                            candidates.get(folder_name, ident(folder_name) or f"评测{i+1}"), a.get("ended_epoch"),
+                            eval_id=ident(folder_name), label="第一代本地验收", metric=metric, version="第一代本轮协议",
+                            direction=a.get("mode") if matches else None, score=score,
+                            baseline=number(data.get("baseline_score")) if matches else None))
+    for m in (rec.get("mid_ledger_items") or []):
+        m = obj(m)
+        score = number(m.get("public_score")) if m.get("phase") == "scored" else None
+        phase = m.get("phase")
+        if confirmed is not None:
+            proof = confirmed.get(str(m.get("submission_ref"))) or {}
+            if m.get("kaggle_owner") and m["kaggle_owner"] != proof.get("account"):
+                proof = {}
+            score = number(proof.get("score"))
+            if score is not None:
+                phase = "completed"
+            elif proof.get("status") == "failed":
+                phase = "failed"
+            elif phase == "scored":
+                phase = "unknown"
+                warnings.add("旧提交缺少已核平台回执，暂不展示分数")
+        events.append(event("platform", phase, "MID_LEDGER.json", ident(m.get("candidate_record_id")), m.get("updated_epoch"),
+                            metric="Public LB", version="本轮公开榜",
+                            direction=data.get("metric_mode") if data.get("metric_mode") in ("min", "max") else None,
+                            baseline=number(data.get("t0_public_score")), score=score))
+    for stage, key, who in [("acceptance", "best_local_score", "best_local_candidate_id"),
+                            ("platform", "best_public_score", "best_public_candidate_id")]:
         if stage == "platform" and confirmed is not None:
             continue
         if not any(e["stage"] == stage and e.get("score") is not None for e in events) and number(data.get(key)) is not None:
             events.append(event(stage, "completed", "第一代归档", ident(data.get(who)), score=data[key],
-                                label="仅存最优摘要", metric=ident(data.get("metric_name")) if stage=="acceptance" else "Public LB"))
-    if not state:
+                                label="仅存最优摘要", metric=ident(data.get("metric_name")) if stage == "acceptance" else "Public LB"))
+    if not rec.get("state_present"):
         warnings.add("缺少候选历史，仅展示现存回执")
     if not events:
         warnings.add("仅有运行摘要，未记录逐项实验")

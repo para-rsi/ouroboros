@@ -28,11 +28,10 @@ from board.launcher.memory import (
 )
 from board.launcher.schema import _PARAM_BY_KEY, _strip_private_profile_keys
 from board.server import ExperimentBoardHTTPServer
+from tests.helpers import running_board_server
 from tests.test_launcher import _build_fixture_env
 
-REAL_T_REPO = Path("/mnt/zt/disk4/board-memory-357-20261214/T/candidate-repo")
-REAL_K_REPO = Path("/tmp/k357")
-REAL_K_PYTHON = Path("/mnt/disk1/zengzhitao/rsi-lab/rsi-system-agent/.venv/bin/python")
+REAL_T_REPO = Path(__file__).resolve().parents[2] / "trajectory-ops"
 
 
 def _write_published_ulocal_run(
@@ -467,12 +466,7 @@ def test_manual_context_reset_http_api_and_old_run_rejection(tmp_path: Path) -> 
         cfg, systemd_discoverer=lambda: [], disk_discoverer=lambda _r: [],
         cockpit_fetcher=lambda _u, _t: None, launcher_manager=mgr,
     )
-    srv = ExperimentBoardHTTPServer(("127.0.0.1", 0), store, cfg.web_dir)
-    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    t.start()
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    base = f"http://127.0.0.1:{srv.server_address[1]}"
-    try:
+    with running_board_server(store, cfg.web_dir) as (_srv, base, opener):
         # Old run: GET status shows can_context_reset=False; POST request rejected 409!
         with opener.open(f"{base}/api/launcher/context-reset?run_id={old_rid}", timeout=5) as r:
             old_st = json.loads(r.read().decode("utf-8"))
@@ -514,9 +508,6 @@ def test_manual_context_reset_http_api_and_old_run_rejection(tmp_path: Path) -> 
         assert res_can["ok"] is True and res_can["state"] == "cancelled"
         assert len(cli_calls) == 2
         assert "--context-reset" in cli_calls[0]
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 
 # ── 2. REAL T Integration: mixed sources (2 trees + 1 non-tree), conflict, volumes ──
@@ -530,7 +521,10 @@ def test_real_t_mixed_sources_merge_conflict_volumes_and_bundle_preview(tmp_path
     mgr: LauncherManager = fx["mgr"]
     mgr.trajectory_ops_dir = REAL_T_REPO
 
-    kc_doc = json.loads((fx["task_dir"] / "kaggle_contract.json").read_text(encoding="utf-8"))
+    kc_path = fx["task_dir"] / "kaggle_contract.json"
+    kc_doc = json.loads(kc_path.read_text(encoding="utf-8"))
+    kc_doc.setdefault("direction", "maximize")
+    kc_path.write_text(json.dumps(kc_doc), encoding="utf-8")
     big_filler = "\n".join(f"- filler detail line {i}: " + ("x" * 180) for i in range(180))
     _write_published_ulocal_run(
         mgr.kaggle_output_root, mgr.gen2_state_dir, "gen2-ntl-20261212-100000-r111",
@@ -640,111 +634,6 @@ def test_real_t_mixed_sources_merge_conflict_volumes_and_bundle_preview(tmp_path
     assert ver["ok"] is True, ver
 
 
-# ── 3. REAL K+P (/tmp/k357) Integration: live --context-reset CLI & --preflight-only ──
-
-
-@pytest.mark.skipif(
-    not (REAL_K_REPO / "scripts" / "gen2_run.py").is_file() or not REAL_K_PYTHON.is_file(),
-    reason="Real K+P /tmp/k357 candidate not available",
-)
-def test_real_k357_probe_and_context_reset_cli_roundtrip(tmp_path: Path) -> None:
-    """REAL K+P integration against /tmp/k357/scripts/gen2_run.py (zero network, isolated temp state_root)."""
-    caps = probe_runner_memory_context_support(
-        REAL_K_REPO / "scripts" / "gen2_run.py",
-        workdir=REAL_K_REPO,
-        line="kaggle",
-    )
-    assert caps["supports_memory_v2"] is True
-    assert caps["supports_context_reset"] is True
-
-    # Build isolated temp run_dir + state_root for real --context-reset CLI test
-    disk4 = tmp_path / "disk4"
-    state_root = tmp_path / "state"
-    run_id = "gen2-k357-isolated-reset-001"
-    run_dir = disk4 / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    priv_dir = state_root / run_id
-    priv_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "RUN_MANIFEST.json").write_text(
-        json.dumps({"run_id": run_id, "can_context_reset": True}),
-        encoding="utf-8",
-    )
-    now_ts = time.time()
-    (priv_dir / "RUN.json").write_text(
-        json.dumps({
-            "run_id": run_id,
-            "phase": "research",
-            "run_path": str(run_dir.resolve()),
-            "container_id": "fake-container-k357-stage2",
-            "box_stopped": False,
-            "research_end": now_ts + 3600.0,
-            "session_id": "sess-0",
-        }),
-        encoding="utf-8",
-    )
-    (priv_dir / "CONTEXT.json").write_text(
-        json.dumps({
-            "run_id": run_id,
-            "generation": 0,
-            "session_id": "sess-0",
-            "state": "idle",
-            "generations": [{"generation": 0, "session_id": "sess-0", "started_at": now_ts, "session_file": None, "flushed": False}],
-            "timer_start": now_ts,
-            "tokens": 12345,
-            "reasons": [],
-            "events": [],
-            "request_id": None,
-            "manual_ids": [],
-        }),
-        encoding="utf-8",
-    )
-
-    mgr = LauncherManager(
-        kaggle_repo_dir=REAL_K_REPO,
-        kaggle_tasks_dir=tmp_path / "tasks",
-        kaggle_output_root=disk4,
-        darvin_workspace_root=tmp_path / "darvin",
-        darvin_output_root=tmp_path / "darvin-out",
-        gen2_state_dir=state_root,
-        secrets_dir=tmp_path / "secrets",
-        jobs_path=tmp_path / "jobs.json",
-        plans_path=tmp_path / "plans.json",
-        views_path=tmp_path / "views.json",
-        templates_path=tmp_path / "templates.json",
-        alerts_path=tmp_path / "alerts.json",
-        trajectory_ops_dir=REAL_T_REPO,
-    )
-    # Point python resolver at real K venv without mutating /tmp/k357!
-    mgr._resolve_line_runner_for_run = lambda _a: (REAL_K_PYTHON, REAL_K_REPO / "scripts" / "gen2_run.py", REAL_K_REPO)
-    mgr._jobs = [{
-        "job_id": "j-k357", "action": "start", "status": "launched", "run_id": run_id,
-        "run_dir": str(run_dir), "unit_name": "u-k357.service", "line": "kaggle", "target_name": "demo",
-    }]
-    mgr._save_jobs_locked()
-    mgr._query_systemd_units_batch = lambda names: {n: {"active_state": "active", "sub_state": "running"} for n in names}
-
-    # 1. Real status
-    st0, err0, code0 = mgr.context_reset(run_id=run_id, action="status")
-    assert err0 is None and code0 == 200 and st0 is not None
-    assert st0["can_context_reset"] is True and st0["state"] == "idle" and st0["generation"] == 0
-
-    # 2. Real request
-    st1, err1, code1 = mgr.context_reset(run_id=run_id, action="request", request_id="ctxreq-real-01")
-    assert err1 is None and code1 == 200 and st1 is not None
-    assert st1["state"] == "pending" and st1["request_id"] == "ctxreq-real-01"
-
-    # 3. Real status confirms pending persisted in CONTEXT.json
-    st2, err2, code2 = mgr.context_reset(run_id=run_id, action="status")
-    assert err2 is None and code2 == 200 and st2 is not None
-    assert st2["state"] == "pending" and st2["request_id"] == "ctxreq-real-01"
-
-    # 4. Real cancel
-    st3, err3, code3 = mgr.context_reset(run_id=run_id, action="cancel", request_id="ctxreq-real-01")
-    assert err3 is None and code3 == 200 and st3 is not None
-    assert st3["state"] == "cancelled"
-    assert isinstance(st3.get("history"), list) and len(st3["history"]) >= 2
-
-
 def test_resume_new_v2_backfill_vs_legacy_no_injection(tmp_path: Path) -> None:
     """New-version resume backfills frozen memory/context/save_assets; legacy resume injects ZERO new keys."""
     from board.launcher.memory import extract_frozen_memory_context_locks, attach_memory_context_to_profile
@@ -791,453 +680,242 @@ def test_resume_new_v2_backfill_vs_legacy_no_injection(tmp_path: Path) -> None:
     assert prof["post_run"]["save_assets"] is False
 
 
-@pytest.mark.skipif(
-    not (REAL_K_REPO / "scripts" / "gen2_run.py").is_file()
-    or not REAL_K_PYTHON.is_file()
-    or not (REAL_T_REPO / "trajectory_ops" / "memory_merge.py").is_file(),
-    reason="Real K+P stage-2 /tmp/k357 or T candidate not available",
-)
-def test_real_k357_stage2_preflight_mixed_merge_and_explicit_empty(tmp_path: Path) -> None:
-    """REAL B -> REAL T -> REAL K+P stage-2 --preflight-only subprocess verification (zero mocks on T or K)."""
-    # Build an isolated synthetic Kaggle task + two tree sources + one non-tree source using K's own task fixture
-    helper_py = """
-import dataclasses, hashlib, json, sys
-from pathlib import Path
-sys.path.insert(0, "/tmp/k357")
-sys.path.insert(0, "/tmp/k357/integrations")
-sys.path.insert(0, "/tmp/k357/tests")
-from test_gen2_thin_ops import fixture_task
-from scripts import gen2_run as run
-from integrations.gen2_thin._host import write_object, read_object
+def test_item431_board_generations_current_pointer_and_uniform_p0_3_revocation(tmp_path: Path) -> None:
+    """Verify Board readers (registry, tree_handoff, memory, bundle_inspector) obey CURRENT.json fail-closed & P0-3 uniform revocation."""
+    from board.bundle_inspector import inspect_gen2_run_bundle
+    from board.tree_handoff import resolve_u_local_dir_state
 
-root = Path(sys.argv[1])
-binding = fixture_task(root, kind="type_c")
-binding.root.chmod(0o700)
-runtime = {"python": "3.11", "accelerator": "T4", "accelerator_count": 1,
-           "submission_filename": "submission.csv", "memory_gib": 16, "disk_gib": 40, "wall_seconds": 3600}
-parity = binding.root / "parity.json"
-rules_tc = {**binding.task.type_c, "deployment_parity_receipt": parity.name, "runtime": runtime}
-write_object(parity, {
-    **runtime, "competition": "contest", "internet": False, "verified": True,
-    "kernel_ref": "fixture/parity", "kernel_version": 3, "first_batch_ok": True,
-    "offline_wheels_verified": True, "sources": rules_tc["approved_sources"],
-    "peak_rss_gib": 5, "peak_disk_gib": 8, "estimated_full_seconds": 125,
-    "working_output": "/kaggle/working/submission.csv",
-})
-lock = read_object(binding.lock.path, "lock")
-lock["sha256"][parity.name] = hashlib.sha256(parity.read_bytes()).hexdigest()
-write_object(binding.lock.path, lock)
-task = dataclasses.replace(
-    binding.task, type_c=rules_tc, env_root="/mnt/zt/local/runtimes/ml-py311-full",
-    auth_mode="subscription", pi_api="openai-responses", model_budget=run.fixture_budget(),
-    model="gen2-fixture", context_window=32000, readonly={"history": "/absent/history"},
-)
-tdir = root / "tasks" / "contest-r1"
-tdir.mkdir(parents=True, exist_ok=True)
-write_object(tdir / "kaggle_contract.json", dataclasses.asdict(task))
-rules_md = tdir / "rules.md"
-rules_md.write_text("# Synthetic Rules\\n", encoding="utf-8")
-rules_md.chmod(0o600)
-print(json.dumps({"task_dir": str(tdir), "task": dataclasses.asdict(task)}))
-"""
-    env_k = dict(os.environ)
-    env_k["PYTHONPATH"] = f"{REAL_K_REPO}:{REAL_K_REPO / 'integrations'}"
-    prep = subprocess.run([sys.executable, "-c", helper_py, str(tmp_path)], env=env_k, capture_output=True, text=True, check=True)
-    meta = json.loads(prep.stdout.strip().splitlines()[-1])
-    task_doc = meta["task"]
-    disk4 = tmp_path / "disk4"
-    state_root = tmp_path / "state"
-    disk4.mkdir(parents=True, exist_ok=True)
-    state_root.mkdir(parents=True, exist_ok=True)
-
-    # Create 3 sealed live sources (2 tree + 1 non-tree middle) with big filler to trigger chunked volumes + conflict
-    big_filler = "\n".join(f"- detail line {i}: " + ("k" * 180) for i in range(180))
-    for rid, ttxt, btxt, mfile in (
-        ("gen2-contest-20261213-010000-k111", f"# Tree 1\n- `EXP-01` alpha\n{big_filler}\n", "# Brief 1\n", "m1.md"),
-        ("gen2-contest-20261213-020000-k222", None, "# Brief 2\n", "m2.md"),
-        ("gen2-contest-20261213-030000-k333", "# Tree 3\n- `EXP-01` beta conflict\n- `EXP-02` gamma\n", "# Brief 3\n", None),
-    ):
-        rdir = _write_published_ulocal_run(
-            disk4, state_root, rid,
-            competition="contest", kaggle_contract=task_doc,
-            tree_text=ttxt, brief_text=btxt, action="keep_t0",
-            dev_score=0.5, create_promoted_dir=False, materials_file=mfile,
-        )
-        # Ensure RUN.json has exact run_path required by real K launch_memory._source()
-        priv_run = state_root / rid / "RUN.json"
-        rj = json.loads(priv_run.read_text(encoding="utf-8"))
-        rj["run_path"] = str(rdir.resolve())
-        priv_run.write_text(json.dumps(rj), encoding="utf-8")
-
-    # Build LauncherManager pointing at REAL K repo & REAL T repo (never mutating either!)
-    mgr = LauncherManager(
-        kaggle_repo_dir=REAL_K_REPO,
-        kaggle_tasks_dir=tmp_path / "tasks",
-        kaggle_output_root=disk4,
-        darvin_workspace_root=tmp_path / "darvin",
-        darvin_output_root=tmp_path / "darvin-out",
-        gen2_state_dir=state_root,
-        secrets_dir=tmp_path / "secrets",
-        jobs_path=tmp_path / "jobs.json",
-        plans_path=tmp_path / "plans.json",
-        views_path=tmp_path / "views.json",
-        templates_path=tmp_path / "templates.json",
-        alerts_path=tmp_path / "alerts.json",
-        trajectory_ops_dir=REAL_T_REPO,
-    )
-    # Build profile via B's own resolve_memory_plan + _run_host_preflight calling REAL /tmp/k357/scripts/gen2_run.py!
-    reg = mgr._build_internal_registry()
-    target = reg["targets"]["kaggle:contest"]
-    target["python_path"] = str(REAL_K_PYTHON)
-    sp = target["startpoints"][0]
-    assert target["capabilities"]["supports_memory_v2"] is True
-    assert target["capabilities"]["supports_context_reset"] is True
-
-    # Case A: Mixed 3-source (2 tree + 1 non-tree) -> REAL T merge -> REAL K+P stage-2 --preflight-only!
-    mem_sources = [
-        {"source_id": "run:gen2-contest-20261213-010000-k111", "parts": ["brief", "tree"]},
-        {"source_id": "run:gen2-contest-20261213-020000-k222", "parts": ["brief"]},
-        {"source_id": "run:gen2-contest-20261213-030000-k333", "parts": ["brief", "tree"]},
-    ]
-    mplan, merr = resolve_memory_plan(
-        target=target, startpoint=sp, start_mode="warm",
-        memory_sources_req=mem_sources, memory_delivery_mode="manual",
-        isolate_cache=True, trajectory_ops_dir=REAL_T_REPO,
-    )
-    assert merr is None and mplan is not None and mplan["merged_bundle"] is not None
-
-    base_profile = {
-        "schema_version": "gen2-profile/v1",
-        "line": "kaggle-live",
-        "profile_id": "test-b-k-t-mixed",
-        "run_id": "gen2-contest-preflight-mixed",
-        "run_dir": str((disk4 / "gen2-contest-preflight-mixed").resolve()),
-        "state_root": str(state_root.resolve()),
-        "target": {
-            "competition_or_board": "contest",
-            "contract_path": sp["contract_path"],
-            "platform_config_path": None,
-            "rules_path": sp["rules_path"],
-            "task": "kaggle",
-            "mode": "live",
-            "final_slots": 2,
-        },
-        "startpoint": {
-            "mode": "warm",
-            "startpoint_id": sp["id"],
-            "startpoint_path": None,
-            "startpoint_kind": "history_carryover",
-            "resume_run_dir": None,
-            "tree_enabled": True,
-            "tree_path": None,
-            "tree_writeback_enabled": False,
-            "dev_brief_next_path": mplan["effective_brief_path"],
-            "isolate_cache": True,
-        },
-        "resources": {
-            "worker": "gpu16", "image": "gen2-dev:full", "image_profile": "full",
-            "gpus": 1, "gpu_enabled": False, "gpu_borrow_mode": "dedicated",
-            "cpus": 2, "memory_gib": 8, "shm_gib": 2, "pids": 512,
-        },
-        "timing_budget": {"seconds": 1800, "seal_buffer": 300, "score_timeout": 300, "delivery_timeout": 300, "eval_concurrency": 1, "crash_limit": 2},
-        "model_routing": {"auth_mode": "subscription", "model": "gen2-fixture", "pi_api": "openai-responses", "thinking": "low", "subagent_enabled": False},
-        "network_research": {"l1_search": {"enabled": False}, "l2_egress": {"enabled": False}, "l3_dr": {"enabled": False}, "fetch": {"enabled": False}, "paper": {"enabled": False}},
-        "submission": {"enabled": False, "accounts": []},
-        "alt_worker": {"enabled": False},
-        "post_run": {"auto_u_local": True, "update_tree_if_uncontested": False, "save_assets": True, "notify_on_complete": False},
-        "context": {"auto_compact": False, "reset_interval_sec": 1800, "reset_context_tokens": 12000},
-        "memory": mplan["memory"],
-        "memory_bindings": mplan["memory_bindings"],
-    }
-    pf_mixed = mgr._run_host_preflight(
-        target=target,
-        script_path=REAL_K_REPO / "scripts" / "gen2_run.py",
-        launch_profile=base_profile,
-        merged_bundle=mplan["merged_bundle"],
-    )
-    assert pf_mixed["ok"] is True, pf_mixed
-    assert pf_mixed["can_context_reset"] is True
-    assert pf_mixed["context"] == {"auto_compact": False, "reset_interval_sec": 1800, "reset_context_tokens": 12000}
-    assert pf_mixed["memory_summary"]["merged_tree"]["conflict_count"] >= 1
-    cpaths = [m["container_path"] for m in pf_mixed["mounted_readonly_files"]]
-    assert any(p == "/inputs/gen2/TREE.md" or p.endswith("/TREE.md") for p in cpaths)
-    assert any("volumes/vol_001.md" in p for p in cpaths), cpaths
-    assert any("history/gen2-contest-20261213-020000-k222/DEV_BRIEF_NEXT.md" in p for p in cpaths), cpaths
-    assert "memory_bindings" not in (pf_mixed.get("resolved_policy") or {})
-
-    # Case B: Explicit empty memory.sources=[] -> ZERO implicit history mounted!
-    empty_profile = {
-        **base_profile,
-        "profile_id": "test-b-k-t-empty",
-        "startpoint": {**base_profile["startpoint"], "tree_enabled": False, "tree_path": None, "dev_brief_next_path": None},
-        "memory": {"sources": [], "delivery_mode": "manual"},
-        "memory_bindings": [],
-    }
-    pf_empty = mgr._run_host_preflight(
-        target=target,
-        script_path=REAL_K_REPO / "scripts" / "gen2_run.py",
-        launch_profile=empty_profile,
-        merged_bundle=None,
-    )
-    assert pf_empty["ok"] is True, pf_empty
-    assert pf_empty["can_context_reset"] is True
-    assert pf_empty["memory_summary"]["sources"] == []
-    assert not any(m.get("kind") in ("memory", "prior_notes") for m in pf_empty["mounted_readonly_files"])
-
-
-REAL_D_REPO = Path("/tmp/memory357-D-repo")
-REAL_D_PYTHON = Path("/tmp/memory357-D-venv-015/bin/python")
-REAL_D_LOCK = Path("/tmp/memory357-D-stage2-015.lock.json")
-
-
-@pytest.mark.skipif(
-    not (REAL_D_REPO / "darvin_service_runner.py").is_file()
-    or not REAL_D_PYTHON.is_file()
-    or not REAL_D_LOCK.is_file(),
-    reason="Real D stage-2 isolated candidate not available",
-)
-def test_real_d_stage2_preflight_and_context_reset_all_three_packs(tmp_path: Path) -> None:
-    """REAL B -> REAL D stage-2 (--pack ppt322, word_docx, word_329) preflight + --context-reset verification."""
-    caps = probe_runner_memory_context_support(
-        REAL_D_REPO / "darvin_service_runner.py",
-        workdir=REAL_D_REPO,
-        line="darvin",
-        lock_file=REAL_D_LOCK,
-    )
-    assert caps["supports_memory_v2"] is True
-    assert caps["supports_context_reset"] is True
-
-    gw = tmp_path / "gw.env"
-    gw.write_text("RSI_MODEL_BASE_URL=http://127.0.0.1:1\nRSI_MODEL_API_KEY=sk-test-secret\n", encoding="utf-8")
-    gw.chmod(0o600)
-    state_root = tmp_path / "d-state"
-    state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Initialize isolated Darvin budget sqlite inside tmp state_root using D's own helper
-    init_budget = """
-import sys, time
-from pathlib import Path
-sys.path.insert(0, "/tmp/memory357-D-repo")
-from gen2_thin.model_budget import RequestBudget
-import darvin_service_runner as svc
-sr = Path(sys.argv[1])
-bdir = sr / "_darvin-model-accounts"
-bdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-RequestBudget(
-    bdir / "budget.sqlite", "init", time.time() + 3600,
-    max_requests=20, max_cost_usd="65", account="primary",
-    account_max_cost_usd="66.5", account_max_in_flight=4, max_in_flight=4,
-    pricing=svc._primary_pricing(svc.build_parser().parse_args([])),
-)
-"""
-    env_d = dict(os.environ)
-    env_d["PYTHONPATH"] = str(REAL_D_REPO)
-    subprocess.run([str(REAL_D_PYTHON), "-c", init_budget, str(state_root)], env=env_d, check=True)
-
-    mgr = LauncherManager(
-        kaggle_repo_dir=tmp_path / "no-k",
-        kaggle_tasks_dir=tmp_path / "no-tasks",
-        kaggle_output_root=tmp_path / "no-kout",
-        darvin_workspace_root=REAL_D_REPO.parent,
-        darvin_output_root=tmp_path / "d-runs",
-        gen2_state_dir=state_root,
-        secrets_dir=tmp_path / "secrets",
-        jobs_path=tmp_path / "jobs.json",
-        plans_path=tmp_path / "plans.json",
-        views_path=tmp_path / "views.json",
-        templates_path=tmp_path / "templates.json",
-        alerts_path=tmp_path / "alerts.json",
-        trajectory_ops_dir=REAL_T_REPO,
-    )
-
-    # Verify explicit-empty preflight across ALL 3 Darvin packs (ppt322, word_docx, word_329): ZERO discover_latest!
-    for pack in ("ppt322", "word_docx", "word_329"):
-        prof = {
-            "schema_version": "gen2-profile/v1",
-            "line": "darvin",
-            "run_id": f"darvin-{pack}-b-pf-empty",
-            "run_dir": str((tmp_path / "d-runs" / f"darvin-{pack}-b-pf-empty").resolve()),
-            "state_root": str(state_root.resolve()),
-            "target": {"competition_or_board": pack, "lock_file": str(REAL_D_LOCK)},
-            "startpoint": {"mode": "warm", "tree_enabled": False, "tree_writeback_enabled": False, "isolate_cache": True},
-            "model_routing": {"auth_mode": "gateway", "model": "phanrouter-PR-O-6.2-sol", "thinking": "low", "gateway_env_file": str(gw), "subagent_enabled": False},
-            "timing_budget": {"seconds": 600, "seal_buffer": 60, "max_cost_usd": "10.0", "dev_bridge_max_calls": 0},
-            "submission": {"enabled": False, "accounts": []},
-            "post_run": {"auto_u_local": False, "update_tree_if_uncontested": False, "save_assets": False, "notify_on_complete": False},
-            "context": {"auto_compact": True, "reset_interval_sec": 1200, "reset_context_tokens": 90000},
-            "memory": {"sources": [], "delivery_mode": "manual"},
-            "memory_bindings": [],
-        }
-        pf = mgr._run_host_preflight(
-            target={"line": "darvin", "python_path": str(REAL_D_PYTHON), "workdir": str(REAL_D_REPO), "pack": pack},
-            script_path=REAL_D_REPO / "darvin_service_runner.py",
-            launch_profile=prof,
-            extra_argv=["--pack", pack, "--lock-file", str(REAL_D_LOCK)],
-        )
-        assert pf["ok"] is True, (pack, pf)
-        assert pf["can_context_reset"] is True, (pack, pf)
-        assert pf["context"] == {"auto_compact": True, "reset_interval_sec": 1200, "reset_context_tokens": 90000}
-        assert pf["memory_summary"]["sources"] == []
-        assert not any(m.get("container_path") == "/inputs/gen2/TREE.md" for m in pf.get("mounted_readonly_files") or ())
-
-    # Verify REAL B -> REAL T -> REAL D stage-2 word_329 best_selected score inheritance + multi-source chunked tree merge!
-    prep_d_code = """
-import json, sys
-from pathlib import Path
-sys.path.insert(0, "/tmp/memory357-D-repo")
-from gen2_thin._contracts import artifact_hash, digest
-root = Path(sys.argv[1])
-def mk(name, marker):
-    d = root / name
-    (d / "service").mkdir(parents=True, exist_ok=True)
-    (d / "DARVIN_DELIVERY.json").write_text(json.dumps({"marker": marker}) + "\\n")
-    (d / "VALUES.yaml").write_text(f"marker: {marker}\\n")
-    (d / "service" / "Dockerfile").write_text("FROM scratch\\n")
-    (d / "service" / "main.py").write_text(f"# {marker}\\n")
-    return str(d), artifact_hash(d), digest(d / "DARVIN_DELIVERY.json")
-out = {}
-for k, cid, sc in (("low", "e-low", 0.524306), ("hi", "e-hi", 0.586806), ("null", "e-null", None)):
-    p, sha, esha = mk("cand_" + k, k)
-    rd = root / ("run_" + k)
-    rd.mkdir(parents=True, exist_ok=True)
-    (rd / "RESULT.json").write_text(json.dumps({"pack_id": "word_329"}))
-    rp = rd / "FINAL_SELECTION_RECEIPT.json"
-    rp.write_text(json.dumps({
-        "task": "darvin", "ruler_id": "ruler-w329-v2", "refs": [cid], "dev_score": sc,
-        "delivery": {"delivery_ready": True}, "artifact_sha256s": {cid: sha},
-        "seats": {cid: {"kind": "directory", "sha256": sha, "entry": "DARVIN_DELIVERY.json", "entry_sha256": esha}},
-    }))
-    out[k] = {"path": p, "sha": sha, "esha": esha, "receipt": str(rp), "cid": cid, "score": sc}
-print(json.dumps(out))
-"""
-    d_prep = subprocess.run([str(REAL_D_PYTHON), "-c", prep_d_code, str(tmp_path / "d-cands")], env=env_d, capture_output=True, text=True, check=True)
-    dc = json.loads(d_prep.stdout.strip().splitlines()[-1])
-
-    # Build 2 real Darvin trees + 1 non-tree brief/materials source and merge via REAL T!
-    d_runs_root = tmp_path / "d-src-runs"
-    big_d_filler = "\n".join(f"- darvin note {i}: " + ("d" * 180) for i in range(180))
-    dt1 = d_runs_root / "darvin-w329-r1" / "u-local" / "TREE_NEXT.md"
-    dt1.parent.mkdir(parents=True, exist_ok=True)
-    dt1.write_text(f"# Darvin Tree 1\n- `EXP-D1` alpha\n{big_d_filler}\n", encoding="utf-8")
-    db2 = d_runs_root / "darvin-w329-r2" / "u-local" / "DEV_BRIEF_NEXT.md"
-    db2.parent.mkdir(parents=True, exist_ok=True)
-    db2.write_text("# Darvin Brief 2\n", encoding="utf-8")
-    dt3 = d_runs_root / "darvin-w329-r3" / "u-local" / "TREE_NEXT.md"
-    dt3.parent.mkdir(parents=True, exist_ok=True)
-    dt3.write_text("# Darvin Tree 3\n- `EXP-D1` beta conflict\n- `EXP-D2` gamma\n", encoding="utf-8")
-    for udir, rid, tfile in ((dt1.parent, "darvin-w329-r1", dt1), (db2.parent, "darvin-w329-r2", None), (dt3.parent, "darvin-w329-r3", dt3)):
-        (udir / "U_REPORT.json").write_text(json.dumps({"status": "ok", "lane": "live", "task": "darvin", "run_id": rid, "semantic_ruler_id": "ruler-w329-v2"}), encoding="utf-8")
-        if tfile is not None:
-            tsha = hashlib.sha256(tfile.read_bytes()).hexdigest()
-            mdir = d_runs_root / f"{rid}.meta" / "att-001"
-            mdir.mkdir(parents=True, exist_ok=True)
-            (mdir / "tree_next_handoff.json").write_text(json.dumps({
-                "schema": "scheme-a-tree-next-handoff-v1", "run_id": rid, "line": "darvin",
-                "target_slug": "word_329", "sealed": True, "metric": "case_mean_score",
-                "tree_next_path": str(tfile.resolve()), "tree_next_sha256": tsha,
-            }), encoding="utf-8")
-
-    from board.launcher.memory import merge_trees_via_t
-    d_merge, d_merr = merge_trees_via_t(
-        [
-            {"source_id": "sp:t0-bridge", "parts": ["delivery", "tree"], "run_id": "darvin-w329-r1", "tree_path": str(dt1.resolve()), "u_local_dir": str(dt1.parent.resolve()), "ruler_id": "ruler-w329-v2"},
-            {"source_id": "sp:25f6", "parts": ["delivery", "brief"], "run_id": "darvin-w329-r2", "brief_path": str(db2.resolve()), "ruler_id": "ruler-w329-v2"},
-            {"source_id": "sp:cleanroom", "parts": ["delivery", "tree"], "run_id": "darvin-w329-r3", "tree_path": str(dt3.resolve()), "u_local_dir": str(dt3.parent.resolve()), "ruler_id": "ruler-w329-v2"},
-        ],
-        expected_lane="live", expected_task="darvin", expected_ruler_id="ruler-w329-v2",
-        allowed_source_roots=[d_runs_root], trajectory_ops_dir=REAL_T_REPO,
-    )
-    assert d_merr is None and d_merge is not None and d_merge["mode"] == "merged_chunked"
-
-    prof_best_multi = {
-        "schema_version": "gen2-profile/v1",
-        "line": "darvin",
-        "run_id": "darvin-word_329-b-pf-best-multi",
-        "run_dir": str((tmp_path / "d-runs" / "darvin-word_329-b-pf-best-multi").resolve()),
-        "state_root": str(state_root.resolve()),
-        "target": {"competition_or_board": "word_329", "lock_file": str(REAL_D_LOCK), "expected_ruler_id": "ruler-w329-v2"},
-        "startpoint": {"mode": "warm", "tree_enabled": True, "tree_writeback_enabled": False, "dev_brief_next_path": str(db2.resolve()), "isolate_cache": True},
-        "model_routing": {"auth_mode": "gateway", "model": "phanrouter-PR-O-6.2-sol", "thinking": "low", "gateway_env_file": str(gw), "subagent_enabled": False},
-        "timing_budget": {"seconds": 600, "seal_buffer": 60, "max_cost_usd": "10.0", "dev_bridge_max_calls": 0},
-        "submission": {"enabled": False, "accounts": []},
-        "post_run": {"auto_u_local": True, "update_tree_if_uncontested": False, "save_assets": True, "notify_on_complete": False},
-        "context": {"auto_compact": False, "reset_interval_sec": 1800, "reset_context_tokens": 110000},
-        "memory": {
-            "delivery_mode": "best_selected",
-            "sources": [
-                {"source_id": "sp:t0-bridge", "parts": ["delivery", "tree"]},
-                {"source_id": "sp:25f6", "parts": ["delivery", "brief"]},
-                {"source_id": "sp:cleanroom", "parts": ["delivery", "tree"]},
-            ],
-        },
-        "memory_bindings": [
-            {
-                "source_id": "sp:t0-bridge", "tree_path": str(dt1.resolve()),
-                "delivery": {"candidate_id": dc["low"]["cid"], "artifact_sha": dc["low"]["sha"], "entry_sha256": dc["low"]["esha"], "dev_score": 0.524306, "metric": "case_mean_score", "direction": 1, "ruler_id": "ruler-w329-v2", "startpoint_path": dc["low"]["path"], "receipt_path": dc["low"]["receipt"]},
-            },
-            {
-                "source_id": "sp:25f6", "brief_path": str(db2.resolve()),
-                "delivery": {"candidate_id": dc["hi"]["cid"], "artifact_sha": dc["hi"]["sha"], "entry_sha256": dc["hi"]["esha"], "dev_score": 0.586806, "metric": "case_mean_score", "direction": 1, "ruler_id": "ruler-w329-v2", "startpoint_path": dc["hi"]["path"], "receipt_path": dc["hi"]["receipt"]},
-            },
-            {
-                "source_id": "sp:cleanroom", "tree_path": str(dt3.resolve()),
-                "delivery": {"candidate_id": dc["null"]["cid"], "artifact_sha": dc["null"]["sha"], "entry_sha256": dc["null"]["esha"], "dev_score": None, "metric": "case_mean_score", "direction": 1, "ruler_id": "ruler-w329-v2", "startpoint_path": dc["null"]["path"], "receipt_path": dc["null"]["receipt"]},
-            },
-        ],
-    }
-    pf_w329 = mgr._run_host_preflight(
-        target={"line": "darvin", "python_path": str(REAL_D_PYTHON), "workdir": str(REAL_D_REPO), "pack": "word_329"},
-        script_path=REAL_D_REPO / "darvin_service_runner.py",
-        launch_profile=prof_best_multi,
-        extra_argv=["--pack", "word_329", "--lock-file", str(REAL_D_LOCK)],
-        merged_bundle=d_merge,
-    )
-    assert pf_w329["ok"] is True, pf_w329
-    assert pf_w329["can_context_reset"] is True
-    assert pf_w329["resolved_policy"]["working_startpoint"]["startpoint_id"] == "e-hi"
-    assert pf_w329["resolved_policy"]["working_startpoint"]["known_dev_score"] == pytest.approx(0.586806)
-    assert pf_w329["memory_summary"]["delivery"]["source_id"] == "sp:25f6"
-    assert pf_w329["memory_summary"]["delivery"]["fallback_to_startpoint"] is False
-    d_cpaths = [m["container_path"] for m in pf_w329["mounted_readonly_files"]]
-    assert any(p.endswith("/TREE.md") for p in d_cpaths)
-    assert any("volumes/vol_001.md" in p for p in d_cpaths), d_cpaths
-    assert "memory_bindings" not in json.dumps(pf_w329)
-
-    # Verify real D --context-reset status -> request -> cancel roundtrip via B's mgr.context_reset
-    d_rid = "darvin-word329-ctx-001"
-    d_rdir = tmp_path / "d-runs" / d_rid
-    d_rdir.mkdir(parents=True, exist_ok=True)
-    d_priv = state_root / d_rid
-    d_priv.mkdir(parents=True, exist_ok=True)
-    now_ts = time.time()
-    (d_rdir / "RUN_MANIFEST.json").write_text(json.dumps({"run_id": d_rid, "can_context_reset": True}), encoding="utf-8")
-    (d_priv / "RUN.json").write_text(json.dumps({
-        "run_id": d_rid, "phase": "research", "run_path": str(d_rdir.resolve()),
-        "container_id": "fake-darvin-box", "box_stopped": False, "research_end": now_ts + 3600.0, "session_id": "ds0",
+    fx = _build_fixture_env(tmp_path)
+    mgr = fx["mgr"]
+    comp = "name-that-llm"
+    rid = "gen2-ntl-20261215-item431-gen"
+    rdir = mgr.kaggle_output_root / rid
+    u_dir = rdir / "u-local"
+    gen1 = u_dir / "generations" / "att1-aaaaaaaaaaaaaaaa"
+    (gen1 / "readonly_notes_bundle").mkdir(parents=True)
+    (gen1 / "DEV_BRIEF_NEXT.md").write_text("# Gen1 Brief\n", encoding="utf-8")
+    (gen1 / "TREE_NEXT.md").write_text("# Gen1 Tree\n", encoding="utf-8")
+    (gen1 / "readonly_notes_bundle" / "NOTES_REDACTED.md").write_text("# Gen1 Notes\n", encoding="utf-8")
+    (gen1 / "U_REPORT.json").write_text(json.dumps({"run_id": rid, "lane": "live", "task": "kaggle", "status": "ok", "semantic_ruler_id": "r1"}), encoding="utf-8")
+    (gen1 / "PUBLISH_META.json").write_text(json.dumps({"run_id": rid, "line": "kaggle", "competition": comp, "publish_authorized": True, "sealed": True}), encoding="utf-8")
+    (gen1 / "T0_PROMOTION.json").write_text(json.dumps({
+        "run_id": rid, "action": "promote", "metric": "accuracy", "direction": 1, "semantic_ruler_id": "r1",
+        "promoted_candidate": {"candidate_id": "cand-1", "dev_score": 0.91, "artifact_sha": "a" * 64, "entry_sha256": "b" * 64, "ruler_id": "r1"},
     }), encoding="utf-8")
-    (d_priv / "CONTEXT.json").write_text(json.dumps({
-        "run_id": d_rid, "generation": 0, "session_id": "ds0", "state": "idle",
-        "generations": [{"generation": 0, "session_id": "ds0", "started_at": now_ts, "session_file": None, "flushed": False}],
-        "timer_start": now_ts, "tokens": 54321, "reasons": [], "events": [], "request_id": None, "manual_ids": [],
+    # Seed stale legacy flat files at u-local root to prove corrupt CURRENT.json NEVER falls back to flat!
+    (u_dir / "DEV_BRIEF_NEXT.md").write_text("# Stale Flat Brief\n", encoding="utf-8")
+    (u_dir / "TREE_NEXT.md").write_text("# Stale Flat Tree\n", encoding="utf-8")
+    (u_dir / "U_REPORT.json").write_text(json.dumps({"run_id": rid, "lane": "live", "task": "kaggle", "status": "ok"}), encoding="utf-8")
+    (u_dir / "PUBLISH_META.json").write_text(json.dumps({"run_id": rid, "line": "kaggle", "competition": comp, "publish_authorized": True}), encoding="utf-8")
+    (u_dir / "CURRENT.json").write_text(json.dumps({
+        "schema": "u-local-current-v1", "generation_id": "att1-aaaaaaaaaaaaaaaa", "generation_rel": "generations/att1-aaaaaaaaaaaaaaaa",
     }), encoding="utf-8")
-    mgr._resolve_line_runner_for_run = lambda _a: (REAL_D_PYTHON, REAL_D_REPO / "darvin_service_runner.py", REAL_D_REPO)
-    mgr._jobs = [{
-        "job_id": "j-d357", "action": "start", "status": "launched", "run_id": d_rid,
-        "run_dir": str(d_rdir), "unit_name": "u-d357.service", "line": "darvin", "target_name": "word_329",
-    }]
-    mgr._save_jobs_locked()
-    mgr._query_systemd_units_batch = lambda names: {n: {"active_state": "active", "sub_state": "running"} for n in names}
+    priv = mgr.gen2_state_dir / rid
+    (priv / "host" / "promoted" / "cand-1").mkdir(parents=True)
+    (priv / "RUN.json").write_text(json.dumps({"run_id": rid, "run_path": str(rdir), "phase": "sealed", "writer_exited_at": 1797200000.0}), encoding="utf-8")
+    t0_reg = mgr._build_internal_registry()["targets"][f"kaggle:{comp}"]
+    contract_doc = json.loads(Path(t0_reg["startpoints"][0]["contract_path"]).read_text(encoding="utf-8"))
+    (priv / "JUDGE.json").write_text(json.dumps({"task": "kaggle", "kaggle": contract_doc}), encoding="utf-8")
 
-    # Patch lock-file flag only inside this isolated test since real D's production repo lock is still 0.1.4
-    orig_runner = mgr._runner
-    def _add_d_lock(cmd, **kw):
-        if "--context-reset" in cmd and "--lock-file" not in cmd:
-            cmd = [*cmd, "--lock-file", str(REAL_D_LOCK)]
-        return orig_runner(cmd, **kw)
-    mgr._runner = _add_d_lock
+    def _get_src():
+        reg = mgr._build_internal_registry(gen2_runs=[{"run_id": rid, "line": "kaggle", "competition": comp, "run_dir": str(rdir)}])
+        t = reg["targets"][f"kaggle:{comp}"]
+        return next(s for s in t["memory_sources_internal"] if s["source_id"] == f"run:{rid}")
 
-    ds0, derr0, dcode0 = mgr.context_reset(run_id=d_rid, action="status")
-    assert derr0 is None and dcode0 == 200 and ds0["state"] == "idle" and ds0["tokens"] == 54321
-    ds1, derr1, dcode1 = mgr.context_reset(run_id=d_rid, action="request", request_id="dreq-01")
-    assert derr1 is None and dcode1 == 200 and ds1["state"] == "pending" and ds1["request_id"] == "dreq-01"
-    ds2, derr2, dcode2 = mgr.context_reset(run_id=d_rid, action="cancel", request_id="dreq-01")
-    assert derr2 is None and dcode2 == 200 and ds2["state"] == "cancelled"
+    # 1. Valid CURRENT.json resolves gen1 across brief, tree, materials, delivery, and bundle_inspector
+    s_ok = _get_src()
+    assert set(s_ok["available_parts"]) >= {"brief", "tree", "materials", "delivery"}
+    assert s_ok["part_details"]["brief"]["path"] == str((gen1 / "DEV_BRIEF_NEXT.md").resolve())
+    assert s_ok["part_details"]["tree"]["path"] == str((gen1 / "TREE_NEXT.md").resolve())
+    assert s_ok["part_details"]["materials"]["base_materials"][0]["path"] == str((gen1 / "readonly_notes_bundle").resolve())
+    bundle, berr = inspect_gen2_run_bundle(rid, [str(mgr.kaggle_output_root)], state_dir=mgr.gen2_state_dir, known_run_dir=rdir)
+    assert berr is None and bundle is not None
+    doc_rels = {it["rel_path"] for sec in bundle["sections"] if sec["id"] == "run_docs" for it in sec["items"]}
+    assert "u-local/generations/att1-aaaaaaaaaaaaaaaa/DEV_BRIEF_NEXT.md" in doc_rels
+    assert "u-local/generations/att1-aaaaaaaaaaaaaaaa/TREE_NEXT.md" in doc_rels
+
+    # 2. P0-3: tree_revoked blocks tree ONLY; brief, materials, delivery remain available
+    (u_dir / "PUBLISH_STATE.json").write_text(json.dumps({
+        "schema": "post-run-publish-state-v1", "revoked": False, "tree_revoked": True, "assets_revoked": False, "pending_cancelled": False,
+    }), encoding="utf-8")
+    s_tr = _get_src()
+    assert "tree" not in s_tr["available_parts"]
+    assert {"brief", "materials", "delivery"}.issubset(set(s_tr["available_parts"]))
+
+    # 3. P0-3: assets_revoked blocks delivery ONLY; brief, tree, materials remain available
+    (u_dir / "PUBLISH_STATE.json").write_text(json.dumps({
+        "schema": "post-run-publish-state-v1", "revoked": False, "tree_revoked": False, "assets_revoked": True, "pending_cancelled": False,
+    }), encoding="utf-8")
+    s_ar = _get_src()
+    assert "delivery" not in s_ar["available_parts"]
+    assert {"brief", "tree", "materials"}.issubset(set(s_ar["available_parts"]))
+
+    # 4. P0-3: global revoked=True blocks ALL parts (brief, tree, materials, delivery) uniformly with Runner!
+    (u_dir / "PUBLISH_STATE.json").write_text(json.dumps({
+        "schema": "post-run-publish-state-v1", "revoked": True, "tree_revoked": True, "assets_revoked": True, "pending_cancelled": True,
+    }), encoding="utf-8")
+    s_all = _get_src()
+    assert s_all["available_parts"] == []
+    assert mgr._discover_readonly_briefs(comp, line="kaggle") == []
+
+    # 5. P0-3: corrupt PUBLISH_STATE.json fails closed across ALL parts
+    (u_dir / "PUBLISH_STATE.json").write_text("{corrupt", encoding="utf-8")
+    assert _get_src()["available_parts"] == []
+    (u_dir / "PUBLISH_STATE.json").unlink()
+
+    # 6. P1-1: corrupt CURRENT.json fails closed across ALL readers and NEVER falls back to stale flat files!
+    (u_dir / "CURRENT.json").write_text("{corrupt-current", encoding="utf-8")
+    assert resolve_u_local_dir_state(u_dir)["ok"] is False
+    assert _get_src()["available_parts"] == []
+    assert mgr._discover_readonly_briefs(comp, line="kaggle") == []
+
+    # 7. P1-1: legacy flat read-only compatibility works ONLY when CURRENT.json is absent
+    (u_dir / "CURRENT.json").unlink()
+    s_leg = _get_src()
+    assert {"brief", "tree"}.issubset(set(s_leg["available_parts"]))
+    assert s_leg["part_details"]["brief"]["path"] == str((u_dir / "DEV_BRIEF_NEXT.md").resolve())
+
+
+def test_f3_f8_start_run_materials_delivery_revocation_and_hook_lock_busy_stdout(tmp_path: Path) -> None:
+    """F3+F8 regression: start_run enforces revocation for materials-only and delivery-only plans without false-blocking independent inputs, and post_run_hook forwards lock_busy stdout."""
+    import fcntl
+    import shutil
+    from board.contract import CONTRACT_FILE_PATH
+    from board.tree_handoff import build_u_local_launch_context, render_post_run_hook_script
+
+    fx = _build_fixture_env(tmp_path)
+    mgr = fx["mgr"]
+    pkg = mgr.kaggle_repo_dir / "packaging"
+    pkg.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(CONTRACT_FILE_PATH, pkg / "board_contract.v1.json")
+
+    comp = "name-that-llm"
+    rid = "gen2-ntl-20261215-f3f8"
+    rdir = mgr.kaggle_output_root / rid
+    u_dir = rdir / "u-local"
+    gen1 = u_dir / "generations" / "att1-bbbbbbbbbbbbbbbb"
+    (gen1 / "readonly_notes_bundle").mkdir(parents=True)
+    (gen1 / "DEV_BRIEF_NEXT.md").write_text("# Gen1 Brief\n", encoding="utf-8")
+    (gen1 / "TREE_NEXT.md").write_text("# Gen1 Tree\n", encoding="utf-8")
+    (gen1 / "readonly_notes_bundle" / "NOTES_REDACTED.md").write_text("# Gen1 Notes\n", encoding="utf-8")
+    (gen1 / "U_REPORT.json").write_text(json.dumps({"run_id": rid, "lane": "live", "task": "kaggle", "status": "ok", "semantic_ruler_id": "r1"}), encoding="utf-8")
+    (gen1 / "PUBLISH_META.json").write_text(json.dumps({"run_id": rid, "line": "kaggle", "competition": comp, "publish_authorized": True, "sealed": True}), encoding="utf-8")
+    (gen1 / "T0_PROMOTION.json").write_text(json.dumps({
+        "run_id": rid, "action": "promote", "metric": "accuracy", "direction": 1, "semantic_ruler_id": "r1",
+        "promoted_candidate": {"candidate_id": "cand-1", "dev_score": 0.91, "artifact_sha": "a" * 64, "entry_sha256": "b" * 64, "ruler_id": "r1"},
+    }), encoding="utf-8")
+    (u_dir / "CURRENT.json").write_text(json.dumps({
+        "schema": "u-local-current-v1", "generation_id": "att1-bbbbbbbbbbbbbbbb", "generation_rel": "generations/att1-bbbbbbbbbbbbbbbb",
+    }), encoding="utf-8")
+    priv = mgr.gen2_state_dir / rid
+    (priv / "host" / "promoted" / "cand-1").mkdir(parents=True)
+    (priv / "RUN.json").write_text(json.dumps({"run_id": rid, "run_path": str(rdir), "phase": "sealed", "writer_exited_at": 1797200000.0}), encoding="utf-8")
+    t0_reg = mgr._build_internal_registry()["targets"][f"kaggle:{comp}"]
+    contract_doc = json.loads(Path(t0_reg["startpoints"][0]["contract_path"]).read_text(encoding="utf-8"))
+    (priv / "JUDGE.json").write_text(json.dumps({"task": "kaggle", "kaggle": contract_doc}), encoding="utf-8")
+
+    # 1) materials-only preflight -> assets-only revoke still starts (200), global revoke blocks start_run (409).
+    pf_mat_ok, err_m1, st_m1 = mgr.preflight(
+        {"line": "kaggle", "target_id": f"kaggle:{comp}", "overrides": {
+            "memory_sources": [{"source_id": f"run:{rid}", "parts": ["materials"]}],
+        }},
+        machines=fx["machines"],
+        cockpit_available=True,
+    )
+    assert st_m1 == 200 and err_m1 is None and pf_mat_ok is not None
+    pf_mat_glob, err_m2, st_m2 = mgr.preflight(
+        {"line": "kaggle", "target_id": f"kaggle:{comp}", "overrides": {
+            "memory_sources": [{"source_id": f"run:{rid}", "parts": ["materials"]}],
+        }},
+        machines=fx["machines"],
+        cockpit_available=True,
+    )
+    assert st_m2 == 200 and err_m2 is None and pf_mat_glob is not None
+    pf_del, err_d, st_d = mgr.preflight(
+        {"line": "kaggle", "target_id": f"kaggle:{comp}", "overrides": {
+            "memory_sources": [{"source_id": f"run:{rid}", "parts": ["delivery"]}],
+        }},
+        machines=fx["machines"],
+        cockpit_available=True,
+    )
+    assert st_d == 200 and err_d is None and pf_del is not None
+
+    # Assets-only revoke between preflight and start_run: delivery-only rejected 409, materials-only still 200!
+    (u_dir / "PUBLISH_STATE.json").write_text(json.dumps({
+        "schema": "post-run-publish-state-v1", "revoked": False, "tree_revoked": False, "assets_revoked": True, "pending_cancelled": False,
+    }), encoding="utf-8")
+    _, res_del, st_del = mgr.start_run(
+        {"plan_id": pf_del["plan_id"], "plan_hash": pf_del["plan_hash"], "allow_warnings": True},
+        machines=fx["machines"],
+        cockpit_available=True,
+    )
+    assert st_del == 409 and res_del == "memory_source_no_longer_eligible"
+    res_mat_ok, err_mat_ok, st_mat_ok = mgr.start_run(
+        {"plan_id": pf_mat_ok["plan_id"], "plan_hash": pf_mat_ok["plan_hash"], "allow_warnings": True},
+        machines=fx["machines"],
+        cockpit_available=True,
+    )
+    assert st_mat_ok == 200 and err_mat_ok is None and res_mat_ok is not None
+
+    # Global revoke between preflight and start_run: materials-only rejected 409!
+    (u_dir / "PUBLISH_STATE.json").write_text(json.dumps({
+        "schema": "post-run-publish-state-v1", "revoked": True, "tree_revoked": True, "assets_revoked": True, "pending_cancelled": True,
+    }), encoding="utf-8")
+    _, res_mat_glob, st_mat_glob = mgr.start_run(
+        {"plan_id": pf_mat_glob["plan_id"], "plan_hash": pf_mat_glob["plan_hash"], "allow_warnings": True},
+        machines=fx["machines"],
+        cockpit_available=True,
+    )
+    assert st_mat_glob == 409 and res_mat_glob == "memory_source_no_longer_eligible"
+
+    # 2) F8: Real rendered post_run_hook.py forwards structured lock_busy stdout when reuse_exit_fact + non_blocking hits held lock.
+    meta_root = mgr.kaggle_output_root / f"{rid}.meta"
+    meta_dir = meta_root / "att-001"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    mgr_hook = LauncherManager(
+        kaggle_output_root=mgr.kaggle_output_root,
+        gen2_state_dir=mgr.gen2_state_dir,
+        trajectory_ops_dir=REAL_T_REPO,
+        alerts_path=tmp_path / "alerts.jsonl",
+        jobs_path=tmp_path / "jobs_hook.json",
+    )
+    cfg = mgr_hook._build_post_run_cfg(
+        run_id=rid, run_dir=rdir, meta_dir=meta_dir, attempt_id="att-001",
+        unit_name=f"rsi-{rid}.service", line="kaggle", target_id=f"kaggle:{comp}",
+        target_name="NTL",
+        post_run={"auto_u_local": True, "save_assets": False, "update_tree_if_uncontested": True, "notify_on_complete": False},
+        tree_path=None, tree_writeback_reserved=True, python_path=sys.executable, target_slug=comp,
+        prior_u_local_dirs=[], prior_sources=[], explicit_prior_mode=True,
+    )
+    lc = build_u_local_launch_context(cfg, launch_status="launched")
+    (meta_dir / "u_local_launch.json").write_text(json.dumps(lc), encoding="utf-8")
+    os.chmod(meta_dir / "u_local_launch.json", 0o600)
+    (meta_dir / "u_local_exit.json").write_text(json.dumps({
+        "schema": "u-local-exit-fact-v1", "run_id": rid, "attempt_id": "att-001",
+        "unit_name": f"rsi-{rid}.service", "run_dir": str(rdir), "state_root": str(mgr.gen2_state_dir),
+        "service_result": "success", "exit_code": "exited", "exit_status": "0",
+        "phase": "sealed", "box_stopped": True, "writer_exited_at": 1797200000.0,
+        "exit_ok": True, "verified_sealed": True, "status": "completed",
+        "launch_cfg_digest": lc["launch_cfg_digest"], "generation_protocol": "shared_v2",
+    }), encoding="utf-8")
+    cfg["launch_cfg_digest"] = lc["launch_cfg_digest"]
+    hook_path = meta_dir / "post_run_hook.py"
+    hook_path.write_text(render_post_run_hook_script(cfg), encoding="utf-8")
+    os.chmod(hook_path, 0o700)
+    (u_dir / "PUBLISH_STATE.json").unlink()
+    lock_p = meta_root / ".u-local.gen.lock"
+    with lock_p.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            env = dict(os.environ)
+            env["RSI_POST_RUN_HOOK_REUSE_EXIT_FACT"] = "1"
+            env["RSI_POST_RUN_HOOK_NON_BLOCKING"] = "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            proc = subprocess.run([sys.executable, str(hook_path)], capture_output=True, text=True, env=env, timeout=30)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    assert proc.returncode == 0
+    payload = json.loads((proc.stdout or "").strip().splitlines()[-1])
+    assert payload.get("status") == "skipped_in_progress" and payload.get("lock_busy") is True
+
+

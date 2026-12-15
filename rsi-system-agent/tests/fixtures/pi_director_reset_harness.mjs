@@ -431,13 +431,36 @@ function spawnDirector(dirs, piArgs, { envExtra = {}, onStdoutEvent, timeoutMs =
 	return { child, done, stdoutEvents };
 }
 
-function readJsonl(filePath) {
-	if (!filePath || !fs.existsSync(filePath)) return [];
-	return fs
-		.readFileSync(filePath, "utf-8")
-		.split(/\r?\n/)
-		.filter((l) => l.trim())
-		.map((l) => JSON.parse(l));
+function buildDirectorArgs(dirs, { sessionId, tools, prompt, extensions = [] }) {
+	const args = ["--offline", "--no-mcp", "--no-extensions"];
+	for (const ext of extensions) {
+		args.push("--extension", ext);
+	}
+	args.push(
+		"--no-skills",
+		"--no-context-files",
+		"--no-prompt-templates",
+		"--no-themes",
+		"--no-approve",
+		"--mode",
+		"json",
+		"--thinking",
+		"off",
+		"--agent-dir",
+		dirs.agent,
+		"--session-dir",
+		dirs.sessions,
+		"--session-id",
+		sessionId,
+		"--provider",
+		"gen2",
+		"--model",
+		"synth-model",
+		"--tools",
+		tools,
+		prompt,
+	);
+	return args;
 }
 
 // ============================================================================
@@ -721,41 +744,12 @@ async function test1_fullLifecycleBgSubagentCompactionTwoResets(rootDir) {
 	try {
 		const proc = spawnDirector(
 			dirs,
-			[
-				"--offline",
-				"--no-mcp",
-				"--no-extensions",
-				"--extension",
-				EXT_ASYNC_RUNTIME,
-				"--extension",
-				EXT_ASYNC_SUBAGENT,
-				"--extension",
-				EXT_HEADLESS_COMPACTION,
-				"--extension",
-				EXT_OUTPUT_TRUNCATION,
-				"--no-skills",
-				"--no-context-files",
-				"--no-prompt-templates",
-				"--no-themes",
-				"--no-approve",
-				"--mode",
-				"json",
-				"--thinking",
-				"off",
-				"--agent-dir",
-				dirs.agent,
-				"--session-dir",
-				dirs.sessions,
-				"--session-id",
-				"t1-gen0-session",
-				"--provider",
-				"gen2",
-				"--model",
-				"synth-model",
-				"--tools",
-				"read,bash,edit,write,find,grep,ls,bg_start,bg_status,bg_stop,subagent_start,subagent_status,subagent_send,subagent_stop",
-				`@${openingPath}`,
-			],
+			buildDirectorArgs(dirs, {
+				extensions: [EXT_ASYNC_RUNTIME, EXT_ASYNC_SUBAGENT, EXT_HEADLESS_COMPACTION, EXT_OUTPUT_TRUNCATION],
+				sessionId: "t1-gen0-session",
+				tools: "read,bash,edit,write,find,grep,ls,bg_start,bg_status,bg_stop,subagent_start,subagent_status,subagent_send,subagent_stop",
+				prompt: `@${openingPath}`,
+			}),
 			{
 				onStdoutEvent: (ev) => {
 					if (ev.type === "tool_execution_end") {
@@ -910,33 +904,14 @@ async function test2_manualCancelResumesOldSession(rootDir) {
 	});
 
 	try {
-		const proc = spawnDirector(dirs, [
-			"--offline",
-			"--no-mcp",
-			"--no-extensions",
-			"--no-skills",
-			"--no-context-files",
-			"--no-prompt-templates",
-			"--no-themes",
-			"--no-approve",
-			"--mode",
-			"json",
-			"--thinking",
-			"off",
-			"--agent-dir",
-			dirs.agent,
-			"--session-dir",
-			dirs.sessions,
-			"--session-id",
-			"t2-gen0",
-			"--provider",
-			"gen2",
-			"--model",
-			"synth-model",
-			"--tools",
-			"bash",
-			"Run bash then handle cancelled reset",
-		]);
+		const proc = spawnDirector(
+			dirs,
+			buildDirectorArgs(dirs, {
+				sessionId: "t2-gen0",
+				tools: "bash",
+				prompt: "Run bash then handle cancelled reset",
+			}),
+		);
 		const res = await proc.done;
 		assert.equal(res.code, 0, `STDERR:\n${res.stderrRaw}`);
 		assert.equal(prepareCancelled, true);
@@ -1017,35 +992,12 @@ async function test3_queuedSteerAndFollowUpDrainBeforeReset(rootDir) {
 		let injected = false;
 		const proc = spawnDirector(
 			dirs,
-			[
-				"--offline",
-				"--no-mcp",
-				"--no-extensions",
-				"--extension",
-				EXT_ASYNC_RUNTIME,
-				"--no-skills",
-				"--no-context-files",
-				"--no-prompt-templates",
-				"--no-themes",
-				"--no-approve",
-				"--mode",
-				"json",
-				"--thinking",
-				"off",
-				"--agent-dir",
-				dirs.agent,
-				"--session-dir",
-				dirs.sessions,
-				"--session-id",
-				"t3-gen0",
-				"--provider",
-				"gen2",
-				"--model",
-				"synth-model",
-				"--tools",
-				"bash,bg_start,bg_status,bg_stop",
-				"T3_GEN0_SENTINEL start bash",
-			],
+			buildDirectorArgs(dirs, {
+				extensions: [EXT_ASYNC_RUNTIME],
+				sessionId: "t3-gen0",
+				tools: "bash,bg_start,bg_status,bg_stop",
+				prompt: "T3_GEN0_SENTINEL start bash",
+			}),
 			{
 				onStdoutEvent: (ev) => {
 					if (ev.type === "tool_execution_start" && !injected) {
@@ -1142,35 +1094,15 @@ async function test4_compactionHonorsSettingsAndNoWastedCompaction(rootDir) {
 		});
 
 		try {
-			const proc = spawnDirector(dirs, [
-				"--offline",
-				"--no-mcp",
-				"--no-extensions",
-				"--extension",
-				EXT_HEADLESS_COMPACTION,
-				"--no-skills",
-				"--no-context-files",
-				"--no-prompt-templates",
-				"--no-themes",
-				"--no-approve",
-				"--mode",
-				"json",
-				"--thinking",
-				"off",
-				"--agent-dir",
-				dirs.agent,
-				"--session-dir",
-				dirs.sessions,
-				"--session-id",
-				`t4-gen0-${autoCompactEnabled ? "on" : "off"}`,
-				"--provider",
-				"gen2",
-				"--model",
-				"synth-model",
-				"--tools",
-				"bash",
-				`Start T4. ${PADDING}`,
-			]);
+			const proc = spawnDirector(
+				dirs,
+				buildDirectorArgs(dirs, {
+					extensions: [EXT_HEADLESS_COMPACTION],
+					sessionId: `t4-gen0-${autoCompactEnabled ? "on" : "off"}`,
+					tools: "bash",
+					prompt: `Start T4. ${PADDING}`,
+				}),
+			);
 			const res = await proc.done;
 			assert.equal(res.code, 0, `STDERR:\n${res.stderrRaw}`);
 			const compactCalls = server.requests.filter(isCompactionSummaryRequest).length;
@@ -1216,12 +1148,14 @@ async function test5_errorStopSigtermAndCommitFailClosed(rootDir) {
 			return { ok: true };
 		});
 		try {
-			const proc = spawnDirector(dirs, [
-				"--offline", "--no-mcp", "--no-extensions", "--no-skills", "--no-context-files",
-				"--no-prompt-templates", "--no-themes", "--no-approve", "--mode", "json", "--thinking", "off",
-				"--agent-dir", dirs.agent, "--session-dir", dirs.sessions, "--session-id", "t5a-gen0",
-				"--provider", "gen2", "--model", "synth-model", "--tools", "bash", "Run stop test",
-			]);
+			const proc = spawnDirector(
+				dirs,
+				buildDirectorArgs(dirs, {
+					sessionId: "t5a-gen0",
+					tools: "bash",
+					prompt: "Run stop test",
+				}),
+			);
 			const res = await proc.done;
 			assert.equal(res.code, 0);
 			assert.equal(fs.readdirSync(dirs.sessions).filter((f) => f.endsWith(".jsonl")).length, 1);
@@ -1257,13 +1191,12 @@ async function test5_errorStopSigtermAndCommitFailClosed(rootDir) {
 			let bgId = null;
 			const proc = spawnDirector(
 				dirs,
-				[
-					"--offline", "--no-mcp", "--no-extensions", "--extension", EXT_ASYNC_RUNTIME,
-					"--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes", "--no-approve",
-					"--mode", "json", "--thinking", "off", "--agent-dir", dirs.agent, "--session-dir", dirs.sessions,
-					"--session-id", "t5b-gen0", "--provider", "gen2", "--model", "synth-model",
-					"--tools", "bg_start,bg_status,bg_stop", "Start long bg job",
-				],
+				buildDirectorArgs(dirs, {
+					extensions: [EXT_ASYNC_RUNTIME],
+					sessionId: "t5b-gen0",
+					tools: "bg_start,bg_status,bg_stop",
+					prompt: "Start long bg job",
+				}),
 				{
 					onStdoutEvent: (ev, child) => {
 						if (ev.type === "tool_execution_end" && ev.toolName === "bg_start") {
@@ -1310,12 +1243,14 @@ async function test5_errorStopSigtermAndCommitFailClosed(rootDir) {
 			return { ok: true };
 		});
 		try {
-			const proc = spawnDirector(dirs, [
-				"--offline", "--no-mcp", "--no-extensions", "--no-skills", "--no-context-files",
-				"--no-prompt-templates", "--no-themes", "--no-approve", "--mode", "json", "--thinking", "off",
-				"--agent-dir", dirs.agent, "--session-dir", dirs.sessions, "--session-id", "t5c-gen0",
-				"--provider", "gen2", "--model", "synth-model", "--tools", "bash", "Trigger 500",
-			]);
+			const proc = spawnDirector(
+				dirs,
+				buildDirectorArgs(dirs, {
+					sessionId: "t5c-gen0",
+					tools: "bash",
+					prompt: "Trigger 500",
+				}),
+			);
 			const res = await proc.done;
 			assert.ok(blockedReasons.includes("turn_error"), `Expected turn_error in ${JSON.stringify(blockedReasons)}`);
 			assert.equal(mockHost.calls.some((c) => c.operation === "context.prepare"), false, "Must NOT switch on turn_error");
@@ -1364,12 +1299,14 @@ async function test5_errorStopSigtermAndCommitFailClosed(rootDir) {
 			return { ok: true };
 		});
 		try {
-			const proc = spawnDirector(dirs, [
-				"--offline", "--no-mcp", "--no-extensions", "--no-skills", "--no-context-files",
-				"--no-prompt-templates", "--no-themes", "--no-approve", "--mode", "json", "--thinking", "off",
-				"--agent-dir", dirs.agent, "--session-dir", dirs.sessions, "--session-id", "t5d-gen0",
-				"--provider", "gen2", "--model", "synth-model", "--tools", "read", "Trigger commit failure",
-			]);
+			const proc = spawnDirector(
+				dirs,
+				buildDirectorArgs(dirs, {
+					sessionId: "t5d-gen0",
+					tools: "read",
+					prompt: "Trigger commit failure",
+				}),
+			);
 			const res = await proc.done;
 			assert.equal(res.code, 1, "Unknown commit failure must exit non-zero (1)");
 			assert.equal(commitAttempts, 3, "commit must retry 3 times on transient socket drop");

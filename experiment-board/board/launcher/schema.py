@@ -99,27 +99,24 @@ def _compute_gen2_artifact_hash(path: Path) -> Optional[str]:
         return hashlib.sha256(payload).hexdigest()
     except OSError:
         return None
-_CARRYOVER_MOUNT_TOKENS = (
-    "carryover",
-    "pre-pause",
-    "prior",
-    "history",
-    "prev-round",
-    "archive",
-    "checkpoint",
-    "warm", "resume", "solution", "baseline",
-)
+from board.contract import load_board_contract
 
-# Task-level timeouts aligned with the Gen 2 launch profiles.
+_BOARD_CONTRACT = load_board_contract()
+_CARRYOVER_MOUNT_TOKENS = tuple(_BOARD_CONTRACT["purity"]["carryover_mount_tokens"])
+
+# Task-level timeouts loaded from the versioned read-only contract copy.
+_TIMEOUT_CONTRACT = _BOARD_CONTRACT["timeouts"]
+_TIMEOUT_BOUNDS: Dict[str, Dict[str, int]] = {
+    k: {"min": int(v["min"]), "max": int(v["max"])}
+    for k, v in _TIMEOUT_CONTRACT["bounds"].items()
+}
+_LINE_DEFAULT_TIMEOUTS: Dict[str, Dict[str, int]] = {
+    k: {"score_timeout": int(v["score_timeout"]), "delivery_timeout": int(v["delivery_timeout"])}
+    for k, v in _TIMEOUT_CONTRACT["line_defaults"].items()
+}
 _TASK_TIMEOUT_TABLE: Dict[str, Dict[str, int]] = {
-    "google-verifiable-quantum-circuit-compilation": {"score_timeout": 1200, "delivery_timeout": 120},
-    "quantum": {"score_timeout": 1200, "delivery_timeout": 120},
-    "enveda-casmi26-molecule-id-mass-spectra": {"score_timeout": 900, "delivery_timeout": 300},
-    "enveda": {"score_timeout": 900, "delivery_timeout": 300},
-    "name-that-llm": {"score_timeout": 900, "delivery_timeout": 300},
-    "ntl": {"score_timeout": 900, "delivery_timeout": 300},
-    "rogii-2-wellbore-curve-tracing": {"score_timeout": 300, "delivery_timeout": 120},
-    "rogii2": {"score_timeout": 300, "delivery_timeout": 120},
+    str(k).lower(): {"score_timeout": int(v["score_timeout"]), "delivery_timeout": int(v["delivery_timeout"])}
+    for k, v in _TIMEOUT_CONTRACT["task_overrides"].items()
 }
 
 _L2_PROXY_PRESETS = [
@@ -175,9 +172,11 @@ _DARVIN_JUDGE_PRESET_OPTIONS: List[Dict[str, str]] = [
     for spec in _DARVIN_JUDGE_PRESET_SPECS.values()
 ]
 
+from board.gen2 import GEN2_ACTIVE_PHASES, GEN2_TERMINAL_PHASES
+
 _PLAN_TTL_SECONDS = 900.0
-_ACTIVE_PHASES = {"init", "starting", "research", "waiting_for_help", "waiting_for_quota", "platform_followup"}
-_TERMINAL_PHASES = {"sealed", "fault", "exited", "expired", "stopped"}
+_ACTIVE_PHASES = set(GEN2_ACTIVE_PHASES)
+_TERMINAL_PHASES = set(GEN2_TERMINAL_PHASES)
 
 _ALLOWED_PREFLIGHT_KEYS = {"line", "target_id", "mode", "values", "overrides", "visible_keys"}
 _ALLOWED_START_KEYS = {
@@ -288,16 +287,61 @@ def _is_vision_capable_model(model: str) -> bool:
     return any(tok in low for tok in _VISION_CAPABLE_TOKENS)
 
 
-def _resolve_task_timeouts(slug: str, line: str = "kaggle") -> Dict[str, int]:
+def _validate_timeout_value(name: str, raw: Any) -> int:
+    """Strictly validate timeout seconds: reject bool, non-int, <=0, and out-of-range."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"invalid_timeout:{name}")
+    bounds = _TIMEOUT_BOUNDS.get(name, {"min": 1, "max": 14400})
+    if raw < bounds["min"] or raw > bounds["max"]:
+        raise ValueError(f"timeout_out_of_range:{name}:{raw}")
+    return raw
+
+
+def _resolve_task_timeouts(
+    slug: str,
+    line: str = "kaggle",
+    *,
+    task_defaults: Optional[Dict[str, Any]] = None,
+    explicit_overrides: Optional[Dict[str, Any]] = None,
+    frozen_timeouts: Optional[Dict[str, Any]] = None,
+) -> Dict[str, int]:
+    """Resolve score_timeout and delivery_timeout per-field with strict precedence.
+
+    Precedence (per field):
+      1. frozen_timeouts (resume)
+      2. explicit_overrides (validated strictly; never swallowed by `or`)
+      3. task_defaults (contract/manifest valid timeout)
+      4. 9-task compat table (from static contract copy, long & short aliases)
+      5. line_defaults (Kaggle 600/240, Darvin 60/30)
+    """
     key = str(slug or "").strip().lower()
+    norm_line = str(line or "kaggle").strip().lower()
+    line_key = "darvin" if norm_line == "darvin" else ("rsi-research" if norm_line in ("research", "rsi-research") else "kaggle-live")
+    base = dict(_LINE_DEFAULT_TIMEOUTS.get(line_key, {"score_timeout": 600, "delivery_timeout": 240}))
+
+    compat: Optional[Dict[str, int]] = None
     if key in _TASK_TIMEOUT_TABLE:
-        return dict(_TASK_TIMEOUT_TABLE[key])
-    for known, vals in _TASK_TIMEOUT_TABLE.items():
-        if known in key:
-            return dict(vals)
-    if line == "darvin":
-        return {"score_timeout": 60, "delivery_timeout": 30}
-    return {"score_timeout": 600, "delivery_timeout": 240}
+        compat = dict(_TASK_TIMEOUT_TABLE[key])
+    else:
+        for known, vals in _TASK_TIMEOUT_TABLE.items():
+            if known and known in key:
+                compat = dict(vals)
+                break
+
+    out: Dict[str, int] = {}
+    for field_name in ("score_timeout", "delivery_timeout"):
+        if isinstance(frozen_timeouts, dict) and field_name in frozen_timeouts and frozen_timeouts[field_name] is not None:
+            out[field_name] = _validate_timeout_value(field_name, frozen_timeouts[field_name])
+        elif isinstance(explicit_overrides, dict) and field_name in explicit_overrides:
+            # Explicit override present (even if None/0/bool/invalid) -> strictly validate, never silently fallback!
+            out[field_name] = _validate_timeout_value(field_name, explicit_overrides[field_name])
+        elif isinstance(task_defaults, dict) and field_name in task_defaults and task_defaults[field_name] is not None:
+            out[field_name] = _validate_timeout_value(field_name, task_defaults[field_name])
+        elif compat is not None and field_name in compat:
+            out[field_name] = _validate_timeout_value(field_name, compat[field_name])
+        else:
+            out[field_name] = _validate_timeout_value(field_name, base[field_name])
+    return out
 
 
 def _validate_proxy_url(raw: str) -> str:
@@ -574,12 +618,14 @@ def build_param_schema() -> List[Dict[str, Any]]:
             '--max-requests', 'advanced', 'Darvin 单轮最大模型请求数。', options=[], unit='req', min_val=5, max_val=50000, step=50,
         ),
         _param(
-            'score_timeout', '评测打分超时', 'time_budget', 'number', 2400, ['kaggle', 'darvin'],
-            '--score-timeout', 'standard', '宿主机单次候选本地打分硬超时。', options=[], unit='s', min_val=30, max_val=14400, step=60,
+            'score_timeout', '评测打分超时', 'time_budget', 'number', 600, ['kaggle', 'darvin'],
+            '--score-timeout', 'standard', '宿主机单次候选本地打分硬超时。', options=[], unit='s',
+            min_val=_TIMEOUT_BOUNDS['score_timeout']['min'], max_val=_TIMEOUT_BOUNDS['score_timeout']['max'], step=60,
         ),
         _param(
-            'delivery_timeout', '交付校验超时', 'time_budget', 'number', 300, ['kaggle', 'darvin'],
-            '--delivery-timeout', 'advanced', '宿主机交付结构 / Type C 冒烟校验超时。', options=[], unit='s', min_val=15, max_val=3600, step=30,
+            'delivery_timeout', '交付校验超时', 'time_budget', 'number', 240, ['kaggle', 'darvin'],
+            '--delivery-timeout', 'advanced', '宿主机交付结构 / Type C 冒烟校验超时。', options=[], unit='s',
+            min_val=_TIMEOUT_BOUNDS['delivery_timeout']['min'], max_val=_TIMEOUT_BOUNDS['delivery_timeout']['max'], step=30,
         ),
         _param(
             'eval_concurrency', '评测并发度', 'time_budget', 'number', 1, ['kaggle'],

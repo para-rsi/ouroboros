@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from board.launcher.hooks import _systemd_quote, verify_published_tree_next_candidate
+from board.tree_handoff import resolve_u_local_dir_state, u_local_part_revoked
 from board.launcher.host import _host_profile_payload
 from board.launcher.memory import materialize_merged_bundle_via_t
 from board.launcher.schema import (
@@ -218,29 +219,27 @@ class LauncherRuntimeMixin:
         judge_doc: Optional[Dict[str, Any]] = None,
         managed_job: Optional[Dict[str, Any]] = None,
     ) -> str:
+        from board.gen2 import classify_gen2_line
+
+        explicit_line: Optional[str] = None
         if managed_job and managed_job.get("line") in ("kaggle", "darvin"):
-            return str(managed_job["line"])
-        if isinstance(judge_doc, dict):
-            tk = str(judge_doc.get("task") or "").lower()
-            if tk == "kaggle":
-                return "kaggle"
-            if tk == "darvin":
-                return "darvin"
-            if tk == "traffic":
-                return "research"
-        if isinstance(gen2_run, dict):
-            explicit = str(gen2_run.get("line") or "").lower()
-            if explicit in ("kaggle", "darvin", "research"):
-                return explicit
-            tk = str(gen2_run.get("task") or gen2_run.get("competition") or "").lower()
-            if "traffic" in tk or "mle" in tk or "rsi-research" in tk:
-                return "research"
-        low = run_id.lower()
-        if "darvin" in low or "ppt322" in low or "word" in low:
-            return "darvin"
-        if "traffic" in low or "mlebench" in low or "research" in low:
-            return "research"
-        return "kaggle"
+            explicit_line = str(managed_job["line"])
+        elif isinstance(gen2_run, dict) and str(gen2_run.get("line") or "").lower() in ("kaggle", "darvin", "research"):
+            explicit_line = str(gen2_run["line"]).lower()
+        task_val = None
+        if isinstance(judge_doc, dict) and judge_doc.get("task"):
+            task_val = str(judge_doc["task"])
+        elif isinstance(gen2_run, dict) and gen2_run.get("task"):
+            task_val = str(gen2_run["task"])
+        comp_val = str(gen2_run.get("competition") or "") if isinstance(gen2_run, dict) else None
+        raw_dir = Path(str(gen2_run["run_dir"])) if isinstance(gen2_run, dict) and gen2_run.get("run_dir") else None
+        return classify_gen2_line(
+            run_id,
+            task=task_val,
+            competition=comp_val,
+            run_dir=raw_dir,
+            explicit_line=explicit_line,
+        )
 
     def _assess_run_state(
         self,
@@ -574,6 +573,17 @@ class LauncherRuntimeMixin:
                 if recheck is None:
                     return {"preflight": rec.get("public_plan")}, "tree_source_no_longer_eligible", 409
 
+            # Item #431 v2 §5 / P0-3: Re-verify every selected U-Local source under LOCK_SH at start_run time
+            for psrc in (ex.get("prior_sources") or ()):
+                if not isinstance(psrc, dict) or not psrc.get("u_local_dir"):
+                    continue
+                u_st = resolve_u_local_dir_state(Path(str(psrc["u_local_dir"])))
+                if not u_st["ok"] or any(
+                    u_local_part_revoked(u_st["publish_state"], str(pt))
+                    for pt in (psrc.get("parts") or ())
+                ):
+                    return {"preflight": rec.get("public_plan")}, "memory_source_no_longer_eligible", 409
+
             # Re-validate frozen snapshot_script containment under run_dir/allowed_roots (P1-6)
             if ex.get("snapshot_dir") or ex.get("snapshot_script"):
                 allowed_snap_roots = [self.kaggle_output_root] if str(ex["line"]) == "kaggle" else [self.darvin_output_root]
@@ -733,12 +743,21 @@ class LauncherRuntimeMixin:
             self._jobs.insert(0, job)
             self._save_jobs_locked()
 
-        # Outside lock: atomically write launch_profile.json (0600), post_run_hook.py (0700), manifest & invoke systemd-run
+        # Outside lock: atomically write launch_profile.json (0600), u_local_launch.json (0600),
+        # stable per-run .u-local.gen.lock (0600), post_run_hook.py (0700), manifest & invoke systemd-run
         workdir = str(ex["workdir"])
         argv_real = list(ex["argv_real"])
         kill_signal = str(ex["stop_signal"])
+        launch_ctx_path = meta_dir / "u_local_launch.json"
 
         try:
+            from board.tree_handoff import (
+                build_u_local_launch_context,
+                ensure_gen_lock_file,
+                render_post_run_hook_script,
+                update_u_local_launch_status,
+            )
+
             meta_dir.mkdir(parents=True, exist_ok=True)
             if isinstance(ex.get("merged_bundle"), dict):
                 _mat, mat_err = materialize_merged_bundle_via_t(
@@ -749,26 +768,45 @@ class LauncherRuntimeMixin:
                 if mat_err:
                     raise OSError(mat_err)
             if isinstance(ex.get("launch_profile"), dict):
-                _atomic_write_json(profile_path, _host_profile_payload(ex["launch_profile"]), mode=0o600)
-            if post_run_hook_path is not None:
-                hook_src = self._build_post_run_hook_script(
-                    run_id=run_id,
-                    run_dir=run_dir,
-                    meta_dir=meta_dir,
-                    attempt_id=attempt_id,
-                    unit_name=unit_name,
-                    line=line,
-                    target_id=str(ex["target_id"]),
-                    target_name=str(ex["target_name"]),
-                    post_run=post_run_cfg,
-                    tree_path=ex.get("tree_path"),
-                    tree_writeback_reserved=bool(ex.get("tree_writeback_reserved")),
-                    python_path=str(ex.get("python_path") or ""),
-                    target_slug=str(ex.get("target_slug") or ""),
-                    prior_u_local_dirs=list(ex.get("prior_u_local_dirs") or ()),
-                    explicit_memory_mode=bool(ex.get("explicit_memory_mode")),
-                    frozen_memory_manifest_path=ex.get("frozen_memory_manifest_path"),
+                profile_to_write = (
+                    ex["launch_profile"]
+                    if ex.get("wire_profile_frozen")
+                    else _host_profile_payload(ex["launch_profile"])
                 )
+                _atomic_write_json(profile_path, profile_to_write, mode=0o600)
+
+            # Build single canonical CFG shared by BOTH u_local_launch.json (0600) and post_run_hook.py (0700).
+            # Pre-create stable per-run `<run_dir>.meta/.u-local.gen.lock` (0600) without chmod'ing run_dir.
+            ensure_gen_lock_file(run_dir.parent / f"{run_dir.name}.meta")
+            shared_u_local_cfg = self._build_post_run_cfg(
+                run_id=run_id,
+                run_dir=run_dir,
+                meta_dir=meta_dir,
+                attempt_id=attempt_id,
+                unit_name=unit_name,
+                line=line,
+                target_id=str(ex["target_id"]),
+                target_name=str(ex["target_name"]),
+                post_run=post_run_cfg,
+                tree_path=ex.get("tree_path"),
+                tree_writeback_reserved=bool(ex.get("tree_writeback_reserved")),
+                python_path=str(ex.get("python_path") or ""),
+                target_slug=str(ex.get("target_slug") or ""),
+                prior_u_local_dirs=list(ex.get("prior_u_local_dirs") or ()),
+                prior_sources=ex.get("prior_sources"),
+                explicit_prior_mode=(
+                    bool(ex["explicit_prior_mode"])
+                    if "explicit_prior_mode" in ex
+                    else bool(ex.get("explicit_memory_mode"))
+                ),
+                frozen_memory_manifest_path=ex.get("frozen_memory_manifest_path"),
+            )
+            launch_ctx_doc = build_u_local_launch_context(shared_u_local_cfg, launch_status="pending_start")
+            _atomic_write_json(launch_ctx_path, launch_ctx_doc, mode=0o600)
+            shared_u_local_cfg["launch_cfg_digest"] = launch_ctx_doc["launch_cfg_digest"]
+
+            if post_run_hook_path is not None:
+                hook_src = render_post_run_hook_script(shared_u_local_cfg)
                 tmp_h = post_run_hook_path.with_suffix(".py.tmp")
                 hfd = os.open(str(tmp_h), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
                 with os.fdopen(hfd, "w", encoding="utf-8") as hfh:
@@ -868,6 +906,7 @@ class LauncherRuntimeMixin:
         try:
             proc = self._runner(systemd_cmd, cwd=workdir, timeout=20.0)
         except (subprocess.TimeoutExpired, OSError) as exc:
+            update_u_local_launch_status(launch_ctx_path, "start_unknown")
             sd = self._query_systemd_units_batch([unit_name]).get(unit_name)
             with self._lock, _flock_path(self.jobs_path):
                 self._load_jobs_locked()
@@ -882,6 +921,7 @@ class LauncherRuntimeMixin:
             return job, f"systemd_run_uncertain:{str(exc)[:180]}", 500
 
         if proc.returncode != 0:
+            update_u_local_launch_status(launch_ctx_path, "failed")
             err_msg = (proc.stderr or proc.stdout or f"systemd-run rc={proc.returncode}").strip()[:280]
             with self._lock, _flock_path(self.jobs_path):
                 self._load_jobs_locked()
@@ -920,6 +960,8 @@ class LauncherRuntimeMixin:
             final_status = "start_unknown"
             final_err = f"systemd_show_uncertain:{act}"
             http_code = 500
+
+        update_u_local_launch_status(launch_ctx_path, final_status)
 
         with self._lock, _flock_path(self.jobs_path):
             self._load_jobs_locked()
@@ -1426,7 +1468,12 @@ class LauncherRuntimeMixin:
             return None, err or "render_failed"
         ex = plan_record["exec"]
         pub = plan_record["public_plan"]
-        profile_doc = json.loads(json.dumps(_host_profile_payload(ex["launch_profile"])))
+        raw_profile = (
+            ex["launch_profile"]
+            if ex.get("wire_profile_frozen")
+            else _host_profile_payload(ex["launch_profile"])
+        )
+        profile_doc = json.loads(json.dumps(raw_profile))
         # Guarantee CLI never emits allow_main_account_explicit_ack=True by default
         if isinstance(profile_doc.get("submission"), dict):
             profile_doc["submission"]["allow_main_account_explicit_ack"] = False

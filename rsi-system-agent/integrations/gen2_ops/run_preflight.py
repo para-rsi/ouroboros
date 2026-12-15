@@ -20,6 +20,7 @@ from gen2_harness.host_handoff import (
     site_probe,
 )
 from integrations.gen2_ops import launch_memory, workspace_restore
+from integrations.gen2_ops.board_contract import preflight_contract_metadata
 from integrations.gen2_ops._host import identifier, read_object, write_object
 from integrations.gen2_ops.control_plane import private_file
 from integrations.gen2_ops.kaggle_runtime import (
@@ -33,7 +34,6 @@ from integrations.gen2_ops.kaggle_runtime import (
     _pool_rules,
     _resolve_kaggle_readonly_mounts,
     _resolve_memory,
-    _uses_ntl_online_test_pool,
     _validate_public_mount_paths,
     _validate_resume_type_c_ruler,
     public_mounts,
@@ -42,29 +42,25 @@ from integrations.gen2_ops.kaggle_task import KaggleTask, check_data_ready_senti
 from integrations.gen2_ops.run_policy import (
     _apply_final_submission_override,
     _apply_profile_budget_caps,
+    _apply_resume_gpu_borrow_share_scope,
     _apply_subagent_capacity,
     _build_platform_policy,
     _compare_resume_launch_policy,
     _live_network_errors,
     _validate_gpu_borrow_max_concurrent_jobs,
     build_launch_policy,
-    render_run_opening,
+    extract_launch_feature_flags,
+    render_opening_from_controls,
     resolve_launch_controls,
 )
 from integrations.gen2_ops.run_routing import (
     _build_pi,
     _director,
     _effective_pool_routing,
-    _prior_art_mounts,
     _prior_notes_dir,
-    _skills_runtime_assets,
     _validate_alt_worker_model_disjoint,
-    is_using_skills_v2,
-    load_goal_text,
     resolve_alt_worker_route,
-    resolve_effective_default_skills_dir,
-    resolve_runtime_extensions,
-    resolve_skill_paths,
+    resolve_skills_and_extensions,
     resolve_subagent_config,
     resolve_subagent_upstream,
     resolve_vision,
@@ -79,7 +75,6 @@ from integrations.gen2_thin.boundary import (
     private_directory_readonly,
 )
 from integrations.gen2_thin.box import IMAGE_PROFILES, Docker, Limits
-from integrations.gen2_thin.executor import SUBAGENT_EXTENSION
 from integrations.gen2_thin.gpu_runner import GpuJobRunner, is_shared_disk_path, remove_container_fail_closed
 from integrations.gen2_thin.platform import check_deployment_parity
 from integrations.gen2_thin.profile import (
@@ -417,6 +412,17 @@ def _resolve_gpu_contract(base_contract: GpuContract | None, args) -> GpuContrac
     )
 
 
+def _resolve_launch_type_c_baseline_sources(task, frozen_policy_doc: dict | None) -> bool | None:
+    """Resolve Type C baseline-source enforcement flag identically for setup() and preflight_only()."""
+    if task is None or task.type != "type_c":
+        return None
+    if frozen_policy_doc is not None and "type_c_require_baseline_sources" not in frozen_policy_doc:
+        if isinstance(task.type_c, dict) and "require_baseline_sources" in task.type_c:
+            return bool(task.type_c["require_baseline_sources"])
+        return True
+    return bool((task.type_c or {}).get("require_baseline_sources", False))
+
+
 def setup(args, run, private, box, *, existing=None):
     now = time.time()
     config = {"task": args.task}
@@ -435,7 +441,6 @@ def setup(args, run, private, box, *, existing=None):
         if judge_config.get(name):
             local_private(judge_config[name])
     controls_pre = resolve_launch_controls(args, task=KaggleTask(**raw_contract))
-    ntl_online_pool = _uses_ntl_online_test_pool(raw_contract, getattr(args, "_profile", None))
     _apply_final_submission_override(judge_config, controls_pre["submission"])
     ordered_accounts = controls_pre["submission"]["accounts"]
     if controls_pre["submission"]["effective_enabled"] and not args.platform_config:
@@ -466,16 +471,7 @@ def setup(args, run, private, box, *, existing=None):
     if getattr(args, "resume", False) and (private / "LAUNCH_POLICY.json").is_file():
         frozen_policy_doc = read_object(private / "LAUNCH_POLICY.json", "frozen launch policy")
     _apply_subagent_capacity(args, task, frozen_policy_doc)
-    if task.type == "type_c":
-        if frozen_policy_doc is not None and "type_c_require_baseline_sources" not in frozen_policy_doc:
-            if isinstance(task.type_c, dict) and "require_baseline_sources" in task.type_c:
-                args._type_c_require_baseline_sources = bool(task.type_c["require_baseline_sources"])
-            else:
-                args._type_c_require_baseline_sources = True
-        else:
-            args._type_c_require_baseline_sources = bool((task.type_c or {}).get("require_baseline_sources", False))
-    else:
-        args._type_c_require_baseline_sources = None
+    args._type_c_require_baseline_sources = _resolve_launch_type_c_baseline_sources(task, frozen_policy_doc)
     raw_readonly, excluded_carryover = _resolve_kaggle_readonly_mounts(
         task.readonly or {},
         controls_pre["startpoint"],
@@ -499,18 +495,15 @@ def setup(args, run, private, box, *, existing=None):
         accounts_path = private / "KAGGLE_ACCOUNTS.json"
         write_object(accounts_path, {"accounts": account_profiles})
         judge_config["accounts_file"] = str(accounts_path)
-        rules = _pool_rules(rules, ordered_accounts, legacy=ntl_online_pool)
+        rules = _pool_rules(rules, ordered_accounts)
     platform_cfg_out = dict(judge_config)
     platform_cfg_out["allow_main_account_explicit_ack"] = bool(
         controls_pre["submission"].get("allow_main_account_explicit_ack", False)
     )
     kaggle_dict = asdict(task)
-    for optional in ("workspace_snapshot", "gpu_borrow_exclude"):
+    for optional in ("workspace_snapshot", "gpu_borrow_exclude", "eval_timeouts", "score_timeout", "delivery_timeout"):
         if kaggle_dict.get(optional) is None:
             kaggle_dict.pop(optional, None)
-    if ntl_online_pool:
-        kaggle_dict.update(platform_submissions_disabled=False, online_submit_allowed=True, enable_platform=True)
-        kaggle_dict.pop("platform_submissions_disabled_reason", None)
     if kaggle_dict.get("enable_platform") is None:
         kaggle_dict.pop("enable_platform", None)
     if kaggle_dict.get("max_concurrent_subagents") is None:
@@ -667,12 +660,17 @@ def preflight_only(args, *, clock=time.time) -> dict:
         controls = resolve_launch_controls(args, task=task)
     except (OSError, ValueError, TypeError) as exc:
         return redact_policy_for_output({
+            **preflight_contract_metadata(),
             "ok": False,
             "errors": [*errors, str(exc)],
             "warnings": warnings,
             "schema_version": schema_version,
             "line": line,
             "purity_tag": profile["purity_tag"] if profile is not None else None,
+            "effective_timeouts": {
+                "score_timeout": int(args.score_timeout),
+                "delivery_timeout": int(args.delivery_timeout),
+            },
             "resolved_policy": None,
             "mounted_readonly_files": [],
             "opening_md_preview": None,
@@ -754,7 +752,6 @@ def preflight_only(args, *, clock=time.time) -> dict:
         errors.append(f"worker/gpu check failed: {exc}")
 
     account_profiles = None
-    ntl_online_pool = task is not None and _uses_ntl_online_test_pool(task, profile)
     if task is not None:
         sub_ban_reason = _contract_forbids_platform_submission(
             task, profile=getattr(args, "_profile", None), rules_path=args.rules, rules_text=rules
@@ -918,6 +915,12 @@ def preflight_only(args, *, clock=time.time) -> dict:
             errors.append(f"tree_path not found: {sp_ctrl['tree_path']}")
         else:
             tree_path = Path(sp_ctrl["tree_path"])
+            if not is_resume and not memory.summary:
+                try:
+                    launch_memory.validate_u_local_artifact_path(tree_path, part="tree")
+                except (OSError, TypeError, ValueError, KeyError) as exc:
+                    errors.append(f"invalid tree_path: {exc}")
+                    tree_path = None
     has_tree = tree_path is not None
     prior_notes = None if memory.summary else _prior_notes_dir(tree_path)
     has_dev_brief = False
@@ -932,9 +935,11 @@ def preflight_only(args, *, clock=time.time) -> dict:
                 if not Path(validated_brief).is_file():
                     errors.append(f"dev_brief_next_path not found: {validated_brief}")
                 else:
+                    if not is_resume and not memory.summary:
+                        launch_memory.validate_u_local_artifact_path(Path(validated_brief), part="brief")
                     has_dev_brief = True
                     dev_brief_host_path = str(Path(validated_brief).resolve())
-        except ValueError as exc:
+        except (OSError, TypeError, ValueError, KeyError) as exc:
             errors.append(str(exc))
 
     # Resolve model, vision, subagent, skills, extensions (read-only)
@@ -974,61 +979,33 @@ def preflight_only(args, *, clock=time.time) -> dict:
             "enabled": False,
             "disabled_reason": "alt_worker_key_invalid",
         }
-    if alt_worker_route is not None:
-        if not subagent_extensions and Path(SUBAGENT_EXTENSION).is_file():
-            subagent_extensions = (str(Path(SUBAGENT_EXTENSION)),)
-    eff_default_skills_dir = resolve_effective_default_skills_dir(args, frozen_doc if is_resume else None)
-    eff_goal_path, eff_prior_art_dir = _skills_runtime_assets(eff_default_skills_dir)
-    try:
-        resolved_skills = resolve_skill_paths(
-            [*(args.skill or []), *memory.skills],
-            default_skills_dir=eff_default_skills_dir,
-            use_default_skills=not args.no_default_skills,
-            include_public_research=public_research_allowed,
-        )
-    except (OSError, ValueError) as exc:
-        errors.append(f"skills invalid: {exc}")
-        resolved_skills = ()
-    using_skills_v2 = is_using_skills_v2(resolved_skills)
-    write_gm_memo = False
-    goal_text = load_goal_text(using_skills_v2, goal_path=eff_goal_path)
-    prior_art_mounts = _prior_art_mounts(eff_prior_art_dir, public_research_allowed=public_research_allowed)
-    has_prior_art = bool(prior_art_mounts)
-    runtime_extensions = resolve_runtime_extensions()
-    all_ext_sources = tuple(dict.fromkeys((*runtime_extensions, *subagent_extensions)))
-    ext_container_paths = tuple(
-        str(Path(raw).resolve()) if Path(raw).resolve().is_relative_to(DISK4 / "runtimes")
-        else f"/inputs/pi-extensions/{Path(raw).name}"
-        for raw in all_ext_sources
+    sk = resolve_skills_and_extensions(
+        args,
+        frozen_lp=frozen_doc if is_resume else None,
+        memory_skills=memory.skills,
+        public_research_allowed=public_research_allowed,
+        subagent_extensions=subagent_extensions,
+        alt_worker_route=alt_worker_route,
+        disk4=DISK4,
+        errors=errors,
     )
 
-    has_search = bool(nr_ctrl["l1_search"]["effective_enabled"])
-    has_egress = bool(nr_ctrl["l2_egress"]["enabled"])
-    egress_allow_public = bool(nr_ctrl["l2_egress"].get("allow_public", False))
-    has_dr = bool(nr_ctrl["l3_dr"]["effective_enabled"])
-    has_fetch = bool((nr_ctrl.get("fetch") or {}).get("enabled", False))
-    has_paper = bool((nr_ctrl.get("paper") or {}).get("enabled", False))
-    has_assets = controls["asset_enabled"]
-    auto_assets = controls["automatic_asset_rules"] is not None
-    if auto_assets:
+    if account_profiles is not None:
+        rules = _pool_rules(rules, ordered_accounts)
+    flags = extract_launch_feature_flags(
+        args,
+        controls,
+        task=task,
+        rules_text=rules,
+        has_target=bool(binding is not None or task is not None),
+        alt_worker_route=alt_worker_route,
+    )
+    has_platform = flags["has_platform"]
+    if flags["auto_assets"]:
         if args.run_dir is None or not is_shared_disk_path(args.run_dir):
             errors.append("automatic assets require a live Kaggle run on shared disk4")
         mounted_readonly.append({"container_path": "/assets", "host_path": "<run>/_asset_delivery/visible",
                                  "kind": "shared_public_assets"})
-    has_gpu_borrow = bool(args.mode == "live" and not getattr(args, "dry_run", False))
-    if account_profiles is not None:
-        rules = _pool_rules(rules, ordered_accounts, legacy=ntl_online_pool)
-    preflight_sub_ban = _contract_forbids_platform_submission(
-        task, profile=getattr(args, "_profile", None), rules_path=args.rules, rules_text=rules
-    )
-    has_platform = bool((binding is not None or task is not None) and sub_ctrl["effective_enabled"] and preflight_sub_ban is None)
-    eval_needs_oof = bool(task is not None and task.type in ("csv", "type_c"))
-    eval_needs_test_pred = bool(task is not None and task.type in ("csv", "type_c"))
-    alt_worker_info = (
-        (alt_worker_route["name"], alt_worker_route["model"], alt_worker_route["max_calls_per_run"])
-        if alt_worker_route is not None
-        else None
-    )
     agent_cards_preview = {}
     if not is_resume and model_doc and (subagent_model or alt_worker_route is not None):
         try:
@@ -1037,14 +1014,12 @@ def preflight_only(args, *, clock=time.time) -> dict:
                 subagent_model=subagent_model, subagent_thinking=subagent_thinking,
                 subagent_route=subagent_route, alt_worker_route=alt_worker_route,
             )
-            agent_cards_preview = pi.render_agent_profiles(goal_text=goal_text, rules_summary=rules)
+            agent_cards_preview = pi.render_agent_profiles(goal_text=sk.goal_text)
         except (KeyError, TypeError, ValueError) as exc:
             errors.append(f"Pi agent profiles invalid: {exc}")
 
     # Readonly files manifest
     mounted_readonly.append({"container_path": "/inputs/gen2/OPENING.md", "host_path": "<generated>", "kind": "opening"})
-    if write_gm_memo:
-        mounted_readonly.append({"container_path": "/inputs/gen2/GM_MEMO.md", "host_path": "<generated>", "kind": "gm_memo"})
     mounted_readonly.append({"container_path": "/inputs/gen2/models.json", "host_path": "<generated>", "kind": "pi_config"})
     mounted_readonly.append({"container_path": "/inputs/gen2/settings.json", "host_path": "<generated>", "kind": "pi_config"})
     agent_files = []
@@ -1077,16 +1052,16 @@ def preflight_only(args, *, clock=time.time) -> dict:
             "kind": "dev_brief_next" if args.task == "kaggle" else "dev_brief",
         })
     mounted_readonly.append({"container_path": "/inputs/gen2/inbox", "host_path": "<run>/inbox", "kind": "inbox"})
-    if has_dr:
+    if flags["has_dr"]:
         mounted_readonly.append({"container_path": "/inputs/gen2/dr", "host_path": "<run>/dr", "kind": "deep_research"})
     mounted_readonly.extend(
         {"container_path": target, "host_path": str(source.resolve()), "kind": "prior_art"}
-        for target, source in prior_art_mounts.items()
+        for target, source in sk.prior_art_mounts.items()
     )
-    for idx, sk in enumerate(resolved_skills):
+    for idx, skill_path in enumerate(sk.resolved_skills):
         mounted_readonly.append({
-            "container_path": f"/inputs/skills/{idx:02d}-{sk.name}/SKILL.md",
-            "host_path": str(sk),
+            "container_path": f"/inputs/skills/{idx:02d}-{skill_path.name}/SKILL.md",
+            "host_path": str(skill_path),
             "kind": "skill",
         })
     driver = None
@@ -1100,31 +1075,26 @@ def preflight_only(args, *, clock=time.time) -> dict:
                 errors.append("context.reset_context_tokens exceeds Director window")
     except (OSError, ValueError, TypeError) as exc:
         errors.append(str(exc))
-    for src, cpath in zip(all_ext_sources, ext_container_paths):
+    for src, cpath in zip(sk.all_ext_sources, sk.ext_container_paths):
         mounted_readonly.append({
             "container_path": cpath,
             "host_path": str(Path(src).resolve()),
             "kind": "pi_extension",
         })
 
-    if task is not None and task.type == "type_c":
-        if is_resume and frozen_doc is not None and "type_c_require_baseline_sources" not in frozen_doc:
-            if isinstance(task.type_c, dict) and "require_baseline_sources" in task.type_c:
-                args._type_c_require_baseline_sources = bool(task.type_c["require_baseline_sources"])
-            else:
-                args._type_c_require_baseline_sources = True
-        else:
-            args._type_c_require_baseline_sources = bool((task.type_c or {}).get("require_baseline_sources", False))
-    else:
-        args._type_c_require_baseline_sources = None
+    args._type_c_require_baseline_sources = _resolve_launch_type_c_baseline_sources(
+        task, frozen_doc if is_resume else None,
+    )
+    if is_resume and frozen_doc is not None:
+        _apply_resume_gpu_borrow_share_scope(args, frozen_doc)
 
     resolved_policy = build_launch_policy(
         args,
         resolved_vision=resolved_vision,
-        resolved_skills=resolved_skills,
+        resolved_skills=sk.resolved_skills,
         subagent_model=subagent_model,
         subagent_thinking=subagent_thinking,
-        extensions=ext_container_paths,
+        extensions=sk.ext_container_paths,
         subagent_route=subagent_route,
         controls=controls,
     )
@@ -1163,11 +1133,6 @@ def preflight_only(args, *, clock=time.time) -> dict:
 
     # On resume preflight, verify LAUNCH_POLICY.json drift read-only
     if is_resume and frozen_doc is not None:
-        if bool(getattr(args, "gpu_borrow_allow_idle_serving", False)):
-            if "gpu_borrow_share_scope" not in frozen_doc and bool(frozen_doc.get("gpu_borrow_allow_idle_serving", False)):
-                resolved_policy["gpu_borrow_share_scope"] = "idle_serving_only"
-            elif "gpu_borrow_share_scope" in frozen_doc:
-                resolved_policy["gpu_borrow_share_scope"] = str(frozen_doc["gpu_borrow_share_scope"])
         try:
             compare_policy = {
                 k: v for k, v in resolved_policy.items()
@@ -1182,6 +1147,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
         task=task,
         account_order=list(sub_ctrl["accounts"]) if has_platform else [],
         allow_test_account_final=bool(judge_config.get("allow_test_account_final", False)),
+        allow_main_account_explicit_ack=bool(sub_ctrl.get("allow_main_account_explicit_ack", False)),
         research_end=research_end,
         submission_end=submission_end,
     )
@@ -1189,46 +1155,26 @@ def preflight_only(args, *, clock=time.time) -> dict:
     if is_resume and frozen_opening_text is not None:
         opening_preview = frozen_opening_text
     else:
-        opening_preview = render_run_opening(
-            handoff=getattr(args, "_handoff", None),
+        opening_preview = render_opening_from_controls(
+            args,
+            controls,
+            flags,
+            sk,
+            task=task,
             rules=rules,
             deadline=research_end,
             has_tree=has_tree,
             has_prior_notes=prior_notes is not None,
-            has_platform=has_platform,
             artifact=seed_artifact,
             entry=entry or "candidate",
-            has_gm_memo=write_gm_memo,
             has_dev_brief=has_dev_brief,
-            subagent_info=(args.subagent_name, subagent_model) if (subagent_model and subagent_extensions) else None,
-            has_async_runtime=bool(runtime_extensions),
-            early_finish=args.early_finish,
-            has_search=has_search,
-            has_fetch=has_fetch,
-            has_paper=has_paper,
-            has_assets=has_assets,
-            automatic_assets=auto_assets,
-            remote_assets=auto_assets and controls["automatic_asset_rules"]["allow_remote_fetch"],
-            has_batch_llm=controls["batch_llm"]["enabled"],
-            has_prior_art=has_prior_art,
-            has_dr=has_dr,
-            dr_providers=nr_ctrl["l3_dr"]["allowed_providers"],
-            dr_default_provider=nr_ctrl["l3_dr"]["default_provider"],
-            dr_allow_follow_up=nr_ctrl["l3_dr"]["allow_follow_up"],
-            has_egress=has_egress,
-            egress_allow_public=egress_allow_public,
-            goal_text=goal_text,
-            alt_worker_info=alt_worker_info,
-            has_gpu_borrow=has_gpu_borrow,
+            subagent_model=subagent_model,
+            platform_policy=preflight_platform_policy,
+            restored=bool(getattr(args, "_workspace_snapshot", None)),
+            started_at=now,
             gpu_borrow_mode=gpu_borrow_mode,
             gpu_borrow_allow_idle_serving=gpu_borrow_allow_idle,
             gpu_borrow_max_concurrent_jobs=gpu_borrow_max_conc,
-            eval_needs_oof=eval_needs_oof,
-            eval_needs_test_pred=eval_needs_test_pred,
-            platform_policy=preflight_platform_policy,
-            type_c=task.type_c if task else None,
-            task_round_id=task.round_id if task else None,
-            restored=bool(getattr(args, "_workspace_snapshot", None)), started_at=now,
         ) + memory.opening()
 
     if getattr(args, "_handoff", None):
@@ -1251,6 +1197,7 @@ def preflight_only(args, *, clock=time.time) -> dict:
     for key in ("memory_bindings", "memory_tree_path", "memory_cli"):
         resolved_policy.pop(key, None)
     return redact_policy_for_output({
+        **preflight_contract_metadata(),
         "memory_summary": memory.summary,
         "post_run_executor": "external_caller_not_scheduled_by_kaggle_runner",
         "ok": len(errors) == 0,
@@ -1259,6 +1206,11 @@ def preflight_only(args, *, clock=time.time) -> dict:
         "schema_version": schema_version,
         "line": line,
         "purity_tag": sp_ctrl["purity_tag"],
+        "effective_timeouts": {
+            "score_timeout": int(args.score_timeout),
+            "delivery_timeout": int(args.delivery_timeout),
+        },
+        "effective_skills_dir": str(sk.eff_default_skills_dir),
         "resolved_policy": resolved_policy,
         "mounted_readonly_files": mounted_readonly,
         "opening_md_preview": opening_preview,

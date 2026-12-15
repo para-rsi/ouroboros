@@ -21,21 +21,112 @@ from .artifacts import Artifacts
 ACTIVE = {"queued", "running"}
 SENSITIVE_RESIDUAL_KEYS = frozenset({
     "y_true", "target", "targets", "label", "labels", "ground_truth", "truth",
+    "private_truth", "truth_path",
     "row_id", "row_ids", "sample_id", "sample_ids", "station_id", "link_id", "timestamp",
     "per_sample_errors", "residuals", "worst_residuals", "y_pred",
+    "oof", "oof_pred", "oof_preds", "oof_predictions", "predictions", "preds", "test_pred", "test_preds",
+    "stderr", "stdout", "judge_log", "scorer_log", "raw_log", "logs", "traceback",
 })
 ALLOWED_SLICE_METRICS = frozenset({
-    "S_state", "S_speed", "S_flow",
-    "speed_rmse_kmh", "flow_rmse_vph_per_lane",
-    "speed_mae", "flow_mae", "mae", "rmse", "score", "n",
+    "score", "metric", "primary", "proxy", "n", "count",
+    "mae", "rmse", "mse", "mape", "smape", "r2",
+    "logloss", "log_loss", "brier",
+    "accuracy", "balanced_accuracy", "f1", "macro_f1", "micro_f1",
+    "precision", "recall", "auc", "roc_auc", "pr_auc",
+    "mrr", "map", "ndcg", "iou", "dice", "pq",
 })
-ALLOWED_SLICE_LABELS = frozenset({"corridor", "panel", "regime", "group", "slice"})
+ALLOWED_SLICE_LABELS = frozenset({"group", "slice", "split", "bucket", "name"})
+_SAFE_METRIC_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+_SAFE_STATUS_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+_SAFE_SALT_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_MAX_SLICE_GROUPS = 32
+_MAX_WORST_SLICES = 10
+_MAX_BREAKDOWN_KEYS = 32
+_MAX_BREAKDOWN_SAMPLES = 32
+_MAX_BREAKDOWN_TRACKS = 16
+_MAX_TRACK_SUBMETRICS = 24
+SCORE_SCHEMA_ERROR_EXIT_CODE = 65
 
 
-def sanitize_error_slices(raw_slices) -> dict | None:
-    """Keep strictly aggregate non-leaky slice metrics; never expose row-level targets or IDs."""
+class ScoreSchemaError(ValueError):
+    """Raised when a judge score receipt violates the strict numeric/schema contract."""
+
+
+def _normalize_salt_id(value) -> str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None
+    if not _SAFE_SALT_TOKEN_RE.fullmatch(text):
+        return None
+    if text.lower() in SENSITIVE_RESIDUAL_KEYS:
+        return None
+    return text
+
+
+def _safe_allowed_salts(allowed_salts) -> frozenset[str]:
+    if not allowed_salts:
+        return frozenset()
+    out: set[str] = set()
+    for raw in allowed_salts:
+        norm = _normalize_salt_id(raw)
+        if norm is not None:
+            out.add(norm)
+    return frozenset(out)
+
+
+def _safe_extra_metrics(allowed_metrics) -> frozenset[str]:
+    if not allowed_metrics:
+        return frozenset()
+    out: set[str] = set()
+    for raw in allowed_metrics:
+        if (
+            isinstance(raw, str)
+            and _SAFE_METRIC_KEY_RE.fullmatch(raw)
+            and raw.lower() not in SENSITIVE_RESIDUAL_KEYS
+        ):
+            out.add(raw)
+    return frozenset(out)
+
+
+def _clean_short_label(value, *, max_len: int = 64) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if (
+        not text
+        or len(text) > max_len
+        or "\n" in text
+        or "\r" in text
+        or "\x00" in text
+        or text.startswith("/")
+        or ".." in text
+    ):
+        return None
+    return text
+
+
+def _clean_numeric_metric(value):
+    if value is None:
+        return None, True
+    if isinstance(value, bool):
+        return None, False
+    if isinstance(value, int):
+        return int(value), True
+    if isinstance(value, float) and isfinite(value):
+        return round(float(value), 6), True
+    return None, False
+
+
+def sanitize_error_slices(raw_slices, *, allowed_metrics=None) -> dict | None:
+    """Keep strictly aggregate non-leaky slice metrics; never expose row-level targets, IDs, or OOF."""
     if not isinstance(raw_slices, dict):
         return None
+    metric_allowlist = ALLOWED_SLICE_METRICS | _safe_extra_metrics(allowed_metrics)
 
     def _clean_entry(entry) -> dict | None:
         if not isinstance(entry, dict):
@@ -44,37 +135,36 @@ def sanitize_error_slices(raw_slices) -> dict | None:
         for k, v in entry.items():
             if not isinstance(k, str) or k.lower() in SENSITIVE_RESIDUAL_KEYS:
                 continue
-            if k in ALLOWED_SLICE_LABELS and isinstance(v, str) and len(v) <= 64:
-                cleaned[k] = v
-            elif k in ALLOWED_SLICE_METRICS:
-                if v is None:
-                    cleaned[k] = None
-                elif isinstance(v, bool):
-                    continue
-                elif isinstance(v, int):
-                    cleaned[k] = int(v)
-                elif isinstance(v, float) and isfinite(v):
-                    cleaned[k] = round(float(v), 6)
+            if k in ALLOWED_SLICE_LABELS:
+                label = _clean_short_label(v, max_len=64)
+                if label is not None:
+                    cleaned[k] = label
+            elif k in metric_allowlist:
+                num, ok = _clean_numeric_metric(v)
+                if ok:
+                    cleaned[k] = num
         return cleaned or None
 
     out = {}
-    for bucket in ("by_regime", "by_corridor"):
-        section = raw_slices.get(bucket)
-        if isinstance(section, dict):
-            clean_section = {}
-            for name, entry in sorted(section.items()):
-                if not isinstance(name, str) or len(name) > 64:
-                    continue
-                cleaned = _clean_entry(entry)
-                if cleaned:
-                    clean_section[name] = cleaned
-            if clean_section:
-                out[bucket] = clean_section
+    by_group = raw_slices.get("by_group")
+    if isinstance(by_group, dict):
+        clean_section = {}
+        for name, entry in sorted(by_group.items()):
+            if len(clean_section) >= _MAX_SLICE_GROUPS:
+                break
+            clean_name = _clean_short_label(name, max_len=64)
+            if clean_name is None or clean_name.lower() in SENSITIVE_RESIDUAL_KEYS:
+                continue
+            cleaned = _clean_entry(entry)
+            if cleaned:
+                clean_section[clean_name] = cleaned
+        if clean_section:
+            out["by_group"] = clean_section
 
     worst = raw_slices.get("worst_slices")
     if isinstance(worst, list):
         clean_worst = []
-        for entry in worst[:10]:
+        for entry in worst[:_MAX_WORST_SLICES]:
             cleaned = _clean_entry(entry)
             if cleaned:
                 clean_worst.append(cleaned)
@@ -82,6 +172,106 @@ def sanitize_error_slices(raw_slices) -> dict | None:
             out["worst_slices"] = clean_worst
 
     return out or None
+
+
+def sanitize_breakdown(raw_breakdown, *, allowed_metrics=None, allowed_salts=None) -> dict | None:
+    """Keep only allowlisted bounded aggregate breakdown metrics; reject row-level/OOF/log leaks."""
+    if not isinstance(raw_breakdown, dict) or not raw_breakdown:
+        return None
+    metric_allowlist = ALLOWED_SLICE_METRICS | _safe_extra_metrics(allowed_metrics)
+    salt_allowlist = _safe_allowed_salts(allowed_salts)
+
+    def _clean_sub_dict(raw_map) -> dict | None:
+        if not isinstance(raw_map, dict):
+            return None
+        clean_sub = {}
+        for sk, sv in raw_map.items():
+            if len(clean_sub) >= _MAX_TRACK_SUBMETRICS:
+                break
+            if not isinstance(sk, str) or sk.lower() in SENSITIVE_RESIDUAL_KEYS or sk not in metric_allowlist:
+                continue
+            num, ok = _clean_numeric_metric(sv)
+            if ok:
+                clean_sub[sk] = num
+        return clean_sub or None
+
+    samples = raw_breakdown.get("samples")
+    if salt_allowlist and isinstance(samples, list) and samples:
+        cleaned_samples = []
+        seen_salts: set[str] = set()
+        duplicate_salt = False
+        for entry in samples[:_MAX_BREAKDOWN_SAMPLES]:
+            if not isinstance(entry, dict):
+                continue
+            salt = _normalize_salt_id(entry.get("salt"))
+            if salt is None or salt not in salt_allowlist:
+                continue
+            if salt in seen_salts:
+                duplicate_salt = True
+                break
+            seen_salts.add(salt)
+            item: dict = {"salt": salt}
+            if isinstance(entry.get("valid"), bool):
+                item["valid"] = entry["valid"]
+            score_val, score_ok = _clean_numeric_metric(entry.get("score"))
+            if score_ok and score_val is not None:
+                item["score"] = float(score_val)
+            raw_tracks = entry.get("tracks")
+            if isinstance(raw_tracks, dict):
+                tracks = {}
+                for tk, tv in raw_tracks.items():
+                    if len(tracks) >= _MAX_BREAKDOWN_TRACKS:
+                        break
+                    if (
+                        not isinstance(tk, str)
+                        or not _SAFE_METRIC_KEY_RE.fullmatch(tk)
+                        or tk.lower() in SENSITIVE_RESIDUAL_KEYS
+                        or not isinstance(tv, dict)
+                    ):
+                        continue
+                    kept = {}
+                    for fk, fv in tv.items():
+                        if not isinstance(fk, str) or fk.lower() in SENSITIVE_RESIDUAL_KEYS:
+                            continue
+                        if fk == "status":
+                            if isinstance(fv, str) and _SAFE_STATUS_TOKEN_RE.fullmatch(fv.strip()):
+                                kept["status"] = fv.strip()
+                        elif fk == "valid":
+                            if isinstance(fv, bool):
+                                kept["valid"] = fv
+                        elif fk in ("metrics", "resources"):
+                            sub = _clean_sub_dict(fv)
+                            if sub:
+                                kept[fk] = sub
+                        elif fk in metric_allowlist:
+                            num, ok = _clean_numeric_metric(fv)
+                            if ok:
+                                kept[fk] = num
+                    if kept:
+                        tracks[tk] = kept
+                if tracks:
+                    item["tracks"] = tracks
+            if len(item) > 1:
+                cleaned_samples.append(item)
+        if not duplicate_salt and cleaned_samples:
+            return {"samples": cleaned_samples}
+
+    clean = {}
+    for key, value in raw_breakdown.items():
+        if len(clean) >= _MAX_BREAKDOWN_KEYS:
+            break
+        if not isinstance(key, str) or key.lower() in SENSITIVE_RESIDUAL_KEYS:
+            continue
+        if key == "status":
+            if isinstance(value, str) and _SAFE_STATUS_TOKEN_RE.fullmatch(value.strip()):
+                clean["status"] = value.strip()
+            continue
+        if key not in metric_allowlist:
+            continue
+        num, ok = _clean_numeric_metric(value)
+        if ok:
+            clean[key] = num
+    return clean or None
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float:
@@ -214,15 +404,87 @@ def build_eval_telemetry(
         if estimated_full is not None:
             telemetry["within_inference_budget"] = bool(estimated_full <= float(budget_sec))
 
+    allowed_metrics = cfg.get("allowed_metrics")
+    allowed_salts = cfg.get("allowed_salts")
     residual_summary = summarize_residuals(raw_errors, expose_val_residuals=expose)
     if residual_summary is not None:
         telemetry.update(residual_summary)
-    error_slices = sanitize_error_slices(result.get("error_slices"))
+    error_slices = sanitize_error_slices(result.get("error_slices"), allowed_metrics=allowed_metrics)
     if error_slices is not None:
         telemetry["error_slices"] = error_slices
-    if isinstance(result.get("breakdown"), dict) and result["breakdown"]:
-        telemetry["breakdown"] = result["breakdown"]
+    breakdown = sanitize_breakdown(
+        result.get("breakdown"),
+        allowed_metrics=allowed_metrics,
+        allowed_salts=allowed_salts,
+    )
+    if breakdown is not None:
+        telemetry["breakdown"] = breakdown
     return telemetry
+
+
+_PUBLIC_TELEMETRY_NUMERIC_FIELDS = (
+    "eval_wall_sec",
+    "probe_wall_sec",
+    "sample_count",
+    "ms_per_sample",
+    "estimated_full_test_sec",
+    "peak_vram_mb",
+    "total_vram_mb",
+    "inference_budget_sec",
+    "nan_or_inf_count",
+    "extreme_outlier_count",
+)
+_QUANTILE_FIELDS = ("p50", "p90", "p95", "p99", "max")
+
+
+def sanitize_public_telemetry(telem, *, telemetry_config: dict | None = None) -> dict | None:
+    """Strictly project public eval telemetry so unapproved breakdown/sample/private fields never surface."""
+    if not isinstance(telem, dict):
+        return None
+    cfg = telemetry_config or {}
+    out: dict = {}
+    for field in _PUBLIC_TELEMETRY_NUMERIC_FIELDS:
+        if field in telem:
+            val, ok = _clean_numeric_metric(telem[field])
+            if ok:
+                out[field] = val
+    if isinstance(telem.get("within_inference_budget"), bool):
+        out["within_inference_budget"] = telem["within_inference_budget"]
+    if "error_quantiles" in telem:
+        raw_q = telem["error_quantiles"]
+        if raw_q is None:
+            out["error_quantiles"] = None
+        elif isinstance(raw_q, dict):
+            clean_q = {}
+            for qk in _QUANTILE_FIELDS:
+                if qk in raw_q:
+                    qv, ok = _clean_numeric_metric(raw_q[qk])
+                    if ok and qv is not None:
+                        clean_q[qk] = qv
+            if clean_q:
+                out["error_quantiles"] = clean_q
+    allowed_metrics = cfg.get("allowed_metrics")
+    allowed_salts = cfg.get("allowed_salts")
+    if "error_slices" in telem:
+        slices = sanitize_error_slices(telem["error_slices"], allowed_metrics=allowed_metrics)
+        if slices is not None:
+            out["error_slices"] = slices
+    if "breakdown" in telem:
+        breakdown = sanitize_breakdown(
+            telem["breakdown"],
+            allowed_metrics=allowed_metrics,
+            allowed_salts=allowed_salts,
+        )
+        if breakdown is not None:
+            out["breakdown"] = breakdown
+    if bool(cfg.get("expose_val_residuals", False)) and isinstance(telem.get("worst_residuals"), list):
+        safe_rows = []
+        for entry in telem["worst_residuals"][:32]:
+            if isinstance(entry, dict):
+                safe_rows.append({k: entry.get(k) for k in ("id", "y_true", "y_pred", "error") if k in entry})
+        if safe_rows:
+            out["worst_residuals"] = safe_rows
+    return out or None
 
 
 DELIVERY_DIAGNOSTIC_PREFIX = "DELIVERY_DIAGNOSTIC: "
@@ -523,20 +785,28 @@ class EvalQueue:
                         vram_thread = Thread(target=_sample_vram, daemon=True)
                         vram_thread.start()
                     try:
-                        result = self._run_stage(command(row, artifact), event, limit, self.host / f"{row['id']}-{stage}.log")
+                        result = self._run_stage(
+                            command(row, artifact),
+                            event,
+                            limit,
+                            self.host / f"{row['id']}-{stage}.log",
+                            stage=stage,
+                        )
                     finally:
                         vram_stop.set()
                         if vram_thread is not None:
                             vram_thread.join(timeout=1.0)
                     stage_wall = time.monotonic() - stage_start
                     if stage == "score":
-                        for key in ("dev_score", "proxy_score"):
-                            value = result.get(key)
-                            if (value is None and key == "proxy_score"):
-                                continue
-                            if type(value) not in (int, float) or not isfinite(value):
-                                raise ValueError("invalid judge score")
-                            row[key] = value
+                        dev_score = result.get("dev_score")
+                        if type(dev_score) not in (int, float) or not isfinite(dev_score):
+                            raise ScoreSchemaError("invalid judge score")
+                        proxy_score = result.get("proxy_score")
+                        if proxy_score is not None and (type(proxy_score) not in (int, float) or not isfinite(proxy_score)):
+                            raise ScoreSchemaError("invalid judge score")
+                        row["dev_score"] = dev_score
+                        if proxy_score is not None:
+                            row["proxy_score"] = proxy_score
                         row["telemetry"] = build_eval_telemetry(
                             result,
                             eval_wall_sec=stage_wall,
@@ -552,6 +822,8 @@ class EvalQueue:
             row.update(state="cancelled", error="cancelled")
         except TimeoutError:
             row.update(state="timeout", error="stage_timeout")
+        except ScoreSchemaError:
+            row.update(state="error", error="score_schema_error")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             failed_stage = row.get("stage", "eval")
             update = {"state": "error", "error": f"{failed_stage}_failed"}
@@ -569,7 +841,7 @@ class EvalQueue:
                 self.events.pop(row["id"], None)
                 write_object(path, row)
 
-    def _run_stage(self, command, event, limit, log):
+    def _run_stage(self, command, event, limit, log, *, stage: str | None = None):
         deadline = time.monotonic() + min(limit, max(0.0, self.drain_deadline - time.time()))
         receipt = log.with_suffix(".receipt")
         receipt.unlink(missing_ok=True)
@@ -588,9 +860,16 @@ class EvalQueue:
                         raise TimeoutError
                 if proc.returncode in (124, 137):
                     raise TimeoutError
+                if stage == "score" and proc.returncode == SCORE_SCHEMA_ERROR_EXIT_CODE:
+                    raise ScoreSchemaError("invalid judge score")
                 if proc.returncode:
                     raise ValueError("judge stage rejected the candidate")
-        return read_object(receipt, "judge stage receipt")
+        try:
+            return read_object(receipt, "judge stage receipt")
+        except ValueError as exc:
+            if stage == "score":
+                raise ScoreSchemaError("invalid judge score receipt") from exc
+            raise
 
     def close(self, *, wait_until: float | None = None, on_tick=None):
         with self.lock:

@@ -77,19 +77,7 @@ def _file_sig(path: str) -> Tuple[int, int]:
     return (st.st_mtime_ns, st.st_size)
 
 
-def _finite_float(val: Any) -> Optional[float]:
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, (int, float)):
-        f = float(val)
-        return f if math.isfinite(f) else None
-    if isinstance(val, str):
-        try:
-            f = float(val.strip())
-            return f if math.isfinite(f) else None
-        except ValueError:
-            return None
-    return None
+from board.io_utils import finite_float as _finite_float
 
 
 def _safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
@@ -1308,6 +1296,30 @@ def _extract_md_title(path: str, fallback: str) -> str:
     if question and (not heading or heading.lower().startswith("deep research report")):
         return question[:140]
     return (heading or question or fallback)[:140]
+
+
+def list_research_report_filenames(run_dir: str) -> List[str]:
+    """Enumerate all valid readable `run/live/research/*.md` filenames (unbounded, read-only)."""
+    base_dir = Path(run_dir, "live", "research")
+    try:
+        if not base_dir.is_dir():
+            return []
+        resolved_base = base_dir.resolve()
+        entries = list(os.scandir(resolved_base))
+    except OSError:
+        return []
+    names: List[str] = []
+    for entry in entries:
+        if not _RESEARCH_MD_RE.match(entry.name):
+            continue
+        try:
+            target = (resolved_base / entry.name).resolve()
+            target.relative_to(resolved_base)
+            if target.is_file():
+                names.append(entry.name)
+        except (OSError, ValueError):
+            continue
+    return sorted(names)
 
 
 def parse_research_reports(run_dir: str, limit: int = 30) -> List[Dict[str, Any]]:

@@ -14,7 +14,6 @@ from typing import Any
 import pytest
 
 from trajectory_ops.redactor import (
-    ChainIdMapper,
     ChainRedactionContext,
     IndependentByteEntropyScanner,
     RuleStructuredScanner,
@@ -327,37 +326,38 @@ def test_g2_120_legit_sha_and_constants_fp_under_1pct() -> None:
     assert (over_redacted / len(expected_preserved)) <= 0.01
 
 
-_R14_SESSION = Path("/mnt/zt/disk4/rsi-competition-20261126/gen2-quantum-r14-20261207-0331/trajectory/pi-session.jsonl")
-_PPT_R1_SESSIONS_DIR = Path("/mnt/zt/disk4/darvin-rsi/darvin-ppt322-gen2-v011-20261207-r1/work/.pi/sessions")
-_DISK3_DARVIN_DIR = Path("/mnt/disk3/zengzhitao/darvin-rsi")
-
-
-@pytest.mark.skipif(not _R14_SESSION.is_file(), reason="Real GPU16 historical sample absent")
-def test_g2_real_samples_readonly_in_memory_dry_run() -> None:
-    """Read-only in-memory dry-run on R14, PPT r1, and disk3 rollout with mandatory ChainRedactionContext."""
-    r14_rep = dry_run_redact_jsonl_sample(
-        _R14_SESSION,
-        context=ChainRedactionContext(lane="live", lane_salt="dry-run-live-salt", chain_root="r14-dry"),
-        max_lines=2500,
+def test_g2_corrupt_jsonl_and_mount_path_username_dual_scan(tmp_path: Path) -> None:
+    """Corrupt JSONL lines quarantine with 0 secret leak; /mnt/data mount paths & local username caught by dual scanners."""
+    sample = tmp_path / "corrupt.jsonl"
+    sample.write_bytes(
+        b'{"type":"message","text":"valid line"}\n'
+        b'{BROKEN_JSON_LINE_SECRET_sk-proj-NotLeakedInReport12345\n'
+        b'\xff\xfe\xfd\n'
+        b'[1, 2, 3]\n'
     )
-    assert r14_rep["status"] == "passed", f"R14 dry-run quarantined: {r14_rep['quarantine_events'][:5]}"
-    assert r14_rep["scanner_a_hits"] == 0 and r14_rep["scanner_b_hits"] == 0 and r14_rep["unknown_carrier_count"] == 0
-    assert r14_rep["stats"]["dropped_opaque_fields"] > 0 and r14_rep["stats"]["dropped_truncated_lines"] > 0
+    ctx = ChainRedactionContext(lane="live", lane_salt="g2-corrupt-salt-v1", chain_root="corrupt-test")
+    res = dry_run_redact_jsonl_sample(sample, context=ctx, max_lines=50)
+    assert res["status"] == "quarantined"
+    assert res["bad_line_count"] == 3 and res["parse_error_count"] == 3 and res["parsed_records"] == 1
+    assert "NotLeakedInReport12345" not in json.dumps(res, ensure_ascii=False)
+    assert {e["category"] for e in res["quarantine_events"]} == {
+        "jsonl_parse_error",
+        "jsonl_decode_error",
+        "jsonl_non_object_line",
+    }
 
-    ppt_files = sorted(_PPT_R1_SESSIONS_DIR.rglob("*.jsonl"))
-    ppt_rep = dry_run_redact_jsonl_sample(
-        ppt_files[0],
-        context=ChainRedactionContext(lane="live", lane_salt="dry-run-live-salt", chain_root="ppt-r1-dry"),
-        max_lines=500,
-    )
-    assert ppt_rep["status"] == "passed", f"PPT r1 dry-run quarantined: {ppt_rep['quarantine_events'][:5]}"
-    assert ppt_rep["scanner_a_hits"] == 0 and ppt_rep["scanner_b_hits"] == 0 and ppt_rep["unknown_carrier_count"] == 0
+    sc_a = RuleStructuredScanner()
+    sc_b = IndependentByteEntropyScanner()
+    sample_mnt = {"text": "Path('/mnt/data/invsqrt_arch/phase_parent.kmb').read_bytes()"}
+    assert sc_a.scan_record(sample_mnt) and sc_b.scan_record(sample_mnt)
+    red_mnt = redact_batch([sample_mnt], context=ctx)
+    assert red_mnt["status"] == "passed"
+    assert "/mnt/data/" not in json.dumps(red_mnt["published_records"])
 
-    rollouts = sorted(_DISK3_DARVIN_DIR.rglob("rollout-*.jsonl"))
-    roll_rep = dry_run_redact_jsonl_sample(
-        rollouts[0],
-        context=ChainRedactionContext(lane="live", lane_salt="dry-run-live-salt", chain_root="rollout-dry"),
-        max_lines=300,
-    )
-    assert roll_rep["status"] == "passed", f"Rollout dry-run quarantined: {roll_rep['quarantine_events'][:5]}"
-    assert roll_rep["scanner_a_hits"] == 0 and roll_rep["scanner_b_hits"] == 0 and roll_rep["unknown_carrier_count"] == 0
+    uname = Path.home().name
+    if len(uname) >= 4 and uname.lower() not in {"root", "user", "admin", "test", "ubuntu", "runner", "nobody", "guest"}:
+        sample_u = {"text": f"Owned by {uname} on local box"}
+        assert sc_a.scan_record(sample_u) and sc_b.scan_record(sample_u)
+        red_u = redact_batch([sample_u], context=ctx)
+        assert red_u["status"] == "passed"
+        assert uname not in json.dumps(red_u["published_records"])

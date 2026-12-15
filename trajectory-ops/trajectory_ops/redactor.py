@@ -168,14 +168,7 @@ class LaneDenyList:
         return cls(terms=terms, lane=expected_lane)
 
     def redact(self, text: str) -> tuple[str, int]:
-        hits = 0
-        out = text
-        for pat in self._term_patterns:
-            out, n = pat.subn("[REDACTED_LANE_TERM]", out)
-            hits += n
-        for pat in self._extra_regexes:
-            out, n = pat.subn("[REDACTED_LANE_TERM]", out)
-            hits += n
+        out, hits = self._redact_raw_only(text)
         # Also catch URL-encoded deny-list terms (aligned with Scanner B url_decoded_stream)
         if "%" in out and self.find_hit(unquote(out)):
             def _redact_pct_token(m: re.Match[str]) -> str:

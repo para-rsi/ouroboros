@@ -16,47 +16,31 @@ _SAFE_MOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _LOWER_IS_BETTER_TOKENS = ("rmse", "mae", "mse", "loss", "log_loss", "logloss", "error", "pinball", "brier", "mape", "smape", "nll")
 
 
-def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        if not path.is_file() or path.is_symlink():
-            return None
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        return doc if isinstance(doc, dict) else None
-    except (OSError, ValueError):
+from board.io_utils import read_regular_json_dict as _read_json_safe
+from board.launcher.store import _input_fingerprint as _safe_file_fingerprint
+from board.tree_handoff import (
+    resolve_u_local_dir_state,
+    u_local_part_revoked,
+    u_local_root_for_artifact,
+)
+
+
+def normalize_trusted_direction(raw_direction: Any) -> Optional[int]:
+    """Normalize explicit trusted metric direction to +1 / -1, or None when missing/invalid.
+
+    Never guesses direction from metric name substrings.
+    """
+    if isinstance(raw_direction, bool) or raw_direction is None:
         return None
-
-
-def _safe_file_fingerprint(path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        if path.is_symlink() or not path.exists():
-            return None
-        st = path.stat()
-        if path.is_file():
-            h = hashlib.sha256()
-            with path.open("rb") as fh:
-                for chunk in iter(lambda: fh.read(1 << 16), b""):
-                    h.update(chunk)
-            return {"path": str(path.resolve()), "kind": "file", "sha256": h.hexdigest(), "size": int(st.st_size)}
-        if path.is_dir():
-            return {"path": str(path.resolve()), "kind": "dir", "mtime_ns": int(st.st_mtime_ns)}
-    except OSError:
-        return None
-    return None
-
-
-def _metric_direction(metric: Optional[str], raw_direction: Any = None) -> int:
     if isinstance(raw_direction, int) and raw_direction in (-1, 1):
         return raw_direction
     if isinstance(raw_direction, str):
         low_d = raw_direction.strip().lower()
-        if low_d in ("-1", "min", "minimize", "lower", "down"):
+        if low_d in ("-1", "min", "minimize", "lower", "lower_is_better", "down"):
             return -1
-        if low_d in ("1", "max", "maximize", "higher", "up"):
+        if low_d in ("1", "+1", "max", "maximize", "higher", "higher_is_better", "up"):
             return 1
-    low = str(metric or "").strip().lower()
-    if any(tok in low for tok in _LOWER_IS_BETTER_TOKENS):
-        return -1
-    return 1
+    return None
 
 
 def _sanitize_mount_name(raw: str, fallback: str = "memory-ref") -> str:
@@ -73,49 +57,18 @@ def probe_runner_memory_context_support(
     line: str = "kaggle",
     lock_file: Optional[Path] = None,
 ) -> Dict[str, bool]:
-    """Honestly probe whether the actual target runner/profile supports #357 memory/context and --context-reset."""
-    supports_reset = False
-    supports_memory_v2 = False
+    """Delegate memory/context capability lookup to unified `resolve_runner_capabilities`."""
+    from board.launcher.host import resolve_runner_capabilities
 
-    def _read_txt(p: Optional[Path]) -> str:
-        if p is None:
-            return ""
-        try:
-            if p.is_file() and not p.is_symlink():
-                return p.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            return ""
-        return ""
-
-    script_txt = _read_txt(script_path)
-    if "--context-reset" in script_txt:
-        supports_reset = True
-
-    if line == "kaggle":
-        profile_candidates = []
-        if workdir is not None:
-            profile_candidates.append(Path(workdir) / "integrations" / "gen2_thin" / "profile.py")
-        if script_path is not None:
-            profile_candidates.append(Path(script_path).parent.parent / "integrations" / "gen2_thin" / "profile.py")
-        for cand in profile_candidates:
-            ptxt = _read_txt(cand)
-            if ptxt and ('"memory_bindings"' in ptxt or '"context"' in ptxt) and '"save_assets"' in ptxt:
-                supports_memory_v2 = True
-                break
-        if not supports_memory_v2 and ("memory_bindings" in script_txt or "# SUPPORTS_MEMORY_V2" in script_txt):
-            supports_memory_v2 = True
-    else:
-        if "memory_bindings" in script_txt or "normalize_context" in script_txt or "# SUPPORTS_MEMORY_V2" in script_txt:
-            supports_memory_v2 = True
-        if not supports_memory_v2 and lock_file is not None:
-            ldoc = _read_json_safe(Path(lock_file))
-            ver = str((ldoc or {}).get("version") or "").strip()
-            if ver and ver >= "0.1.5":
-                supports_memory_v2 = True
-
+    caps = resolve_runner_capabilities(
+        script_path,
+        workdir=workdir,
+        line=line,
+        lock_file=lock_file,
+    )
     return {
-        "supports_memory_v2": bool(supports_memory_v2),
-        "supports_context_reset": bool(supports_reset),
+        "supports_memory_v2": bool(caps["supports_memory_v2"]),
+        "supports_context_reset": bool(caps["supports_context_reset"]),
     }
 
 
@@ -144,9 +97,46 @@ def _build_u_local_delivery_info(
     gen2_state_dir: Path,
     line: str,
     target_metric: Optional[str],
+    target_direction: Optional[int] = None,
+    u_state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Read non-sensitive u-local promotion metadata without assuming missing artifacts exist."""
-    ulocal = run_dir / "u-local"
+    st = u_state if u_state is not None else resolve_u_local_dir_state(run_dir / "u-local")
+    if not st["ok"] or st["payload_dir"] is None:
+        return {
+            "available": False,
+            "verified": False,
+            "action": None,
+            "candidate_id": None,
+            "dev_score": None,
+            "public_lb_score": None,
+            "metric": target_metric,
+            "direction": normalize_trusted_direction(target_direction),
+            "ruler_id": None,
+            "artifact_sha": None,
+            "entry_sha256": None,
+            "reason": (
+                "该轮 u-local 当前代指针无效或损坏 (CURRENT.json)，已拒绝读取"
+                if st.get("layout") == "generations_v1"
+                else "该轮缺少 u-local/T0_PROMOTION.json，不可作为自动交付候选"
+            ),
+        }
+    if u_local_part_revoked(st["publish_state"], "delivery"):
+        return {
+            "available": False,
+            "verified": False,
+            "action": None,
+            "candidate_id": None,
+            "dev_score": None,
+            "public_lb_score": None,
+            "metric": target_metric,
+            "direction": normalize_trusted_direction(target_direction),
+            "ruler_id": None,
+            "artifact_sha": None,
+            "entry_sha256": None,
+            "reason": "该轮交付/可复用产物已被撤回 (PUBLISH_STATE)",
+        }
+    ulocal = Path(st["payload_dir"])
     promo = _read_json_safe(ulocal / "T0_PROMOTION.json")
     u_report = _read_json_safe(ulocal / "U_REPORT.json")
     if promo is None:
@@ -158,7 +148,7 @@ def _build_u_local_delivery_info(
             "dev_score": None,
             "public_lb_score": None,
             "metric": target_metric,
-            "direction": _metric_direction(target_metric),
+            "direction": normalize_trusted_direction(target_direction),
             "ruler_id": None,
             "artifact_sha": None,
             "entry_sha256": None,
@@ -175,7 +165,8 @@ def _build_u_local_delivery_info(
     else:
         dev_score = float(dev_score)
     metric = str(promo.get("metric") or pc.get("metric") or target_metric or "").strip() or None
-    direction = _metric_direction(metric, promo.get("direction"))
+    promo_dir = normalize_trusted_direction(promo.get("direction"))
+    direction = promo_dir if promo_dir is not None else normalize_trusted_direction(target_direction)
     ruler_id = str(pc.get("ruler_id") or promo.get("semantic_ruler_id") or "").strip() or None
     art_sha = str(pc.get("artifact_sha") or "").strip() or None
     entry_sha = str(pc.get("entry_sha256") or "").strip() or None
@@ -247,6 +238,7 @@ def build_target_memory_sources(
     """Build unified, deduplicated, same-competition memory_sources for one target (never cross-competition)."""
     line = str(target.get("line") or "kaggle")
     target_metric = str(target.get("metric") or "").strip() or None
+    target_direction = normalize_trusted_direction(target.get("direction"))
     startpoints = list(target.get("startpoints") or ())
     sp_ids_all = [str(sp["id"]) for sp in startpoints if sp.get("id")]
     sp_by_id = {str(sp["id"]): sp for sp in startpoints if sp.get("id")}
@@ -304,22 +296,41 @@ def build_target_memory_sources(
         sealed_sp = sealed_sp_by_run.get(run_id)
         h_map = handoffs_by_run.get(run_id, {})
 
-        # 1. Brief part
-        brief_path = str(brief["path"]) if (brief and brief.get("path") and Path(str(brief["path"])).is_file()) else None
+        # Unified read-only U-Local resolution under publish LOCK_SH (P0-3 uniform revocation & P1-1 CURRENT.json fail-closed)
+        u_state = resolve_u_local_dir_state(rdir / "u-local")
+        u_pub_state = u_state["publish_state"]
+        u_ptr_corrupt = bool(u_state["layout"] == "generations_v1" and not u_state["ok"])
+        u_payload = Path(u_state["payload_dir"]) if (u_state["ok"] and u_state["payload_dir"] is not None) else None
+
+        # 1. Brief part (uniform P0-3 revocation & P1-1 fail-closed CURRENT.json)
+        brief_revoked = u_local_part_revoked(u_pub_state, "brief")
+        raw_brief_path = str(brief["path"]) if (brief and brief.get("path") and Path(str(brief["path"])).is_file()) else None
+        if raw_brief_path is None and u_payload is not None and not brief_revoked:
+            cand_bp = u_payload / "DEV_BRIEF_NEXT.md"
+            if cand_bp.is_file() and not cand_bp.is_symlink():
+                raw_brief_path = str(cand_bp.resolve())
+        brief_path = None if (u_ptr_corrupt or brief_revoked) else raw_brief_path
         brief_detail = {
             "available": bool(brief_path),
-            "source_label": str(brief.get("source_label") or f"{run_id}/u-local/DEV_BRIEF_NEXT.md") if brief_path else None,
-            "size_bytes": int(brief.get("size_bytes") or 0) if brief_path else 0,
-            "brief_id": str(brief.get("id") or "") if brief_path else None,
+            "source_label": str((brief or {}).get("source_label") or f"{run_id}/u-local/DEV_BRIEF_NEXT.md") if brief_path else None,
+            "size_bytes": int((brief or {}).get("size_bytes") or (Path(brief_path).stat().st_size if brief_path else 0)) if brief_path else 0,
+            "brief_id": str((brief or {}).get("id") or "") if brief_path else None,
             "path": brief_path,
-            "reason": None if brief_path else "该轮未写回 u-local/DEV_BRIEF_NEXT.md 结算单",
+            "reason": (
+                "该轮 u-local 当前代指针无效或损坏 (CURRENT.json)"
+                if u_ptr_corrupt
+                else (
+                    "该轮结算单已被全局撤回/下架 (PUBLISH_STATE)"
+                    if brief_revoked
+                    else (None if brief_path else "该轮未写回 u-local/DEV_BRIEF_NEXT.md 结算单")
+                )
+            ),
         }
 
-        # 2. Tree part (respect PUBLISH_STATE.json revocations per T/CONTRACT.md §4.3)
-        pub_state = _read_json_safe(rdir / "u-local" / "PUBLISH_STATE.json") or {}
-        tree_revoked = bool(pub_state.get("tree_revoked") or pub_state.get("revoked"))
+        # 2. Tree part (uniform P0-3 revocation & P1-1 fail-closed CURRENT.json)
+        tree_revoked = u_local_part_revoked(u_pub_state, "tree")
         raw_tree_path = str(tree["path"]) if (tree and tree.get("path") and Path(str(tree["path"])).is_file()) else None
-        tree_path = None if tree_revoked else raw_tree_path
+        tree_path = None if (u_ptr_corrupt or tree_revoked) else raw_tree_path
         tree_sp_ids = list(tree.get("startpoint_ids") or sp_ids_all) if tree_path else []
         tree_detail = {
             "available": bool(tree_path),
@@ -328,9 +339,13 @@ def build_target_memory_sources(
             "path": tree_path,
             "validation_spec": tree.get("validation_spec") if tree else None,
             "reason": (
-                "该轮经验树已被撤回/下架 (PUBLISH_STATE)"
-                if tree_revoked and raw_tree_path
-                else (None if tree_path else "该轮未写回已核准的 u-local/TREE_NEXT.md")
+                "该轮 u-local 当前代指针无效或损坏 (CURRENT.json)"
+                if u_ptr_corrupt
+                else (
+                    "该轮经验树已被撤回/下架 (PUBLISH_STATE)"
+                    if tree_revoked and raw_tree_path
+                    else (None if tree_path else "该轮未写回已核准的 u-local/TREE_NEXT.md")
+                )
             ),
         }
 
@@ -338,6 +353,14 @@ def build_target_memory_sources(
         if sealed_sp is not None:
             sc = sealed_sp.get("t0_dev_score")
             has_score = isinstance(sc, (int, float)) and not isinstance(sc, bool)
+            sp_conflict = bool(
+                sealed_sp.get("direction_conflict") is True
+                or sealed_sp.get("direction_source") == "conflict"
+            )
+            raw_sp_dir = normalize_trusted_direction(sealed_sp.get("raw_direction"))
+            sp_dir = raw_sp_dir if raw_sp_dir is not None else normalize_trusted_direction(sealed_sp.get("direction"))
+            if sp_dir is None and not sp_conflict:
+                sp_dir = target_direction
             deliv_detail = {
                 "available": True,
                 "verified": bool(has_score),
@@ -346,7 +369,10 @@ def build_target_memory_sources(
                 "dev_score": float(sc) if has_score else None,
                 "public_lb_score": None,
                 "metric": sealed_sp.get("metric") or target_metric,
-                "direction": _metric_direction(sealed_sp.get("metric") or target_metric),
+                "direction": sp_dir,
+                "direction_source": sealed_sp.get("direction_source"),
+                "direction_status": "conflict" if sp_conflict else ("trusted" if sp_dir is not None else "unknown"),
+                "direction_conflict": sp_conflict,
                 "ruler_id": f"darvin:{target.get('slug')}:{sealed_sp.get('metric') or target_metric}",
                 "artifact_sha": sealed_sp.get("expected_sha256"),
                 "entry_sha256": sealed_sp.get("expected_sha256"),
@@ -357,30 +383,47 @@ def build_target_memory_sources(
             }
         else:
             deliv_detail = _build_u_local_delivery_info(
-                run_id=run_id, run_dir=rdir, gen2_state_dir=gen2_state_dir, line=line, target_metric=target_metric,
+                run_id=run_id,
+                run_dir=rdir,
+                gen2_state_dir=gen2_state_dir,
+                line=line,
+                target_metric=target_metric,
+                target_direction=target_direction,
+                u_state=u_state,
             )
 
-        # 4. Materials part (u-local/readonly_notes_bundle + per-startpoint handoff mount)
-        notes_bundle_dir = rdir / "u-local" / "readonly_notes_bundle"
+        # 4. Materials part (resolved active generation readonly_notes_bundle + per-startpoint handoff mount;
+        # global revoke/invalid PUBLISH_STATE blocks materials; tree_revoked/assets_revoked alone do NOT!)
+        mat_revoked = u_local_part_revoked(u_pub_state, "materials")
+        notes_bundle_dir = (u_payload / "readonly_notes_bundle") if (u_payload is not None and not mat_revoked) else None
         base_materials: List[Dict[str, str]] = []
-        if notes_bundle_dir.is_dir() and not notes_bundle_dir.is_symlink():
+        if notes_bundle_dir is not None and notes_bundle_dir.is_dir() and not notes_bundle_dir.is_symlink():
             if any(notes_bundle_dir.iterdir()):
                 base_materials.append({
                     "path": str(notes_bundle_dir.resolve()),
                     "mount": _sanitize_mount_name(f"notes-{run_id[-8:]}", fallback="notes-bundle"),
                     "label": f"{run_id}/u-local/readonly_notes_bundle",
                 })
-        handoff_mounts = sorted({h["mount"] for h in h_map.values() if h.get("mount")})
+        handoff_mounts = [] if (u_ptr_corrupt or mat_revoked) else sorted({h["mount"] for h in h_map.values() if h.get("mount")})
         all_mount_labels = [m["mount"] for m in base_materials] + [m for m in handoff_mounts if m not in {x["mount"] for x in base_materials}]
         mat_detail = {
             "available": bool(base_materials or handoff_mounts),
             "mounts": all_mount_labels,
             "base_materials": base_materials,
-            "reason": None if (base_materials or handoff_mounts) else "该轮无可挂载的历史只读材料",
+            "reason": (
+                "该轮 u-local 当前代指针无效或损坏 (CURRENT.json)"
+                if u_ptr_corrupt
+                else (
+                    "该轮历史只读材料已被全局撤回/下架 (PUBLISH_STATE)"
+                    if mat_revoked
+                    else (None if (base_materials or handoff_mounts) else "该轮无可挂载的历史只读材料")
+                )
+            ),
         }
 
-        # 5. Skills part (registered handoff skill per startpoint)
-        skill_names = sorted({h["skill_name"] for h in h_map.values() if h.get("skill_name")})
+        # 5. Skills part (registered handoff skill per startpoint; blocked only on global revoke/invalid)
+        skills_revoked = u_local_part_revoked(u_pub_state, "skills")
+        skill_names = [] if (u_ptr_corrupt or skills_revoked) else sorted({h["skill_name"] for h in h_map.values() if h.get("skill_name")})
         skill_detail = {
             "available": bool(skill_names),
             "names": skill_names,
@@ -499,6 +542,9 @@ def build_target_memory_sources(
             continue
         sc = sp.get("t0_dev_score")
         has_score = isinstance(sc, (int, float)) and not isinstance(sc, bool)
+        sp_dir = normalize_trusted_direction(sp.get("direction"))
+        if sp_dir is None:
+            sp_dir = target_direction
         deliv_detail = {
             "available": True,
             "verified": bool(has_score),
@@ -507,7 +553,7 @@ def build_target_memory_sources(
             "dev_score": float(sc) if has_score else None,
             "public_lb_score": None,
             "metric": sp.get("metric") or target_metric,
-            "direction": _metric_direction(sp.get("metric") or target_metric),
+            "direction": sp_dir,
             "ruler_id": f"darvin:{target.get('slug')}:{sp.get('metric') or target_metric}",
             "artifact_sha": sp.get("expected_sha256"),
             "entry_sha256": sp.get("expected_sha256"),
@@ -793,16 +839,24 @@ def resolve_memory_plan(
             if b_info.get("available") and b_info.get("path"):
                 bp = Path(str(b_info["path"]))
                 if bp.is_file() and not bp.is_symlink():
+                    fp = _safe_file_fingerprint(bp)
+                    if fp is None:
+                        return None, f"memory_fingerprint_failed:{sid}:brief:{bp.name}"
                     binding["brief_path"] = str(bp.resolve())
                     ordered_briefs.append({"source_id": sid, "path": str(bp.resolve()), "label": b_info.get("source_label") or bp.name})
                     bound_parts.append("brief")
-                    fp = _safe_file_fingerprint(bp)
-                    if fp:
-                        fingerprints.append(fp)
-                    if bp.parent.name == "u-local":
-                        p_dir = str(bp.parent.resolve())
+                    fingerprints.append(fp)
+                    u_root_b = u_local_root_for_artifact(bp)
+                    if u_root_b is not None:
+                        p_dir = str(u_root_b.resolve())
                         if p_dir not in prior_u_local_dirs:
                             prior_u_local_dirs.append(p_dir)
+                        cur_ptr = u_root_b / "CURRENT.json"
+                        if cur_ptr.is_file() and not cur_ptr.is_symlink():
+                            cfp = _safe_file_fingerprint(cur_ptr)
+                            if cfp is None:
+                                return None, f"memory_fingerprint_failed:{sid}:brief:CURRENT.json"
+                            fingerprints.append(cfp)
                 else:
                     return None, f"memory_brief_missing:{sid}"
             else:
@@ -817,6 +871,9 @@ def resolve_memory_plan(
             tp = Path(str(t_info["path"]))
             if not tp.is_file() or tp.is_symlink():
                 return None, f"memory_tree_missing:{sid}"
+            fp = _safe_file_fingerprint(tp)
+            if fp is None:
+                return None, f"memory_fingerprint_failed:{sid}:tree:{tp.name}"
             binding["tree_path"] = str(tp.resolve())
             ordered_trees.append({
                 "source_id": sid,
@@ -826,39 +883,54 @@ def resolve_memory_plan(
                 "validation_spec": t_info.get("validation_spec"),
             })
             bound_parts.append("tree")
-            fp = _safe_file_fingerprint(tp)
-            if fp:
-                fingerprints.append(fp)
-            if tp.parent.name == "u-local":
-                p_dir = str(tp.parent.resolve())
+            fingerprints.append(fp)
+            u_root_t = u_local_root_for_artifact(tp)
+            if u_root_t is not None:
+                p_dir = str(u_root_t.resolve())
                 if p_dir not in prior_u_local_dirs:
                     prior_u_local_dirs.append(p_dir)
+                cur_ptr = u_root_t / "CURRENT.json"
+                if cur_ptr.is_file() and not cur_ptr.is_symlink():
+                    cfp = _safe_file_fingerprint(cur_ptr)
+                    if cfp is None:
+                        return None, f"memory_fingerprint_failed:{sid}:tree:CURRENT.json"
+                    fingerprints.append(cfp)
 
         if "materials" in parts:
             mat_entries: List[Dict[str, str]] = []
             for bm in (pd.get("materials") or {}).get("base_materials") or ():
                 mp = Path(str(bm["path"]))
                 if mp.is_dir() and not mp.is_symlink():
+                    fp = _safe_file_fingerprint(mp)
+                    if fp is None:
+                        return None, f"memory_fingerprint_failed:{sid}:materials:{mp.name}"
                     mname = _sanitize_mount_name(bm["mount"])
                     if mname in used_mounts:
                         mname = _sanitize_mount_name(f"{mname}-{len(used_mounts)+1}")
                     used_mounts.add(mname)
                     mat_entries.append({"path": str(mp.resolve()), "mount": mname})
-                    fp = _safe_file_fingerprint(mp)
-                    if fp:
-                        fingerprints.append(fp)
+                    fingerprints.append(fp)
+                    u_root_m = u_local_root_for_artifact(mp)
+                    if u_root_m is not None:
+                        cur_ptr = u_root_m / "CURRENT.json"
+                        if cur_ptr.is_file() and not cur_ptr.is_symlink():
+                            cfp = _safe_file_fingerprint(cur_ptr)
+                            if cfp is None:
+                                return None, f"memory_fingerprint_failed:{sid}:materials:CURRENT.json"
+                            fingerprints.append(cfp)
             if handoff and handoff.get("public_dir"):
                 hp = Path(str(handoff["public_dir"]))
                 if hp.is_dir() and not hp.is_symlink():
+                    fp = _safe_file_fingerprint(hp)
+                    if fp is None:
+                        return None, f"memory_fingerprint_failed:{sid}:materials:{hp.name}"
                     mname = _sanitize_mount_name(handoff["mount"])
                     if mname in used_mounts:
                         mname = _sanitize_mount_name(f"{mname}-{len(used_mounts)+1}")
                     used_mounts.add(mname)
                     mat_entries.append({"path": str(hp.resolve()), "mount": mname})
                     binding["handoff_id"] = str(handoff["handoff_id"])
-                    fp = _safe_file_fingerprint(hp)
-                    if fp:
-                        fingerprints.append(fp)
+                    fingerprints.append(fp)
             if not mat_entries:
                 return None, f"memory_materials_unavailable:{sid}:当前起点下该来源无可用历史材料"
             binding["materials"] = mat_entries
@@ -869,11 +941,12 @@ def resolve_memory_plan(
             if handoff and handoff.get("skill_path"):
                 sp_dir = Path(str(handoff["skill_path"]))
                 if sp_dir.exists() and not sp_dir.is_symlink():
+                    fp = _safe_file_fingerprint(sp_dir)
+                    if fp is None:
+                        return None, f"memory_fingerprint_failed:{sid}:skills:{sp_dir.name}"
                     skill_paths.append(str(sp_dir.resolve()))
                     binding["handoff_id"] = str(handoff["handoff_id"])
-                    fp = _safe_file_fingerprint(sp_dir)
-                    if fp:
-                        fingerprints.append(fp)
+                    fingerprints.append(fp)
             if not skill_paths:
                 return None, f"memory_skills_unavailable:{sid}:当前起点下该来源无登记专用 Skill"
             binding["skills"] = skill_paths
@@ -888,7 +961,7 @@ def resolve_memory_plan(
                     "entry_sha256": d_info.get("entry_sha256"),
                     "dev_score": d_info.get("dev_score"),
                     "metric": d_info.get("metric"),
-                    "direction": d_info.get("direction", 1),
+                    "direction": normalize_trusted_direction(d_info.get("direction")),
                     "ruler_id": d_info.get("ruler_id"),
                 }
                 if d_info.get("startpoint_id"):
@@ -924,11 +997,97 @@ def resolve_memory_plan(
             "missing_reasons": missing_reasons,
         })
 
-    # Resolve best same-ruler verified delivery when delivery_mode == "best_selected"
+    # Resolve best same-ruler verified delivery using ONLY trusted direction (+1/-1), never guessing!
     base_score = startpoint.get("t0_dev_score")
     base_has_score = isinstance(base_score, (int, float)) and not isinstance(base_score, bool)
     base_metric = str(startpoint.get("metric") or target.get("metric") or "").strip().lower()
-    direction = _metric_direction(base_metric)
+
+    sp_dir_src = str(startpoint.get("direction_source") or "").strip().lower()
+    tgt_dir_src = str(target.get("direction_source") or "").strip().lower()
+    sp_dir = normalize_trusted_direction(startpoint.get("direction"))
+    tgt_dir = normalize_trusted_direction(target.get("direction"))
+
+    direction: Optional[int] = None
+    direction_status = "unknown"
+    direction_warning: Optional[str] = None
+
+    if sp_dir_src == "conflict" or tgt_dir_src == "conflict":
+        direction = None
+        direction_status = "conflict"
+        direction_warning = str(
+            startpoint.get("direction_warning")
+            or target.get("direction_warning")
+            or "赛题方向声明与锁文件存在冲突，已关闭自动择优"
+        )
+    elif sp_dir is not None and tgt_dir is not None and sp_dir != tgt_dir:
+        direction = None
+        direction_status = "conflict"
+        direction_warning = f"起点方向 ({sp_dir}) 与赛题方向 ({tgt_dir}) 冲突，已关闭自动择优"
+    elif sp_dir is not None:
+        direction = sp_dir
+        direction_status = "trusted"
+    elif tgt_dir is not None:
+        direction = tgt_dir
+        direction_status = "trusted"
+    elif line == "darvin":
+        receipt_dirs: set[int] = set()
+        for entry in norm_sources:
+            if "delivery" not in entry["parts"]:
+                continue
+            d_info = (src_by_id[entry["source_id"]].get("part_details") or {}).get("delivery") or {}
+            if not d_info.get("verified"):
+                continue
+            d_metric = str(d_info.get("metric") or "").strip().lower()
+            if base_metric and d_metric and d_metric != base_metric:
+                continue
+            dd = normalize_trusted_direction(d_info.get("direction"))
+            if dd is not None:
+                receipt_dirs.add(dd)
+        if len(receipt_dirs) == 1:
+            direction = next(iter(receipt_dirs))
+            direction_status = "trusted"
+        elif len(receipt_dirs) > 1:
+            direction = None
+            direction_status = "conflict"
+            direction_warning = "多个同尺回执的 direction 冲突，已关闭自动择优"
+        else:
+            direction = None
+            direction_status = "unknown"
+            direction_warning = str(
+                startpoint.get("direction_warning")
+                or target.get("direction_warning")
+                or "缺少可信 direction 声明（任务/起点/同尺回执均无），已关闭自动择优"
+            )
+    else:
+        direction = None
+        direction_status = "unknown"
+        direction_warning = str(
+            startpoint.get("direction_warning")
+            or target.get("direction_warning")
+            or "缺少可信 direction 声明（赛题契约与 VALIDATION_LOCK 均未提供），已关闭自动择优"
+        )
+
+    if direction is not None and delivery_mode == "best_selected":
+        for entry in norm_sources:
+            if "delivery" not in entry["parts"]:
+                continue
+            d_info = (src_by_id[entry["source_id"]].get("part_details") or {}).get("delivery") or {}
+            if not d_info.get("verified"):
+                continue
+            d_metric = str(d_info.get("metric") or "").strip().lower()
+            if base_metric and d_metric and d_metric != base_metric:
+                continue
+            if d_info.get("direction_conflict") is True or d_info.get("direction_source") == "conflict":
+                direction = None
+                direction_status = "conflict"
+                direction_warning = f"交付来源 {entry['source_id']} 存在方向声明冲突，已关闭自动择优"
+                break
+            dd = normalize_trusted_direction(d_info.get("direction"))
+            if dd is not None and dd != direction:
+                direction = None
+                direction_status = "conflict"
+                direction_warning = f"交付来源 {entry['source_id']} 的方向 ({dd}) 与当前任务方向冲突，已关闭自动择优"
+                break
 
     delivery_resolution: Dict[str, Any] = {
         "source_id": None,
@@ -940,8 +1099,15 @@ def resolve_memory_plan(
         "reason": "手动起点模式，沿用所选起点代码 (T0)",
     }
     selected_darvin_startpoint_id: Optional[str] = None
+    delivery_mode_auto_downgraded = False
 
-    if delivery_mode == "best_selected":
+    if delivery_mode == "best_selected" and direction is None:
+        delivery_mode = "manual"
+        delivery_mode_auto_downgraded = True
+        warn_msg = direction_warning or "缺少可信择优方向，已关闭自动择优并切换为手动起点（manual）"
+        warnings.append(warn_msg)
+        delivery_resolution["reason"] = f"已关闭自动择优并切换为手动起点 (manual)：{warn_msg}"
+    elif delivery_mode == "best_selected" and direction is not None:
         eligible: List[Tuple[float, int, Dict[str, Any], Dict[str, Any]]] = []
         skipped_reasons: List[str] = []
         for idx, (entry, binding) in enumerate(zip(norm_sources, bindings)):
@@ -1022,9 +1188,9 @@ def resolve_memory_plan(
             }
             if bnd.get("tree_path"):
                 t_item["tree_path"] = bnd["tree_path"]
-                tp_p = Path(str(bnd["tree_path"]))
-                if tp_p.parent.name == "u-local":
-                    t_item["u_local_dir"] = str(tp_p.parent.resolve())
+                u_root_m = u_local_root_for_artifact(Path(str(bnd["tree_path"])))
+                if u_root_m is not None:
+                    t_item["u_local_dir"] = str(u_root_m.resolve())
             if bnd.get("brief_path"):
                 t_item["brief_path"] = bnd["brief_path"]
             if bnd.get("materials"):
@@ -1096,6 +1262,10 @@ def resolve_memory_plan(
         "memory_summary": {
             "mode": start_mode,
             "delivery_mode": delivery_mode,
+            "delivery_mode_auto_downgraded": delivery_mode_auto_downgraded,
+            "direction": direction,
+            "direction_status": direction_status,
+            "direction_warning": direction_warning,
             "sources": summary_sources,
             "delivery": delivery_resolution,
             "merged_tree": {
@@ -1170,13 +1340,18 @@ def prepare_preflight_memory_context(
     effective_script_path: Path,
     line: str,
     trajectory_ops_dir: Optional[Path],
+    runner_caps: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Validate runner support, explicit-empty vs legacy single-source rules, and resolve #357 memory_plan."""
-    eff_caps = probe_runner_memory_context_support(
-        effective_script_path,
-        workdir=Path(target["workdir"]),
-        line=line,
-        lock_file=Path(target["lock_file"]) if target.get("lock_file") else None,
+    eff_caps = (
+        runner_caps
+        if isinstance(runner_caps, dict)
+        else probe_runner_memory_context_support(
+            effective_script_path,
+            workdir=Path(target["workdir"]),
+            line=line,
+            lock_file=Path(target["lock_file"]) if target.get("lock_file") else None,
+        )
     )
     mem_sources_req = list(resolved_map.get("memory_sources") or ())
     mem_delivery_mode = str(resolved_map.get("memory_delivery_mode") or "manual")
@@ -1230,6 +1405,9 @@ def prepare_preflight_memory_context(
             )
             if mem_err or memory_plan is None:
                 return None, mem_err or "memory_resolution_failed"
+            eff_dm = str((memory_plan.get("memory") or {}).get("delivery_mode") or "manual")
+            if "memory_delivery_mode" in resolved_map or eff_dm != mem_delivery_mode:
+                resolved_map["memory_delivery_mode"] = eff_dm
             if memory_plan.get("selected_darvin_startpoint_id") and memory_plan["selected_darvin_startpoint_id"] in sp_by_id:
                 out_sp = sp_by_id[memory_plan["selected_darvin_startpoint_id"]]
                 resolved_map["startpoint_id"] = out_sp["id"]
@@ -1247,6 +1425,7 @@ def prepare_preflight_memory_context(
         "target": out_target,
         "startpoint": out_sp,
         "emit_memory_context_keys": emit_keys,
+        "has_non_default_memory_context": has_non_default,
         "memory_plan": memory_plan,
         "ctx_auto_compact": ctx_auto_compact,
     }, None

@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
-import tempfile
+import re
 import threading
 import time
 import urllib.error
@@ -21,27 +21,26 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from board.contract import load_board_contract
+from board.io_utils import atomic_write_json_secure
+
+_CONTRACT_QR = load_board_contract()["quota_routing"]
+
 POOL_PERSONAL = "personal"
 POOL_RSI_API = "rsi_api"
 POOL_SUBSCRIPTION = "subscription"
-VALID_POOLS = (POOL_PERSONAL, POOL_RSI_API, POOL_SUBSCRIPTION)
+VALID_POOLS = tuple(_CONTRACT_QR["valid_pools"])
 
 ROUTE_PERSONAL_THEN_RSI = "personal_then_rsi"
 ROUTE_PERSONAL_THEN_SUBSCRIPTION = "personal_then_subscription"
 ROUTE_RSI_ONLY = "rsi_only"
 ROUTE_PERSONAL_ONLY = "personal_only"
 ROUTE_SUBSCRIPTION_ONLY = "subscription_only"
-VALID_ROUTE_MODES = (
-    ROUTE_PERSONAL_THEN_RSI,
-    ROUTE_PERSONAL_THEN_SUBSCRIPTION,
-    ROUTE_RSI_ONLY,
-    ROUTE_PERSONAL_ONLY,
-    ROUTE_SUBSCRIPTION_ONLY,
-)
+VALID_ROUTE_MODES = tuple(_CONTRACT_QR["route_modes"])
 
-DEFAULT_PERSONAL_RESERVE_CREDITS = 8000
-DEFAULT_PERSONAL_MONTHLY_RESERVE_CREDITS = 150_000
-MAX_PERSONAL_RESERVE_CREDITS = 1_050_000
+DEFAULT_PERSONAL_RESERVE_CREDITS = int(_CONTRACT_QR["reserves"]["default_daily_or_unknown"])
+DEFAULT_PERSONAL_MONTHLY_RESERVE_CREDITS = int(_CONTRACT_QR["reserves"]["default_monthly"])
+MAX_PERSONAL_RESERVE_CREDITS = int(_CONTRACT_QR["reserves"]["max_reserve_credits"])
 DEFAULT_MONTHLY_DAILY_PACING_ENABLED = True
 DEFAULT_MONTHLY_DAILY_PACING_MULTIPLIER = 1.5
 DEFAULT_MONTHLY_SPRINT_DAYS = 5
@@ -67,118 +66,39 @@ ROUTE_MODE_LABELS: Dict[str, str] = {
 
 # Canonical model -> per-pool upstream model ID (omitted = unsupported on that pool)
 POOL_MODEL_MAP: Dict[str, Dict[str, str]] = {
-    "gpt-6.2-sol": {
-        POOL_PERSONAL: "gpt-6.2-sol",
-        POOL_RSI_API: "phanrouter-PR-O-6.2-sol",
-        POOL_SUBSCRIPTION: "gpt-6.2-sol",
-    },
-    "deepseek-v4.1-flash-1017": {
-        POOL_PERSONAL: "deepseek-v4.1-flash-1017",
-        POOL_RSI_API: "phanrouter-deepseek-v4.1-flash-1017",
-    },
-    "gpt-6.2-astra": {
-        POOL_PERSONAL: "gpt-6.2-astra",
-        POOL_SUBSCRIPTION: "gpt-6.2-astra",
-    },
-    "gpt-6.3-astra": {
-        POOL_PERSONAL: "gpt-6.3-astra",
-        POOL_SUBSCRIPTION: "gpt-6.3-astra",
-    },
-    "claude-opus-5-5": {
-        POOL_PERSONAL: "claude-opus-5-5",
-    },
-    "claude-fable-5-2": {
-        POOL_PERSONAL: "claude-fable-5-2",
-    },
-    "claude-sonnet-5-5": {
-        POOL_PERSONAL: "claude-sonnet-5-5",
-    },
+    str(model): {str(pool): str(up) for pool, up in pmap.items()}
+    for model, pmap in _CONTRACT_QR["pool_model_map"].items()
 }
 
 _MODEL_ALIASES: Dict[str, str] = {
-    "phanrouter-pr-o-6.2-sol": "gpt-6.2-sol",
-    "pr-o-6.2-sol": "gpt-6.2-sol",
-    "gpt-6.2-sol": "gpt-6.2-sol",
-    "gpt-6.2-astra": "gpt-6.2-astra",
-    "gpt-6.3-astra": "gpt-6.3-astra",
-    "phanrouter-deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-1017",
-    "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-1017",
-    "deepseek-v4-1-flash-261017": "deepseek-v4.1-flash-1017",
-    "claude-sonnet-5-5": "claude-sonnet-5-5",
-    "claude-opus-5-5": "claude-opus-5-5",
-    "claude-fable-5-2": "claude-fable-5-2",
+    **{str(m).lower(): str(m) for m in POOL_MODEL_MAP.keys()},
+    **{str(k).lower(): str(v) for k, v in _CONTRACT_QR["model_aliases"].items()},
 }
 
 ROLE_COMPAT_MATRIX: Dict[str, Dict[str, Tuple[str, ...]]] = {
-    "director": {
-        "gpt-6.3-astra": (ROUTE_SUBSCRIPTION_ONLY,),
-        "gpt-6.2-astra": (ROUTE_SUBSCRIPTION_ONLY, ROUTE_PERSONAL_THEN_SUBSCRIPTION, ROUTE_PERSONAL_ONLY),
-        "gpt-6.2-sol": (
-            ROUTE_PERSONAL_THEN_RSI,
-            ROUTE_PERSONAL_THEN_SUBSCRIPTION,
-            ROUTE_RSI_ONLY,
-            ROUTE_PERSONAL_ONLY,
-            ROUTE_SUBSCRIPTION_ONLY,
-        ),
-        "deepseek-v4.1-flash-1017": (ROUTE_PERSONAL_THEN_RSI, ROUTE_RSI_ONLY, ROUTE_PERSONAL_ONLY),
-    },
-    "subagent": {
-        "gpt-6.2-sol": (
-            ROUTE_PERSONAL_THEN_RSI,
-            ROUTE_PERSONAL_THEN_SUBSCRIPTION,
-            ROUTE_RSI_ONLY,
-            ROUTE_PERSONAL_ONLY,
-            ROUTE_SUBSCRIPTION_ONLY,
-        ),
-        "gpt-6.2-astra": (
-            ROUTE_PERSONAL_THEN_SUBSCRIPTION,
-            ROUTE_SUBSCRIPTION_ONLY,
-            ROUTE_PERSONAL_ONLY,
-        ),
-        "deepseek-v4.1-flash-1017": (
-            ROUTE_PERSONAL_THEN_RSI,
-            ROUTE_RSI_ONLY,
-            ROUTE_PERSONAL_ONLY,
-        ),
-    },
-    "visual_judge": {
-        "gpt-6.2-sol": (ROUTE_PERSONAL_THEN_RSI, ROUTE_RSI_ONLY, ROUTE_PERSONAL_ONLY),
-        "deepseek-v4.1-flash-1017": (ROUTE_PERSONAL_THEN_RSI, ROUTE_RSI_ONLY, ROUTE_PERSONAL_ONLY),
-        "claude-sonnet-5-5": (ROUTE_PERSONAL_ONLY,),
-    },
-    "alt_worker": {
-        "claude-opus-5-5": (ROUTE_PERSONAL_ONLY,),
-        "claude-fable-5-2": (ROUTE_PERSONAL_ONLY,),
-    },
+    str(role): {str(model): tuple(str(m) for m in modes) for model, modes in mmap.items()}
+    for role, mmap in _CONTRACT_QR["role_compat_matrix"].items()
+}
+
+CUSTOM_MODEL_ALLOWED_ROUTE_MODES: Dict[str, Tuple[str, ...]] = {
+    str(role): tuple(str(m) for m in modes)
+    for role, modes in _CONTRACT_QR["custom_model_allowed_route_modes"].items()
 }
 
 _ROUTE_MODE_POOLS: Dict[str, Tuple[str, ...]] = {
-    ROUTE_PERSONAL_THEN_RSI: (POOL_PERSONAL, POOL_RSI_API),
-    ROUTE_PERSONAL_THEN_SUBSCRIPTION: (POOL_PERSONAL, POOL_SUBSCRIPTION),
-    ROUTE_RSI_ONLY: (POOL_RSI_API,),
-    ROUTE_PERSONAL_ONLY: (POOL_PERSONAL,),
-    ROUTE_SUBSCRIPTION_ONLY: (POOL_SUBSCRIPTION,),
+    str(mode): tuple(str(p) for p in pools)
+    for mode, pools in _CONTRACT_QR["route_mode_pools"].items()
 }
 
-_FORBIDDEN_AGY_TOKENS = ("antigravity", "agy")
+_AGY_FORBIDDEN_RE = re.compile(str(_CONTRACT_QR["agy_forbidden_regex"]), re.IGNORECASE)
 
 
 def reject_agy_identifier(value: Optional[str], ctx: str = "routing") -> None:
     """Fail-closed guard ensuring AGY/Antigravity NEVER enters Gen 2 live runs."""
-    raw = str(value or "").strip().lower()
+    raw = str(value or "").strip()
     if not raw:
         return
-    if any(
-        raw == tok
-        or raw.startswith(f"{tok}-")
-        or raw.startswith(f"{tok}_")
-        or raw.startswith(f"{tok}/")
-        or f"-{tok}" in raw
-        or f"_{tok}" in raw
-        or f"/{tok}" in raw
-        or "antigravity" in raw
-        for tok in _FORBIDDEN_AGY_TOKENS
-    ):
+    if _AGY_FORBIDDEN_RE.search(raw):
         raise ValueError(f"agy_forbidden_in_gen2: {ctx} rejects AGY/Antigravity identifier {value!r}")
 
 
@@ -192,10 +112,17 @@ def canonical_model_id(model: Optional[str]) -> str:
 
 def allowed_route_modes(role: str, model: str) -> Tuple[str, ...]:
     canon = canonical_model_id(model)
-    role_map = ROLE_COMPAT_MATRIX.get(str(role or "").strip().lower())
-    if not role_map:
+    r = str(role or "").strip().lower()
+    role_map = ROLE_COMPAT_MATRIX.get(r)
+    if not role_map or not canon:
         return ()
-    return role_map.get(canon, ())
+    if canon in role_map:
+        return role_map[canon]
+    if canon in POOL_MODEL_MAP:
+        # Known model explicitly excluded from this role
+        return ()
+    # Custom model: only single-pool modes explicitly allowed by execution contract (never alt_worker)
+    return CUSTOM_MODEL_ALLOWED_ROUTE_MODES.get(r, ())
 
 
 def resolve_route_legs(role: str, model: str, route_mode: str) -> List[Dict[str, str]]:
@@ -214,12 +141,16 @@ def resolve_route_legs(role: str, model: str, route_mode: str) -> List[Dict[str,
             f"unsupported_role_model_route: role={r!r} model={canon!r} route_mode={mode!r} "
             f"(allowed={list(allowed)})"
         )
-    model_map = POOL_MODEL_MAP.get(canon) or {}
+    model_map = POOL_MODEL_MAP.get(canon)
     legs: List[Dict[str, str]] = []
     for pool in _ROUTE_MODE_POOLS[mode]:
-        up = model_map.get(pool)
-        if not up:
-            raise ValueError(f"pool_model_unavailable: model={canon!r} unsupported on pool={pool!r}")
+        if model_map is not None:
+            up = model_map.get(pool)
+            if not up:
+                raise ValueError(f"pool_model_unavailable: model={canon!r} unsupported on pool={pool!r}")
+        else:
+            # Custom model validated against CUSTOM_MODEL_ALLOWED_ROUTE_MODES (single-pool rsi_only/personal_only)
+            up = canon
         legs.append({"pool": pool, "upstream_model": up})
     return legs
 
@@ -256,6 +187,9 @@ def export_pool_routing_catalog(*, window_kind: Optional[str] = None) -> Dict[st
             role: {model: list(modes) for model, modes in mmap.items()}
             for role, mmap in ROLE_COMPAT_MATRIX.items()
         },
+        "custom_single_pool_modes": {
+            role: list(modes) for role, modes in CUSTOM_MODEL_ALLOWED_ROUTE_MODES.items()
+        },
     }
 
 
@@ -290,26 +224,33 @@ def _parse_iso_epoch(raw: Any) -> Optional[float]:
     return dt.timestamp()
 
 
+def _parse_nonneg_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv) or fv < 0:
+        return None
+    return int(round(fv))
+
+
 def _parse_bucket(raw: Any) -> Optional[Dict[str, Any]]:
+    """Parse one quota bucket. Returns None if bucket has no valid numeric remaining credits."""
     if not isinstance(raw, dict):
         return None
     rem = raw.get("remaining_credits") if raw.get("remaining_credits") is not None else raw.get("remaining")
+    rem_i = _parse_nonneg_int(rem)
+    if rem_i is None:
+        return None
     lim = raw.get("total_credits") if raw.get("total_credits") is not None else raw.get("limit")
-    used = raw.get("used_credits") if raw.get("used_credits") is not None else raw.get("used")
-    try:
-        rem_i = max(0, int(round(float(rem)))) if rem is not None else 0
-    except (TypeError, ValueError):
-        rem_i = 0
-    try:
-        lim_i = max(0, int(round(float(lim)))) if lim is not None else rem_i
-    except (TypeError, ValueError):
+    lim_i = _parse_nonneg_int(lim)
+    if lim_i is None:
         lim_i = rem_i
-    if used is not None:
-        try:
-            used_i = max(0, int(round(float(used))))
-        except (TypeError, ValueError):
-            used_i = max(0, lim_i - rem_i)
-    else:
+    used = raw.get("used_credits") if raw.get("used_credits") is not None else raw.get("used")
+    used_i = _parse_nonneg_int(used)
+    if used_i is None:
         used_i = max(0, lim_i - rem_i)
     wk_raw = raw.get("window_kind")
     wk = str(wk_raw).strip().lower() if isinstance(wk_raw, str) and wk_raw.strip() else None
@@ -368,19 +309,7 @@ def _evaluate_monthly_daily_pacing(
         }
         if state_path is not None:
             try:
-                state_path.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp_name = tempfile.mkstemp(prefix=".rsi-pacing-", suffix=".tmp", dir=str(state_path.parent))
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        json.dump(anchor, fh, ensure_ascii=False, indent=2)
-                        fh.write("\n")
-                    os.chmod(tmp_name, 0o600)
-                    os.replace(tmp_name, state_path)
-                except Exception:
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
+                atomic_write_json_secure(state_path, anchor, mode=0o600)
             except OSError:
                 pass
         elif mem_holder is not None:
@@ -465,68 +394,152 @@ class PhanthyQuotaService:
             raise ValueError("invalid_quota_json")
         return doc
 
+    @staticmethod
+    def _build_snapshot(
+        available: Optional[bool],
+        quota_state: str,
+        fetched_at: float,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        tot_lim = extra.get("total_credits")
+        return {
+            "available": available,
+            "quota_state": quota_state,
+            "window_kind": None,
+            "total_remaining_credits": None,
+            "total_credits": tot_lim,
+            "total_limit_credits": tot_lim,
+            "total_used_credits": None,
+            "utilization_pct": None,
+            "cloud_desktop": None,
+            "non_cloud": None,
+            "buckets": {},
+            "resets_at": None,
+            "default_reserve_credits": DEFAULT_PERSONAL_RESERVE_CREDITS,
+            "below_default_reserve": None,
+            "daily_pacing": None,
+            "stale": False,
+            "fetched_at": round(fetched_at, 3),
+            "error": None,
+            **extra,
+        }
+
     def _normalize_ok(self, doc: Dict[str, Any], fetched_at: float) -> Dict[str, Any]:
         env_q = doc.get("environment_quotas") if isinstance(doc.get("environment_quotas"), dict) else {}
-        raw_cd = env_q.get("cloud_desktop") if isinstance(env_q.get("cloud_desktop"), dict) else doc.get("cloud_desktop")
-        raw_nc = env_q.get("non_cloud") if isinstance(env_q.get("non_cloud"), dict) else doc.get("non_cloud")
-        cd = _parse_bucket(raw_cd)
-        nc = _parse_bucket(raw_nc)
-        tot_rem = (cd["remaining"] if cd else 0) + (nc["remaining"] if nc else 0)
-        tot_lim = (cd["limit"] if cd else 0) + (nc["limit"] if nc else 0)
-        if doc.get("total_remaining_credits") is not None:
-            try:
-                tot_rem = max(0, int(round(float(doc["total_remaining_credits"]))))
-            except (TypeError, ValueError):
-                pass
-        raw_tot_lim = doc.get("total_credits") if doc.get("total_credits") is not None else doc.get("total_limit_credits")
-        if raw_tot_lim is not None:
-            try:
-                tot_lim = max(1, int(round(float(raw_tot_lim))))
-            except (TypeError, ValueError):
-                pass
-        used_total = max(0, tot_lim - tot_rem) if tot_lim > 0 else 0
-        util_pct = round(min(100.0, max(0.0, (used_total / tot_lim) * 100.0)), 1) if tot_lim > 0 else 0.0
-        resets_at = (
-            doc.get("resets_at")
-            or (cd or {}).get("resets_at")
-            or (nc or {}).get("resets_at")
-            or None
+        valid_buckets: Dict[str, Dict[str, Any]] = {}
+        all_bucket_wks: List[str] = []
+        all_bucket_resets: List[str] = []
+
+        raw_bucket_items = (
+            [(str(k), v) for k, v in env_q.items()]
+            if env_q
+            else [(k, doc.get(k)) for k in ("cloud_desktop", "non_cloud")]
         )
+        for bname, braw in raw_bucket_items:
+            if isinstance(braw, dict):
+                bwk = braw.get("window_kind")
+                if isinstance(bwk, str) and bwk.strip():
+                    all_bucket_wks.append(bwk.strip().lower())
+                brat = braw.get("resets_at")
+                if isinstance(brat, str) and brat.strip():
+                    all_bucket_resets.append(brat.strip())
+                parsed_b = _parse_bucket(braw)
+                if parsed_b is not None:
+                    valid_buckets[bname] = parsed_b
+
+        cd = valid_buckets.get("cloud_desktop")
+        nc = valid_buckets.get("non_cloud")
+
         raw_wk = doc.get("window_kind")
-        wk_candidates = [
-            str(x).strip().lower()
-            for x in (raw_wk, (cd or {}).get("window_kind"), (nc or {}).get("window_kind"))
-            if isinstance(x, str) and x.strip()
-        ]
+        wk_candidates: List[str] = []
+        if isinstance(raw_wk, str) and raw_wk.strip():
+            wk_candidates.append(raw_wk.strip().lower())
+        wk_candidates.extend(all_bucket_wks)
+        # Conflict policy: monthly wins; otherwise first present window_kind or None
         window_kind = "monthly" if "monthly" in wk_candidates else (wk_candidates[0] if wk_candidates else None)
         def_reserve = default_reserve_for_window(window_kind)
+
+        resets_at = (
+            (str(doc["resets_at"]).strip() if isinstance(doc.get("resets_at"), str) and doc["resets_at"].strip() else None)
+            or (all_bucket_resets[0] if all_bucket_resets else None)
+        )
+
+        # Strict precedence (no double counting):
+        # 1) valid buckets sum  2) top-level total_remaining_credits  3) top-level remaining_credits / remaining
+        tot_rem: Optional[int] = None
+        tot_lim: Optional[int] = None
+        if valid_buckets:
+            tot_rem = sum(b["remaining"] for b in valid_buckets.values())
+            tot_lim = sum(b["limit"] for b in valid_buckets.values())
+        else:
+            top_tot_rem = _parse_nonneg_int(doc.get("total_remaining_credits"))
+            top_rem = (
+                _parse_nonneg_int(doc.get("remaining_credits"))
+                if doc.get("remaining_credits") is not None
+                else _parse_nonneg_int(doc.get("remaining"))
+            )
+            if top_tot_rem is not None:
+                tot_rem = top_tot_rem
+            elif top_rem is not None:
+                tot_rem = top_rem
+
+            if tot_rem is not None:
+                raw_tot_lim = (
+                    doc.get("total_credits")
+                    if doc.get("total_credits") is not None
+                    else (
+                        doc.get("total_limit_credits")
+                        if doc.get("total_limit_credits") is not None
+                        else doc.get("limit")
+                    )
+                )
+                parsed_lim = _parse_nonneg_int(raw_tot_lim)
+                tot_lim = parsed_lim if parsed_lim is not None else tot_rem
+
+        # Missing valid numeric credits (e.g. {} or empty buckets) -> available=None (unknown for display, rejected for auth)
+        if tot_rem is None:
+            return self._build_snapshot(
+                available=None,
+                quota_state="unknown",
+                fetched_at=fetched_at,
+                window_kind=window_kind,
+                cloud_desktop=cd,
+                non_cloud=nc,
+                buckets=valid_buckets,
+                resets_at=resets_at,
+                default_reserve_credits=def_reserve,
+                error="quota_payload_unknown",
+            )
+
+        tot_lim_val = tot_lim if (tot_lim is not None and tot_lim > 0) else 0
+        used_total = max(0, tot_lim_val - tot_rem) if tot_lim_val > 0 else 0
+        util_pct = round(min(100.0, max(0.0, (used_total / tot_lim_val) * 100.0)), 1) if tot_lim_val > 0 else 0.0
         daily_pacing = _evaluate_monthly_daily_pacing(
             window_kind=window_kind,
             tot_rem=tot_rem,
             used_total=used_total,
-            resets_at=str(resets_at) if resets_at else None,
+            resets_at=resets_at,
             now=fetched_at,
             state_path=self._pacing_state_path,
             mem_holder=self._mem_pacing_holder,
         )
-        return {
-            "available": True,
-            "window_kind": window_kind,
-            "total_remaining_credits": tot_rem,
-            "total_credits": tot_lim if tot_lim > 0 else None,
-            "total_limit_credits": tot_lim if tot_lim > 0 else None,
-            "total_used_credits": used_total,
-            "utilization_pct": util_pct,
-            "cloud_desktop": cd,
-            "non_cloud": nc,
-            "resets_at": str(resets_at) if resets_at else None,
-            "default_reserve_credits": def_reserve,
-            "below_default_reserve": tot_rem <= def_reserve,
-            "daily_pacing": daily_pacing,
-            "stale": False,
-            "fetched_at": round(fetched_at, 3),
-            "error": None,
-        }
+        return self._build_snapshot(
+            available=True,
+            quota_state="ok",
+            fetched_at=fetched_at,
+            window_kind=window_kind,
+            total_remaining_credits=tot_rem,
+            total_credits=tot_lim_val if tot_lim_val > 0 else None,
+            total_used_credits=used_total,
+            utilization_pct=util_pct,
+            cloud_desktop=cd,
+            non_cloud=nc,
+            buckets=valid_buckets,
+            resets_at=resets_at,
+            default_reserve_credits=def_reserve,
+            below_default_reserve=tot_rem <= def_reserve,
+            daily_pacing=daily_pacing,
+        )
 
     def get_snapshot(self, *, force_refresh: bool = False) -> Dict[str, Any]:
         """Return cached or freshly probed Phanthy quota snapshot (singleflight across threads)."""
@@ -560,24 +573,12 @@ class PhanthyQuotaService:
                 err_txt = f"unreachable:{err_name}"
             else:
                 err_txt = f"probe_error:{err_name}"
-            snap = {
-                "available": False,
-                "window_kind": None,
-                "total_remaining_credits": None,
-                "total_credits": None,
-                "total_limit_credits": None,
-                "total_used_credits": None,
-                "utilization_pct": None,
-                "cloud_desktop": None,
-                "non_cloud": None,
-                "resets_at": None,
-                "default_reserve_credits": DEFAULT_PERSONAL_RESERVE_CREDITS,
-                "below_default_reserve": None,
-                "daily_pacing": None,
-                "stale": False,
-                "fetched_at": round(fetched_at, 3),
-                "error": err_txt,
-            }
+            snap = self._build_snapshot(
+                available=False,
+                quota_state="error",
+                fetched_at=fetched_at,
+                error=err_txt,
+            )
 
         with self._inflight_cond:
             self._cached = dict(snap)

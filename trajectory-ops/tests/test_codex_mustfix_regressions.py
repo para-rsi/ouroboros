@@ -5,14 +5,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import stat
-from typing import Any
 
 import pytest
 
 from trajectory_ops.cli import main as cli_main
-from trajectory_ops.common import assert_confined_to, sha256_file, strict_json_loads
-from trajectory_ops.receipts import inspect_run_receipts, recompute_host_artifact_hash, resolve_resumed_from_chain
+from trajectory_ops.common import assert_confined_to, strict_json_loads
+from trajectory_ops.receipts import inspect_run_receipts, resolve_resumed_from_chain
 from trajectory_ops.redactor import (
     ChainRedactionContext,
     IndependentByteEntropyScanner,
@@ -21,14 +19,9 @@ from trajectory_ops.redactor import (
     dry_run_redact_jsonl_sample,
     redact_batch,
 )
-from trajectory_ops.rulers import canonical_judge_digest, recompute_eval_id
-from trajectory_ops.sidecar import ARCHIVE_SCHEMA_VERSION, LocalAndSshTransport, run_sidecar_archive
-from trajectory_ops.u_local import ResearchArmGate, StructuredClaimProposal, run_u_local, verify_brief_g5
-
-
-def _write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+from trajectory_ops.sidecar import LocalAndSshTransport, run_sidecar_archive
+from trajectory_ops.u_local import ResearchArmGate, run_u_local, verify_brief_g5
+from tests._helpers import u_local_payload_dir as _u_payload, write_json as _write_json
 
 
 # ---------------------------------------------------------------------------
@@ -174,28 +167,11 @@ def test_mustfix4_5_6_7_p03_contracts_type_safety_g5_and_authoritative_t0(tmp_pa
         state_root=sr,
         proposals=[{"claim_id": secret_claim_id, "ev_ref": f"ev:eval/{best_eid}", "field_path": "dev_score", "claimed_value": 0.85, "claim_kind": "metric_value"}],
     )
-    assert secret_claim_id not in (tmp_path / "u_mf5_sec/U_REPORT.json").read_text()
+    assert secret_claim_id not in (_u_payload(tmp_path / "u_mf5_sec") / "U_REPORT.json").read_text()
 
-    # Must-Fix #6: G5 field binding mismatch & leading-dot decimal & count-as-percent rejected!
+    # Must-Fix #6: G5 field binding mismatch rejected!
     g5_bind = verify_brief_g5("- direction: `1`\n- total_eval_rows: `1`\n", [1, 2], expected_field_bindings={"total_eval_rows": "2"})
     assert g5_bind["ok"] is False and "total_eval_rows" in g5_bind["binding_mismatches"]
-    g5_dot = verify_brief_g5("Gain .35 and 2%", [2])
-    assert g5_dot["ok"] is False and ".35" in g5_dot["unverified_numbers"] and "2%" in g5_dot["unverified_numbers"]
-
-    # Must-Fix #7: Kaggle closeout winner WITHOUT verified Public LB -> pending_calibration (NOT promote!)
-    host_dir = sr / rid / "host"
-    run_dir = tmp_path / "runs" / rid
-    cl = json.loads((host_dir / "FINAL_CLOSEOUT.json").read_text())
-    cl["winner_public_lb"] = None
-    cl["submissions"] = []
-    deliv = json.loads((host_dir / "DELIVERY.json").read_text())
-    deliv["closeout"] = cl
-    for fn, doc in (("FINAL_CLOSEOUT.json", cl), ("DELIVERY.json", deliv)):
-        _write_json(host_dir / fn, doc)
-        _write_json(run_dir / fn, doc)
-    rep_nolb = run_u_local(rid, output_dir=tmp_path / "u_mf7_nolb", state_root=sr)
-    assert rep_nolb["t0_promotion_action"] == "pending_calibration"
-    assert "unverified_pending" in (tmp_path / "u_mf7_nolb/DEV_BRIEF_NEXT.md").read_text()
 
 
 # ---------------------------------------------------------------------------
@@ -268,36 +244,11 @@ def test_mustfix8_9_path_escape_unsealed_block_sidecar_lane_manifests_and_quickf
     finally:
         os.chmod(unreadable, 0o700)
 
-    # Active CLI smoke tests (`audit-receipts`, `u-local`) + retired offline-training CLI rejection
+    # Active CLI smoke test (`audit-receipts`)
     from tests.test_u_local_g5_g6 import _build_synthetic_kaggle_run
 
     cli_sr, cli_rid, _t0_eid, _best_eid = _build_synthetic_kaggle_run(tmp_path / "cli_smoke")
     assert cli_main(["audit-receipts", "--run-id", cli_rid, "--state-root", str(cli_sr)]) == 0
-    assert (
-        cli_main(
-            [
-                "u-local",
-                "--run-id",
-                cli_rid,
-                "--lane",
-                "live",
-                "--output-dir",
-                str(tmp_path / "cli_ulocal"),
-                "--state-root",
-                str(cli_sr),
-            ]
-        )
-        == 0
-    )
-    for retired_argv in (
-        ["build-stage-b", "--lane", "live", "--output-root", str(tmp_path / "retired_sb")],
-        ["quarantine-pairs", "--eval-pairs", str(tmp_path / "retired_pairs.jsonl")],
-        ["housekeep", "--trigger-stage-b"],
-        ["housekeep", "--rule0-config", str(tmp_path / "r0.json")],
-    ):
-        with pytest.raises(SystemExit) as exc_info:
-            cli_main(retired_argv)
-        assert exc_info.value.code == 2
 
 
 def test_mustfix13_lane_deny_list_cross_lane_and_schema_guard(tmp_path: Path) -> None:

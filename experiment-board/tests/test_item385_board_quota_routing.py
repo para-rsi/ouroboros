@@ -24,6 +24,7 @@ from board.quota import (
     resolve_route_legs,
 )
 from board.server import ExperimentBoardHTTPServer
+from tests.helpers import running_board_server
 
 
 def test_phanthy_quota_service_singleflight_cache_and_offline_degradation(tmp_path):
@@ -86,26 +87,6 @@ def test_phanthy_quota_service_singleflight_cache_and_offline_degradation(tmp_pa
     assert off["available"] is False
     assert off["total_remaining_credits"] is None
     assert "unreachable" in (off["error"] or "")
-
-
-def test_board_quota_matrix_matches_gen2_thin_single_source_of_truth():
-    """Verify 100% matrix parity between experiment-board/board/quota.py and gen2_thin/quota_routing.py."""
-    qr_path = Path("/tmp/item385-wt/rsi-system-agent/integrations/gen2_thin/quota_routing.py")
-    if not qr_path.is_file():
-        pytest.skip("isolated rsi-system-agent worktree not present")
-    import sys as _sys
-    spec = importlib.util.spec_from_file_location("gen2_thin_qr_check", qr_path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    _sys.modules["gen2_thin_qr_check"] = mod
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        _sys.modules.pop("gen2_thin_qr_check", None)
-
-    assert DEFAULT_PERSONAL_RESERVE_CREDITS == mod.DEFAULT_PERSONAL_RESERVE_CREDITS
-    assert POOL_MODEL_MAP == mod.POOL_MODEL_MAP
-    assert ROLE_COMPAT_MATRIX == mod.ROLE_COMPAT_MATRIX
 
 
 def test_pool_routing_plan_validation_subagent_subscription_and_agy_block():
@@ -231,8 +212,7 @@ def test_http_api_quota_phanthy_endpoint_no_secrets(tmp_path):
         gen2_state_dir=str(tmp_path / "state"),
     )
     store = BoardStateStore(cfg)
-    srv = ExperimentBoardHTTPServer(("127.0.0.1", 0), store, Path(__file__).resolve().parents[1] / "web")
-    srv.phanthy_quota = PhanthyQuotaService(
+    quota_svc = PhanthyQuotaService(
         ttl_sec=60.0,
         probe_fn=lambda: {
             "cloud_desktop": {"remaining": 24000, "limit": 30000},
@@ -240,11 +220,12 @@ def test_http_api_quota_phanthy_endpoint_no_secrets(tmp_path):
             "resets_at": "2026-12-14T16:00:00Z",
         },
     )
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    try:
-        port = srv.server_address[1]
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/quota/phanthy", timeout=5.0) as resp:
+    with running_board_server(
+        store,
+        Path(__file__).resolve().parents[1] / "web",
+        setup_fn=lambda s: setattr(s, "phanthy_quota", quota_svc),
+    ) as (_srv, base_url, _opener):
+        with urllib.request.urlopen(f"{base_url}/api/quota/phanthy", timeout=5.0) as resp:
             assert resp.status == 200
             assert "no-store" in (resp.headers.get("Cache-Control") or "")
             raw = resp.read().decode("utf-8")
@@ -255,9 +236,6 @@ def test_http_api_quota_phanthy_endpoint_no_secrets(tmp_path):
         assert doc["cloud_desktop"]["remaining"] == 24000
         assert doc["non_cloud"]["remaining"] == 5000
         assert "Bearer" not in raw and "sk-" not in raw
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 
 def test_p1_8_subscription_director_fallback_gateway_not_masked():
