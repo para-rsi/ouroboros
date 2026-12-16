@@ -71,6 +71,10 @@ export function getPhanthyQuota(force = false) {
   return fetchJson(force ? "/api/quota/phanthy?force=1" : "/api/quota/phanthy");
 }
 
+export function getPiUltraStatus(force = false) {
+  return fetchJson(force ? "/api/status/pi-ultra?force=1" : "/api/status/pi-ultra");
+}
+
 export function getRunDetail(runId) {
   return fetchJson(`/api/run?id=${encodeURIComponent(runId)}`);
 }

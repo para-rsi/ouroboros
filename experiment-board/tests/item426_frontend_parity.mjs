@@ -6,6 +6,7 @@ import {
   GEN1_LIVE_RUNNING_STATUSES,
   aggregateCompetitionActivity,
   classifyPhanthyQuota,
+  classifyPiUltraStatus,
   computeOverviewRunningCount,
   computeStandingsStats,
   formatBeatOsStat,
@@ -1615,4 +1616,122 @@ test("RSI Research line view wires uiState into Gen 2 AI summary card behavioral
     },
   );
   assert.match(html, /RESEARCH_AI_HEADLINE_OK/);
+});
+
+test("Item #467: classifyPiUltraStatus & launcher service strip render Pi Google AI Ultra ok, expiring_soon, and expired+AGY fallback across themes (incl. Ardor)", () => {
+  const ok = classifyPiUltraStatus({
+    ready: true,
+    state: "ok",
+    elapsed_days: 1.2,
+    remaining_days: 5.8,
+    relogin_command: "/mnt/zt/disk4/runtimes/pi-1.10.0/bin/pi auth login google-ai-ultra --no-browser",
+    fallback_active: false,
+  });
+  assert.equal(ok.level, "ok");
+  assert.match(ok.shortText, /剩 5\.8天/);
+
+  const expSoon = classifyPiUltraStatus({
+    ready: true,
+    state: "expiring_soon",
+    elapsed_days: 6.3,
+    remaining_days: 0.7,
+    fallback_active: false,
+  });
+  assert.equal(expSoon.level, "warn");
+  assert.match(expSoon.shortText, /需续登/);
+  assert.match(expSoon.tooltip, /pi auth login google-ai-ultra --no-browser/);
+
+  const expiredFallback = classifyPiUltraStatus({
+    ready: false,
+    state: "expired_or_unlinked",
+    check_reason: "invalid_grant",
+    fallback_active: true,
+    active_fallback_alert: { reason: "invalid_grant", run_id: "gen2-smoke-1", ts_iso: "2026-12-16T00:00:00Z" },
+  });
+  assert.equal(expiredFallback.level, "crit");
+  assert.match(expiredFallback.shortText, /借用 AGY/);
+  assert.match(expiredFallback.tooltip, /gen2-smoke-1/);
+
+  const hardExpired = classifyPiUltraStatus({
+    ready: false,
+    state: "expired",
+    check_reason: "hard_7d_window_expired",
+    elapsed_days: 7.05,
+    remaining_days: 0,
+    fallback_active: false,
+  });
+  assert.equal(hardExpired.state, "expired");
+  assert.equal(hardExpired.ready, false);
+  assert.equal(hardExpired.level, "warn");
+  assert.match(hardExpired.shortText, /未登录 \/ 已过期/);
+
+  const probeErr = classifyPiUltraStatus({
+    ready: false,
+    state: "probe_error",
+    check_reason: "probe_timeout_15s",
+    fallback_active: false,
+  });
+  assert.equal(probeErr.state, "probe_error");
+  assert.equal(probeErr.level, "offline");
+  assert.match(probeErr.shortText, /探针超时/);
+
+  // Verify launcher service strip renders Pi Google AI Ultra pill under Ardor theme and prefers live st.piUltraStatus over stale st.catalog.services.pi_ultra
+  withMinimalDom("ardor", () => {
+    const c = makeStubElement("app");
+    const st = createInitialLauncherState();
+    st.catalog = {
+      lines: [{ id: "kaggle", label: "Kaggle", enabled: true }],
+      targets: [
+        {
+          id: "t1",
+          line: "kaggle",
+          name: "Demo",
+          slug: "demo",
+          supported_params: ["start_mode"],
+          defaults: { start_mode: "warm" },
+          startpoints: [{ id: "sp1", label: "SP1", startpoint_kind: "clean_skeleton" }],
+          profiles: { models: [], gateway_profiles: [], search_profiles: [] },
+        },
+      ],
+      param_groups: [{ id: "task_start", label: "任务" }],
+      param_schema: [{ key: "start_mode", label: "方式", group: "task_start", type: "select", default: "warm", lines: ["kaggle"], tier: "essential", options: [{ value: "warm", label: "warm" }] }],
+      services: {
+        deep_research: { ok: true },
+        cockpit: { ok: true },
+        systemd_user: { ok: true, state: "running" },
+        kaggle_python: { ok: true, version: "3.13" },
+        darvin_python: { ok: true, version: "3.13" },
+        pi_ultra: {
+          ready: false,
+          state: "expired_or_unlinked",
+          check_reason: "credentials_not_configured",
+          fallback_active: true,
+          active_fallback_alert: { reason: "credentials_not_configured", run_id: "run-ardor" },
+          relogin_command: "/mnt/zt/disk4/runtimes/pi-1.10.0/bin/pi auth login google-ai-ultra --no-browser",
+        },
+      },
+      machines: { cockpit_available: true, items: [] },
+    };
+    st.line = "kaggle";
+    st.targetId = "t1";
+    renderLauncher(c, st, { applyHtml: (el, h) => { el.innerHTML = h; } }, 1797000000);
+    assert.match(c.innerHTML, /Pi Google AI Ultra/);
+    assert.match(c.innerHTML, /is-crit/);
+    assert.match(c.innerHTML, /借用 AGY/);
+
+    // Live uiState.piUltraStatus update (re-login recovery) immediately overrides stale st.catalog.services.pi_ultra!
+    st.piUltraStatus = {
+      ready: true,
+      state: "ok",
+      elapsed_days: 0.0,
+      remaining_days: 7.0,
+      fallback_active: false,
+      active_fallback_alert: null,
+      fetched_at: 1797000100,
+    };
+    renderLauncher(c, st, { applyHtml: (el, h) => { el.innerHTML = h; } }, 1797000100);
+    assert.match(c.innerHTML, /data-svc="pi-ultra"/);
+    assert.match(c.innerHTML, /有效 · 剩 7天/);
+    assert.doesNotMatch(c.innerHTML, /借用 AGY/);
+  });
 });

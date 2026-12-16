@@ -1,5 +1,3 @@
-"""Host-side operations for second-generation research harnesses."""
-
-from integrations.gen2_ops._task_timeouts import register_ops_timeout_defaults as _register_ops_timeout_defaults
-
-_register_ops_timeout_defaults()
+from importlib import import_module
+_prefix = __name__.rpartition(".")[0]
+import_module((_prefix + "." if _prefix else "") + "ouroboros_core._alias").forward(globals(), "ouroboros_ops")

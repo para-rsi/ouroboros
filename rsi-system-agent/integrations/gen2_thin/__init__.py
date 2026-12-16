@@ -1,7 +1,3 @@
-"""gen2_thin: Pure-plumbing Gen 2 Docker + Pi 1.8.0 execution, budget, relay, and telemetry base."""
-
-from __future__ import annotations
-
-__version__ = "0.1.7"
-
-__all__ = ["__version__"]
+from importlib import import_module
+_prefix = __name__.rpartition(".")[0]
+import_module((_prefix + "." if _prefix else "") + "ouroboros_core._alias").forward(globals(), "ouroboros_core")

@@ -8,6 +8,16 @@
     "timeouts_v2": 1
   },
   "contract_version": "1.1.0",
+  "deep_research": {
+    "allow_follow_up": true,
+    "supported_providers": [
+      "chatgpt_dr",
+      "chatgpt_pro",
+      "gemini_dr",
+      "gemini_chat",
+      "gpt_researcher"
+    ]
+  },
   "final_selection": {
     "authoritative_relpath": "host/PLATFORM_FINAL_CONFIRMATION.json",
     "compare_account_and_refs_on_dual_confirmed": true,
@@ -165,8 +175,38 @@
     "model_aliases": {
       "deepseek-v4-1-flash-261017": "deepseek-v4.1-flash-1017",
       "phanrouter-deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-1017",
+      "phanrouter-deepseek-v4.1-flash-1214": "deepseek-v4.1-flash-1214",
       "phanrouter-pr-o-6.2-sol": "gpt-6.2-sol",
       "pr-o-6.2-sol": "gpt-6.2-sol"
+    },
+    "model_specs": {
+      "deepseek-v4.1-flash-1017": {
+        "cache_read_credits_per_million": 6,
+        "context_window": 1050000,
+        "default_reasoning_effort": "low",
+        "input_credits_per_million": 300,
+        "max_output_tokens": 128000,
+        "output_credits_per_million": 1200,
+        "reasoning_efforts": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "deepseek-v4.1-flash-1214": {
+        "cache_read_credits_per_million": 6,
+        "context_window": 1048576,
+        "default_reasoning_effort": "low",
+        "input_credits_per_million": 300,
+        "max_output_tokens": 128000,
+        "output_credits_per_million": 1200,
+        "reasoning_efforts": [
+          "low",
+          "high",
+          "max"
+        ]
+      }
     },
     "payload_precedence": [
       "environment_quotas_valid_buckets",
@@ -185,6 +225,10 @@
       },
       "deepseek-v4.1-flash-1017": {
         "personal": "deepseek-v4.1-flash-1017",
+        "rsi_api": "phanrouter-deepseek-v4.1-flash-1017"
+      },
+      "deepseek-v4.1-flash-1214": {
+        "personal": "deepseek-v4.1-flash-1214",
         "rsi_api": "phanrouter-deepseek-v4.1-flash-1017"
       },
       "gpt-6.2-astra": {
@@ -223,6 +267,11 @@
           "rsi_only",
           "personal_only"
         ],
+        "deepseek-v4.1-flash-1214": [
+          "personal_then_rsi",
+          "personal_only",
+          "rsi_only"
+        ],
         "gpt-6.2-astra": [
           "subscription_only",
           "personal_then_subscription",
@@ -245,6 +294,11 @@
           "rsi_only",
           "personal_only"
         ],
+        "deepseek-v4.1-flash-1214": [
+          "personal_then_rsi",
+          "personal_only",
+          "rsi_only"
+        ],
         "gpt-6.2-astra": [
           "personal_then_subscription",
           "subscription_only",
@@ -266,6 +320,11 @@
           "personal_then_rsi",
           "rsi_only",
           "personal_only"
+        ],
+        "deepseek-v4.1-flash-1214": [
+          "personal_then_rsi",
+          "personal_only",
+          "rsi_only"
         ],
         "gpt-6.2-sol": [
           "personal_then_rsi",
@@ -318,8 +377,8 @@
   "skills": {
     "default_skills_dir_by_line": {
       "darvin": "/mnt/zt/disk4/runtimes/rsi-skills-2.0.1/skills",
-      "kaggle-live": "/mnt/zt/disk4/runtimes/rsi-skills-2.0.2/skills",
-      "rsi-research": "/mnt/zt/disk4/runtimes/rsi-skills-2.0.2/skills"
+      "kaggle-live": "/mnt/zt/disk4/runtimes/rsi-skills-2.0.4/skills",
+      "rsi-research": "/mnt/zt/disk4/runtimes/rsi-skills-2.0.4/skills"
     }
   },
   "timeouts": {

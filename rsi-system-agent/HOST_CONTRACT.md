@@ -7,7 +7,7 @@ Host 负责裁判真值隔离、费用与权限风控、GPU 与容器租约及�
 - 24020 和 [Runner](scripts/gen2_run.py) 共用 `gen2-profile/v1`。看板的 `asset_policy=auto` 解析为所选赛题的私有策略文件路径，再写入 Profile。禁用测试号终选时显式设 `submission.allow_test_account_final=false`，已授权 MID 仍按配置执行。
 - 实盘使用 `--profile`。旧裸 CLI 在赛题允许网页检索时必须显式配置 L1 检索与 L2 出口，或分别用 `--disable-search`、`--disable-egress` 关闭，遗漏即拒绝预检和启动。发车后核对 `RUN_MANIFEST.json` 与 `LAUNCH_POLICY.json`。
 - 容器内 `/inputs/gen2/OPENING.md` 是开局单一事实源，预检和启动共用渲染。当前 TREE 同级的 `readonly_notes_bundle/` 存在时只读挂到 `/inputs/gen2/prior-notes/`。
-- 实盘默认加载冻结的 `rsi-skills-2.0.2`。仅启用实盘公开研究时注入 `/inputs/tools/prior-art/data/discussions2026.sqlite`，只读挂载。独立 `rsi-research` 考场物理零挂载。
+- 实盘默认加载冻结的 `rsi-skills-2.0.4`（可通过 `RSI_SKILLS_DIR` 或 `--default-skills-dir` 一键回退至 `rsi-skills-2.0.2`）。仅启用实盘公开研究时注入 `/inputs/tools/prior-art/data/discussions2026.sqlite`，只读挂载。独立 `rsi-research` 考场物理零挂载。
 - 网页调研开放 `chatgpt_dr`、`chatgpt_pro`、`gemini_dr`、`gemini_chat` 四档，`auto` 使用本轮默认通道，硬禁 GPT `instant`。Gemini 固定 `4 Neon`、高思考及网关自动清理。用 `--keep-open` 留会话，以 `--conversation-url` 在本轮同通道追问，最后用 `rsi dr finish` 收尾且不占推理配额。默认每轮 L1 200 次、alt-worker 10 次（硬上限 30）、DR 10 次。
 
 ## 轮内资产

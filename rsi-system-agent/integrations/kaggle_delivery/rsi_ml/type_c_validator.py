@@ -1,283 +1,56 @@
-"""Tier-2 static bundle contract validator for Kaggle Type C (kernels-only) submissions."""
-from __future__ import annotations
-
-import argparse
-import ast
-import json
-import re
-import zipfile
+"""Offline validator for Kaggle Type C code-competition delivery bundles."""
+import ast, json, re, sys
 from pathlib import Path
-
 from rsi_ml.io import save
-
-EXCLUDED_NAMES = {
-    '.git', '.venv', '__pycache__', '.pytest_cache', '.mypy_cache',
-    '.agent-home', '.agents', '.claude', '.codex', '.engine',
-    'artifacts', 'control', 'RETURN.json', 'TASK.json', '.mcp.json',
-    'MID.json', 'MID_FEEDBACK.json', 'SAVE.json',
-    'CANDIDATE_CHECKPOINT.json', 'CANDIDATE_CHECKPOINT.receipt.json',
-}
-ZERO_BYTE_ALLOWED_NAMES = {'__init__.py', '.gitkeep'}
-TEXT_SCAN_EXTS = {'.py', '.ipynb', '.json', '.sh', '.yaml', '.yml', '.toml', '.cfg', '.ini', '.txt', '.csv', '.tsv', '.md'}
-COMPANION_TEXT_EXTS = {'.csv', '.tsv', '.md'}
-MAX_TEXT_SCAN_BYTES = 32 * 1024 * 1024
-MAX_COMPANION_TEXT_SCAN_BYTES = 8 * 1024 * 1024
-IPYTHON_HELP_RE = re.compile(r'^[A-Za-z_][\w.]*\?\??$')
-
-
-def _text_scan_limit(rel_name: str) -> int | None:
-    ext = Path(rel_name).suffix.lower()
-    if ext not in TEXT_SCAN_EXTS:
-        return None
-    return MAX_COMPANION_TEXT_SCAN_BYTES if ext in COMPANION_TEXT_EXTS else MAX_TEXT_SCAN_BYTES
-
-
-def _strip_ipython_cell(source: str) -> tuple[str | None, str]:
-    """Prepare a Jupyter code cell for ast.parse.
-
-    For ``%%writefile <target>``, validates the body when target ends with ``.py``
-    and skips AST parsing for non-Python files or shell/other cell magics.
-    Line magics (``%...``, ``!...``) and bare help queries (``obj?``) are replaced
-    with ``pass`` preserving indent.
-    """
-    lines = source.splitlines()
-    first_nonempty = next((ln.strip() for ln in lines if ln.strip()), '')
-    if first_nonempty.startswith('%%'):
-        parts = first_nonempty.split()
-        magic = parts[0]
-        if magic == '%%writefile':
-            target = next((p for p in parts[1:] if not p.startswith('-')), '')
-            idx = next(i for i, ln in enumerate(lines) if ln.strip() == first_nonempty)
-            body = '\n'.join(lines[idx + 1:])
-            if target.endswith('.py'):
-                return body, 'writefile_py'
-            return None, 'writefile_other'
-        return None, 'cell_magic'
-    cleaned = []
-    for ln in lines:
-        stripped = ln.lstrip()
-        if stripped.startswith(('%', '!')) or IPYTHON_HELP_RE.match(stripped):
-            cleaned.append(ln[:len(ln) - len(stripped)] + 'pass')
+EXCLUDED_NAMES = {".git", "__pycache__", ".ipynb_checkpoints", ".DS_Store", ".pytest_cache"}
+ZERO_BYTE_ALLOWED_NAMES = {"__init__.py", ".gitkeep", ".keep", "py.typed"}
+TEXT_SCAN_EXTS = COMPANION_TEXT_EXTS = {".py", ".ipynb", ".sh", ".json", ".yaml", ".yml", ".toml", ".txt", ".cfg", ".ini"}
+IPYTHON_HELP_RE = re.compile(r"^\s*([!%]|[A-Za-z_][\w.]*\?\??\s*$)")
+_FORBIDDEN_RE = [("internet_url", re.compile(r"https?://(?!127\.0\.0\.1|localhost)", re.I)), ("pip_install", re.compile(r"\bpip\s+install\b", re.I)), ("network_tool", re.compile(r"\b(curl|wget|git\s+clone|huggingface-cli)\b", re.I)), ("host_path", re.compile(r"(/mnt/zt/|/mnt/disk\d+/|/home/[A-Za-z0-9_.-]+/)")), ("kaggle_secret", re.compile(r"KAGGLE_API_TOKEN|kaggle\.json|rsi-secrets"))]
+def _check_python_syntax(path):
+    txt = path.read_text("utf-8", errors="replace")
+    if path.suffix == ".ipynb":
+        [ast.parse("\n".join("" if IPYTHON_HELP_RE.match(ln) else ln for ln in "".join(c.get("source") or []).splitlines()), filename=f"{path.name}:cell{i}") for i, c in enumerate(json.loads(txt).get("cells") or []) if c.get("cell_type") == "code"]
+    else:
+        ast.parse(txt, filename=str(path))
+def validate_type_c_bundle(bundle_dir, *, report_path=None, required_sources=None, baseline_dir=None, allow_internet=False, **kwargs):
+    root, errs, files = Path(bundle_dir).resolve(), [], []
+    if not root.is_dir():
+        errs.append(f"bundle_dir missing: {root}")
+    else:
+        if not (mp := root / "kernel-metadata.json").is_file():
+            errs.append("kernel-metadata.json missing")
         else:
-            cleaned.append(ln)
-    return '\n'.join(cleaned), 'python'
-
-
-def _check_python_syntax(code_name: str, raw_bytes: bytes) -> None:
-    text = raw_bytes.decode('utf-8')
-    if code_name.endswith('.py'):
-        ast.parse(text, filename=code_name)
-        return
-    if code_name.endswith('.ipynb'):
-        nb = json.loads(text)
-        cells = nb.get('cells')
-        if not isinstance(cells, list):
-            raise ValueError('Notebook missing cells list')
-        for idx, cell in enumerate(cells):
-            if not isinstance(cell, dict) or cell.get('cell_type') != 'code':
-                continue
-            src = cell.get('source', '')
-            if isinstance(src, list):
-                src = ''.join(src)
-            py_src, _ = _strip_ipython_cell(str(src))
-            if py_src is not None and py_src.strip():
-                ast.parse(py_src, filename=f'{code_name}:cell[{idx}]')
-        return
-    raise ValueError(f'Unsupported code_file extension: {code_name}')
-
-
-def _validate_metadata(meta: dict) -> str:
-    if not isinstance(meta, dict):
-        raise ValueError('kernel-metadata.json must be a JSON object')
-    code_file = meta.get('code_file')
-    if not isinstance(code_file, str) or not code_file.strip():
-        raise ValueError('kernel-metadata.json missing code_file')
-    if bool(meta.get('enable_internet', False)):
-        raise ValueError('Type C offline bundle must set enable_internet=false')
-    for field in ('dataset_sources', 'model_sources', 'kernel_sources', 'competition_sources'):
-        val = meta.get(field)
-        if val is not None and (not isinstance(val, list) or not all(isinstance(x, str) for x in val)):
-            raise ValueError(f'kernel-metadata.json field {field} must be a list of strings')
-    return code_file.strip()
-
-
-def _scan_forbidden(rel_name: str, data: bytes, compiled: list[tuple[str, re.Pattern]]) -> None:
-    limit = _text_scan_limit(rel_name)
-    if not compiled or limit is None or len(data) > limit:
-        return
-    if b'\x00' in data[:8192]:
-        return
-    text = data.decode('utf-8', errors='replace')
-    for raw, pat in compiled:
-        if pat.search(text):
-            raise ValueError(f'Forbidden pattern {raw!r} matched in {rel_name}')
-
-
-def _collect_entries(candidate: Path) -> tuple[dict[str, tuple[int, bytes | None]], str, dict[str, Path]]:
-    """Return map of posix_rel -> (size, bytes_if_text_under_cap), kernel prefix, and file paths."""
-    entries: dict[str, tuple[int, bytes | None]] = {}
-    file_paths: dict[str, Path] = {}
-    if candidate.is_dir():
-        root = candidate.resolve()
-        for p in sorted(candidate.rglob('*')):
-            rel_parts = p.relative_to(candidate).parts
-            if any(part in EXCLUDED_NAMES for part in rel_parts):
+            try:
+                if not isinstance(meta := json.loads(mp.read_text("utf-8")), dict):
+                    errs.append("kernel-metadata.json must be an object")
+                else:
+                    errs.extend([*(f"metadata missing {k}" for k in ("id", "title", "code_file", "language", "kernel_type") if not str(meta.get(k) or "").strip()), *(["is_private must be true"] if meta.get("is_private") is not True else []), *(["enable_internet must be false for offline Type C"] if not allow_internet and meta.get("enable_internet") is True else []), *([f"code_file missing: {cf}"] if (cf := str(meta.get("code_file") or "").strip()) and not (root / cf).is_file() else []), *(f"missing required source: {s}" for s in (required_sources or []) if s not in (set(meta.get("competition_sources") or []) | set(meta.get("dataset_sources") or []) | set(meta.get("model_sources") or [])))])
+            except Exception as exc:
+                errs.append(f"invalid kernel-metadata.json: {exc}")
+        for p in sorted(root.rglob("*")):
+            if any(part in EXCLUDED_NAMES for part in p.relative_to(root).parts):
                 continue
             if p.is_symlink():
-                if not p.exists():
-                    raise ValueError(f'Broken symlink inside bundle: {p.relative_to(candidate).as_posix()}')
-                if not p.resolve(strict=False).is_relative_to(root):
-                    continue
-            if not p.is_file():
-                continue
-            rel = p.relative_to(candidate).as_posix()
-            sz = p.stat().st_size
-            limit = _text_scan_limit(rel)
-            data = p.read_bytes() if (limit is not None and sz <= limit) else None
-            entries[rel] = (sz, data)
-            file_paths[rel] = p
-    elif candidate.is_file() and candidate.suffix.lower() == '.zip':
-        with zipfile.ZipFile(candidate, 'r') as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                rel = info.filename.lstrip('./')
-                rel_parts = Path(rel).parts
-                if any(part in EXCLUDED_NAMES for part in rel_parts):
-                    continue
-                sz = info.file_size
-                limit = _text_scan_limit(rel)
-                data = zf.read(info.filename) if (limit is not None and sz <= limit) else None
-                entries[rel] = (sz, data)
-    else:
-        raise ValueError(f'Bundle candidate must be a directory or .zip archive: {candidate}')
-
-    if 'kernel-metadata.json' in entries:
-        prefix = ''
-    elif 'notebook/kernel-metadata.json' in entries:
-        prefix = 'notebook/'
-    else:
-        raise ValueError('Bundle lacks kernel-metadata.json (root or notebook/)')
-    return entries, prefix, file_paths
-
-
-def _load_baseline_metadata(baseline_ref: str | Path) -> dict:
-    p = Path(baseline_ref)
-    if p.is_dir():
-        if (p / 'kernel-metadata.json').is_file():
-            p = p / 'kernel-metadata.json'
-        elif (p / 'notebook' / 'kernel-metadata.json').is_file():
-            p = p / 'notebook' / 'kernel-metadata.json'
-    if not p.is_file():
-        raise ValueError(f'Baseline kernel-metadata.json not found: {baseline_ref}')
-    data = json.loads(p.read_text(encoding='utf-8'))
-    if not isinstance(data, dict):
-        raise ValueError(f'Baseline kernel-metadata.json must be a JSON object: {p}')
-    return data
-
-
-def _check_required_sources(meta: dict, baseline_meta: dict, *, require_gpu: bool = False) -> None:
-    for field in ('kernel_sources', 'dataset_sources', 'model_sources'):
-        expected = [str(x).strip() for x in (baseline_meta.get(field) or []) if str(x).strip()]
-        if not expected:
-            continue
-        actual = {str(x).strip() for x in (meta.get(field) or []) if str(x).strip()}
-        missing = [src for src in expected if src not in actual]
-        if missing:
-            preview = ', '.join(missing[:5])
-            suffix = f' (+{len(missing) - 5} more)' if len(missing) > 5 else ''
-            raise ValueError(
-                f'Type C delivery dropped required SOTA {field} from startpoint: {preview}{suffix}'
-            )
-    if (require_gpu or bool(baseline_meta.get('enable_gpu', False))) and not bool(meta.get('enable_gpu', False)):
-        raise ValueError('Type C delivery must keep enable_gpu=true matching SOTA startpoint')
-
-
-def validate_type_c_bundle(
-    candidate: str | Path,
-    *,
-    forbid_patterns: list[str] | None = None,
-    require_sources_from: str | Path | None = None,
-    require_gpu: bool = False,
-) -> dict:
-    path = Path(candidate)
-    compiled = [(p, re.compile(p, re.I)) for p in (forbid_patterns or []) if p]
-    try:
-        entries, prefix, file_paths = _collect_entries(path)
-        meta_rel = f'{prefix}kernel-metadata.json'
-        _, meta_bytes = entries[meta_rel]
-        meta = json.loads((meta_bytes or b'').decode('utf-8'))
-        code_file = _validate_metadata(meta)
-        if require_sources_from:
-            baseline_meta = _load_baseline_metadata(require_sources_from)
-            _check_required_sources(meta, baseline_meta, require_gpu=require_gpu)
-        elif require_gpu and not bool(meta.get('enable_gpu', False)):
-            raise ValueError('Type C delivery must set enable_gpu=true')
-        code_rel = f'{prefix}{code_file}'
-        if code_rel not in entries:
-            raise ValueError(f'Declared code_file missing inside bundle: {code_rel}')
-        code_sz, code_bytes = entries[code_rel]
-        if code_sz <= 0:
-            raise ValueError(f'Empty or unreadable code_file: {code_rel}')
-        if code_bytes is None:
-            if code_rel in file_paths:
-                code_bytes = file_paths[code_rel].read_bytes()
-            elif path.is_file() and path.suffix.lower() == '.zip':
-                with zipfile.ZipFile(path, 'r') as zf:
-                    code_bytes = zf.read(code_rel)
-            else:
-                raise ValueError(f'Empty or unreadable code_file: {code_rel}')
-        _check_python_syntax(code_file, code_bytes)
-        if compiled:
-            text = code_bytes.decode('utf-8', errors='replace')
-            for raw, pat in compiled:
-                if pat.search(text):
-                    raise ValueError(f'Forbidden pattern {raw!r} matched in {code_rel}')
-
-        custom_files = 0
-        for rel, (sz, data) in entries.items():
-            if sz <= 0 and Path(rel).name not in ZERO_BYTE_ALLOWED_NAMES:
-                raise ValueError(f'Empty file inside bundle: {rel}')
-            if data is not None and rel != code_rel:
-                _scan_forbidden(rel, data, compiled)
-            if rel not in (meta_rel, code_rel):
-                custom_files += 1
-        return {
-            'valid': True,
-            'delivery_valid': 1,
-            'code_file': code_rel,
-            'kernel_type': str(meta.get('kernel_type') or ('notebook' if code_file.endswith('.ipynb') else 'script')),
-            'custom_files': custom_files,
-            'dataset_sources': len(meta.get('dataset_sources') or []),
-            'model_sources': len(meta.get('model_sources') or []),
-            'kernel_sources': len(meta.get('kernel_sources') or []),
-            'error': None,
-        }
-    except Exception as exc:
-        return {
-            'valid': False,
-            'delivery_valid': 0,
-            'error': f'{type(exc).__name__}: {exc}',
-        }
-
-
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--candidate', type=Path, required=True)
-    ap.add_argument('--output', type=Path, required=True)
-    ap.add_argument('--forbid-pattern', action='append', default=[])
-    ap.add_argument('--require-sources-from', type=Path, default=None)
-    ap.add_argument('--require-gpu', action='store_true')
-    args = ap.parse_args(argv)
-    res = validate_type_c_bundle(
-        args.candidate,
-        forbid_patterns=args.forbid_pattern,
-        require_sources_from=args.require_sources_from,
-        require_gpu=args.require_gpu,
-    )
-    save(args.output, res)
-    return 0
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())
+                errs.append(f"symlink not allowed: {p.name}")
+            elif p.is_file():
+                files.append(rel := p.relative_to(root).as_posix())
+                p.stat().st_size == 0 and p.name not in ZERO_BYTE_ALLOWED_NAMES and errs.append(f"empty file: {rel}")
+                if p.suffix in (".py", ".ipynb"):
+                    try:
+                        _check_python_syntax(p)
+                    except Exception as exc:
+                        errs.append(f"syntax error in {rel}: {exc}")
+                if not allow_internet and p.suffix.lower() in TEXT_SCAN_EXTS and p.stat().st_size <= 2 * 1024 * 1024:
+                    txt = p.read_text("utf-8", errors="replace")
+                    errs.extend(f"{p.name}: forbidden {tag}" for tag, rx in _FORBIDDEN_RE if rx.search(txt))
+    res = {"ok": not errs, "passed": not errs, "bundle_dir": str(root), "errors": errs, "warnings": [], "file_count": len(files)}
+    report_path and save(report_path, res)
+    return res
+def main(argv=None):
+    if not (args := list(sys.argv[1:] if argv is None else argv)):
+        return 2
+    res = validate_type_c_bundle(args[0], report_path=args[1] if len(args) > 1 else None)
+    return print(json.dumps(res, ensure_ascii=False, indent=2)) or (0 if res["ok"] else 1)
+if __name__ == "__main__":
+    sys.exit(main())

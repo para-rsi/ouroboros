@@ -1,199 +1,99 @@
 #!/usr/bin/env python3
-"""Portable, stdlib-only reader shipped with each whole-library installation."""
-import argparse
+"""Portable stdlib reader shipped with each skill library installation."""
+import argparse, hashlib, json, re, shlex, shutil, tempfile
 from datetime import datetime, timezone
-import hashlib
-import json
 from pathlib import Path
-import re
-import shlex
-import shutil
-import tempfile
-
-
-MANIFEST = ".rsi-skills.json"
-RUNTIME = ".rsi-runtime.py"
-NAME = re.compile(r"rsi-[a-z0-9]+(?:-[a-z0-9]+)*\Z")
-REFERENCE = re.compile(r"`(rsi-[a-z0-9]+(?:-[a-z0-9]+)*)`")
-
-
+MANIFEST, RUNTIME, KINDS = ".rsi-skills.json", ".rsi-runtime.py", {"entry", "atomic", "composite"}
+NAME, REF, SHA256 = re.compile(r"rsi-[a-z0-9]+(?:-[a-z0-9]+)*\Z"), re.compile(r"`(rsi-[a-z0-9]+(?:-[a-z0-9]+)*)`"), re.compile(r"[0-9a-f]{64}\Z")
+def req(ok, msg="Invalid"):
+    if not ok:
+        raise ValueError(msg)
+sha256_bytes = lambda b: hashlib.sha256(b).hexdigest()
 def tree_hash(folder):
-    if folder.is_symlink() or not folder.is_dir():
-        raise ValueError(f"Expected a real skill directory: {folder}")
-    files = []
-    for path in sorted(folder.rglob("*")):
-        if path.is_symlink() or not (path.is_dir() or path.is_file()):
-            raise ValueError(f"Unsupported resource: {path}")
-        if path.is_file():
-            files.append([path.relative_to(folder).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()])
-    return hashlib.sha256(json.dumps(files, ensure_ascii=False).encode()).hexdigest()
-
-
-def fingerprint(catalog):
-    """Identity independent of checkout or installed absolute paths."""
-    value = {key: catalog.get(key) for key in ("schema_version", "library", "library_version", "source_commit", "source_dirty", "runtime")}
-    value["skills"] = [{key: skill[key] for key in ("name", "kind", "sha256")}
-                       for skill in sorted(catalog["skills"], key=lambda s: s["name"])]
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-
-
+    req(not folder.is_symlink() and folder.is_dir())
+    ps = sorted(folder.rglob("*"))
+    req(all(not p.is_symlink() and (p.is_dir() or p.is_file()) for p in ps))
+    return sha256_bytes(json.dumps([[p.relative_to(folder).as_posix(), sha256_bytes(p.read_bytes())] for p in ps if p.is_file()], ensure_ascii=False).encode())
+def fingerprint(cat):
+    sk = [{k: s[k] for k in ("name", "kind", "sha256")} for s in sorted(cat["skills"], key=lambda s: s["name"])]
+    return sha256_bytes(json.dumps({**{k: cat.get(k) for k in ("schema_version", "library", "library_version", "source_commit", "source_dirty", "runtime")}, "skills": sk}, sort_keys=True).encode())
+def validate_manifest(root, data, *, require_runtime=True, check_paths=False):
+    req(isinstance(data, dict) and data.get("schema_version") == 1 and data.get("library") == "rsi-skills" and not (root / MANIFEST).is_symlink())
+    if require_runtime or "runtime" in data:
+        rt, h = data.get("runtime"), root / RUNTIME
+        req(isinstance(rt, dict) and rt.get("file") == RUNTIME and not h.is_symlink() and h.is_file() and sha256_bytes(h.read_bytes()) == rt.get("sha256"))
+    entries, seen = data.get("skills"), set()
+    req(isinstance(entries, list) and bool(entries))
+    for e in entries:
+        n, dg = (e.get("name", ""), e.get("sha256", "")) if isinstance(e, dict) else ("", "")
+        req(isinstance(e, dict) and isinstance(n, str) and NAME.fullmatch(n) and n not in seen and e.get("kind") in KINDS and tree_hash(root / n) == dg and (not check_paths or (e.get("path") == str(root / n) and SHA256.fullmatch(dg))))
+        seen.add(n)
+def stage_files(src_map, rt_src, data, target, dest):
+    for n, src in src_map:
+        shutil.copytree(src, dest / n)
+    rt_src is not None and shutil.copyfile(rt_src, dest / RUNTIME)
+    (dest / MANIFEST).write_text(json.dumps({**data, "skills": [{**s, "path": str(target / s["name"])} for s in data["skills"]]}, indent=2, ensure_ascii=False) + "\n", "utf-8")
 class Snapshot:
     def __init__(self, root):
-        root = Path(root).expanduser()
-        if root.is_symlink():
-            raise ValueError("Snapshot root cannot be a symbolic link")
-        self.root = root.resolve()
-        self.catalog = json.loads((self.root / MANIFEST).read_text(encoding="utf-8"))
+        req(not (p := Path(root).expanduser()).is_symlink())
+        self.root = p.resolve()
+        self.catalog = json.loads((self.root / MANIFEST).read_text("utf-8"))
         self.validate()
         self.identity = fingerprint(self.catalog)
-
     def validate(self):
-        data = self.catalog
-        if data.get("schema_version") != 1 or data.get("library") != "rsi-skills":
-            raise ValueError("Unsupported skill catalog")
-        if (self.root / MANIFEST).is_symlink():
-            raise ValueError("Catalog cannot be a symbolic link")
-        runtime = data.get("runtime", {})
-        helper = self.root / RUNTIME
-        if (runtime.get("file") != RUNTIME or helper.is_symlink()
-                or hashlib.sha256(helper.read_bytes()).hexdigest() != runtime.get("sha256")):
-            raise ValueError("Frozen skill runtime changed")
-        if not isinstance(data.get("skills"), list) or not data["skills"]:
-            raise ValueError("Empty skill catalog")
-        names = set()
-        for entry in data["skills"]:
-            name = entry.get("name", "")
-            if not NAME.fullmatch(name) or name in names or entry.get("kind") not in {"entry", "atomic", "composite"}:
-                raise ValueError("Invalid skill catalog entry")
-            if tree_hash(self.root / name) != entry.get("sha256"):
-                raise ValueError(f"Frozen skill changed: {name}")
-            names.add(name)
-
+        return validate_manifest(self.root, self.catalog, require_runtime=True)
     def entries(self):
-        """Discovery metadata only; source paths are rebased to this snapshot."""
         self.validate()
-        return [{**entry, "path": str(self.root / entry["name"] / "SKILL.md")}
-                for entry in self.catalog["skills"]]
-
+        return [{**e, "path": str(self.root / e["name"] / "SKILL.md")} for e in self.catalog["skills"]]
     def read(self, name, *, resource="SKILL.md", events=None, scope=None):
         self.validate()
-        entry = next((s for s in self.catalog["skills"] if s["name"] == name), None)
-        if entry is None:
-            raise ValueError(f"Unknown skill: {name}")
-        relative = Path(resource)
-        if relative.is_absolute() or ".." in relative.parts:
-            raise ValueError("Resource must stay inside its skill directory")
-        path = self.root / name / relative
-        if not path.is_file() or path.is_symlink():
-            raise ValueError(f"Missing regular skill resource: {resource}")
-        body = path.read_text(encoding="utf-8")
+        e, rel = next((s for s in self.catalog["skills"] if s["name"] == name), None), Path(resource)
+        req(e is not None and not rel.is_absolute() and ".." not in rel.parts and (path := self.root / name / rel).is_file() and not path.is_symlink())
         if events is not None:
-            event = {"event": "skill.loaded" if resource == "SKILL.md" else "skill.resource_loaded",
-                     "skill": name, "sha256": entry["sha256"], "resource": relative.as_posix(),
-                     "resource_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                     "source_commit": self.catalog["source_commit"], "source_dirty": self.catalog["source_dirty"],
-                     "snapshot": self.identity, "scope": scope,
-                     "at": datetime.now(timezone.utc).isoformat()}
-            events = Path(events)
-            events.parent.mkdir(parents=True, exist_ok=True)
-            with events.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(event, ensure_ascii=False) + "\n")
-        return body
-
+            (ep := Path(events)).parent.mkdir(parents=True, exist_ok=True)
+            with ep.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"event": "skill.loaded" if resource == "SKILL.md" else "skill.resource_loaded", "skill": name, "sha256": e["sha256"], "resource": rel.as_posix(), "resource_sha256": sha256_bytes(path.read_bytes()), "snapshot": self.identity, "source_commit": self.catalog["source_commit"], "scope": scope, "source_dirty": self.catalog["source_dirty"], "at": datetime.now(timezone.utc).isoformat()}, ensure_ascii=False) + "\n")
+        return path.read_text("utf-8")
     def resolve(self, names):
         self.validate()
-        entries = {s["name"]: s for s in self.catalog["skills"]}
-        selected = []
-        for name in names:
-            if name not in entries:
-                raise ValueError(f"Unknown skill: {name}")
-            if name not in selected:
-                selected.append(name)
-            if entries[name]["kind"] == "composite":
-                text = (self.root / name / "SKILL.md").read_text(encoding="utf-8")
-                for ref in sorted(set(REFERENCE.findall(text)) - {name}):
-                    if ref not in entries or entries[ref]["kind"] != "atomic":
-                        raise ValueError(f"Invalid composite reference: {ref}")
-                    if ref not in selected:
-                        selected.append(ref)
-        return selected
-
+        by_n, sel = {s["name"]: s for s in self.catalog["skills"]}, []
+        for n in names:
+            req(n in by_n)
+            refs = sorted(set(REF.findall((self.root / n / "SKILL.md").read_text("utf-8"))) - {n}) if by_n[n]["kind"] == "composite" else []
+            req(all(r in by_n and by_n[r]["kind"] == "atomic" for r in refs))
+            sel.extend(x for x in [n, *refs] if x not in sel)
+        return sel
     def render(self, names, *, events=None, scope=None):
-        selected = self.resolve(names)
-        if not selected:
-            return ""
-        parts = ["RSI methods for this step. Apply relevant guidance within the task's tools, data, "
-                 "budget and output contract. The harness retains execution and scoring authority."]
-        for name in selected:
-            parts.append(f"Skill {name}; resource directory: {self.root / name}\n"
-                         + self.read(name, events=events, scope=scope))
-        return "\n\n".join(parts) + "\n\n"
-
+        sel = self.resolve(names)
+        return "\n\n".join(["RSI methods for this step.", *[f"Skill {n}; resource directory: {self.root / n}\n{self.read(n, events=events, scope=scope)}" for n in sel]]) + "\n\n" if sel else ""
     def discover(self, *, events, scope, relative_to=None):
-        """Expose all metadata and a read command, without selecting any bodies."""
-        entries = [{key: entry[key] for key in ("name", "description", "path")}
-                   for entry in self.entries()]
-        root, event_path = self.root, Path(events).resolve()
+        rows, root, ev = [{k: e[k] for k in ("name", "description", "path")} for e in self.entries()], self.root, Path(events).resolve()
         if relative_to is not None:
             base = Path(relative_to).resolve()
-            root, event_path = root.relative_to(base), event_path.relative_to(base)
-            for entry in entries:
-                entry["path"] = str(Path(entry["path"]).relative_to(base))
-        command = shlex.join(["python3", str(root / RUNTIME), "read", "SKILL_NAME",
-                              "--events", str(event_path), "--scope", scope])
-        return (f"RSI skill catalog for the current {scope} task. Select zero or more skills "
-                "according to the current problem; read selected bodies before applying them. "
-                "All listed skills are available. The task defines tools, data, budget, "
-                "output contracts and feedback access; a skill cannot expand them or impose a research route.\n"
-                + json.dumps(entries, ensure_ascii=False) + "\n"
-                + f"Read a selected skill: {command}\n"
-                "Replace SKILL_NAME with its name. Read references with --resource references/FILE.md "
-                "using the same events and scope. Read supporting resources only as needed. "
-                "A catalog listing is not a body load or evidence of use.\n\n")
-
+            root, ev, rows = root.relative_to(base), ev.relative_to(base), [{**e, "path": str(Path(e["path"]).relative_to(base))} for e in rows]
+        return f"RSI skill catalog ({scope}).\n{json.dumps(rows, ensure_ascii=False)}\nRead a selected skill: {shlex.join(['python3', str(root / RUNTIME), 'read', 'SKILL_NAME', '--events', str(ev), '--scope', scope])}\n\n"
     def stage(self, workspace):
-        """Keep referenced resources inside a step's visible workspace."""
         self.validate()
-        workspace = Path(workspace).resolve()
-        target = workspace / ".rsi-skills"
-        if target.is_symlink():
-            raise ValueError("Staged skills cannot be a symbolic link")
-        if target.exists():
-            result = Snapshot(target)
-            if result.identity != self.identity:
-                raise ValueError("Step already contains a different skill snapshot")
-            return result
-        workspace.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".rsi-skill-stage-", dir=workspace) as temporary:
-            fresh = Path(temporary) / "skills"
-            fresh.mkdir()
-            for entry in self.catalog["skills"]:
-                shutil.copytree(self.root / entry["name"], fresh / entry["name"])
-            shutil.copyfile(self.root / RUNTIME, fresh / RUNTIME)
-            data = {**self.catalog, "skills": [{**s, "path": str(target / s["name"])} for s in self.catalog["skills"]]}
-            (fresh / MANIFEST).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        ws, tgt = (w := Path(workspace).resolve()), w / ".rsi-skills"
+        req(not tgt.is_symlink())
+        if tgt.exists():
+            req((res := Snapshot(tgt)).identity == self.identity)
+            return res
+        ws.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".rsi-skill-stage-", dir=ws) as tmp:
+            (fresh := Path(tmp) / "skills").mkdir()
+            stage_files([(e["name"], self.root / e["name"]) for e in self.catalog["skills"]], self.root / RUNTIME, self.catalog, tgt, fresh)
             Snapshot(fresh)
-            fresh.rename(target)
-        return Snapshot(target)
-
-
+            fresh.rename(tgt)
+        return Snapshot(tgt)
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent)
-    commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("list")
-    read = commands.add_parser("read")
-    read.add_argument("name")
-    read.add_argument("--resource", default="SKILL.md")
-    read.add_argument("--events", type=Path)
-    read.add_argument("--scope")
-    args = parser.parse_args()
-    snapshot = Snapshot(args.root)
-    if args.command == "list":
-        print(json.dumps(snapshot.entries(), indent=2, ensure_ascii=False))
-    else:
-        print(snapshot.read(args.name, resource=args.resource, events=args.events, scope=args.scope))
-
-
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--root", type=Path, default=Path(__file__).resolve().parent)
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("list")
+    r = sub.add_parser("read")
+    [r.add_argument(a, **kw) for a, kw in (("name", {}), ("--resource", {"default": "SKILL.md"}), ("--events", {"type": Path}), ("--scope", {}))]
+    a, s = (ns := p.parse_args()), Snapshot(ns.root)
+    print(json.dumps(s.entries(), indent=2, ensure_ascii=False) if a.command == "list" else s.read(a.name, resource=a.resource, events=a.events, scope=a.scope))
 if __name__ == "__main__":
     main()

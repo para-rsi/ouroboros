@@ -23,6 +23,7 @@ import {
   getMleBench,
   getOverview,
   getPhanthyQuota,
+  getPiUltraStatus,
   getRunAiSummary,
   getRunDetail,
   getRunLogs,
@@ -51,6 +52,7 @@ import {
 } from "./focus.js?v=20261213-336-337";
 import {
   classifyPhanthyQuota,
+  classifyPiUltraStatus,
   computeOverviewRunningCount,
   escapeHtml,
   getCompRunningCount,
@@ -116,6 +118,10 @@ const phanthyQuotaPillEl = document.getElementById("phanthy-quota-pill");
 const phanthyQuotaLblEl = document.getElementById("phanthy-quota-lbl");
 const phanthyQuotaValEl = document.getElementById("phanthy-quota-val");
 const phanthyQuotaDetailEl = document.getElementById("phanthy-quota-detail");
+const piUltraPillEl = document.getElementById("pi-ultra-pill");
+const piUltraLblEl = document.getElementById("pi-ultra-lbl");
+const piUltraValEl = document.getElementById("pi-ultra-val");
+const piUltraDetailEl = document.getElementById("pi-ultra-detail");
 
 function fmtCreditsShort(n) {
   if (typeof n !== "number" || !Number.isFinite(n)) return "—";
@@ -212,6 +218,64 @@ async function refreshPhanthyQuota(force = false) {
     renderPhanthyQuotaPill(snap);
   } catch {
     renderPhanthyQuotaPill({ available: false, error: "fetch_failed" });
+  }
+}
+
+export function renderPiUltraPill(snap) {
+  if (!piUltraPillEl || !piUltraValEl) return;
+  piUltraPillEl.classList.remove("is-warn", "is-crit", "is-offline");
+  const info = classifyPiUltraStatus(snap);
+  if (info.level === "warn") piUltraPillEl.classList.add("is-warn");
+  else if (info.level === "crit") piUltraPillEl.classList.add("is-crit");
+  else if (info.level === "offline") piUltraPillEl.classList.add("is-offline");
+  if (piUltraLblEl) piUltraLblEl.textContent = "Pi Ultra";
+  piUltraValEl.textContent = info.shortText;
+  if (piUltraDetailEl) piUltraDetailEl.textContent = info.detailText;
+  piUltraPillEl.title = info.tooltip;
+}
+
+export function syncPiUltraSnapshot(snap, { rerenderLauncher = true } = {}) {
+  uiState.piUltraStatus = snap && typeof snap === "object" ? snap : null;
+  if (uiState.launcher) {
+    uiState.launcher.piUltraStatus = uiState.piUltraStatus;
+  }
+  renderPiUltraPill(uiState.piUltraStatus);
+  if (rerenderLauncher && parseRoute().view === "launcher" && uiState.launcher && uiState.launcher.catalog) {
+    const st = uiState.launcher;
+    const modalOpen = Boolean(st.drawerOpen || st.noteModal || st.stopModal || st.mainAckModal || st.contextResetModal);
+    if (!modalOpen) {
+      renderLauncherFromCache();
+    } else if (uiState.piUltraStatus && typeof appEl?.querySelector === "function") {
+      const pill = appEl.querySelector('.ln-svc-pill[data-svc="pi-ultra"]');
+      if (pill) {
+        const piInfo = classifyPiUltraStatus(uiState.piUltraStatus);
+        pill.className = `ln-svc-pill ${piInfo.level === "ok" ? "is-ok" : piInfo.level === "crit" ? "is-crit" : "is-warn"}`;
+        pill.title = piInfo.tooltip;
+        const strong = pill.querySelector("strong");
+        if (strong) strong.textContent = piInfo.shortText;
+      }
+    }
+  }
+}
+
+function mergeCatalogPiUltraSnapshot(cat) {
+  const catSnap = cat && cat.services && typeof cat.services.pi_ultra === "object" ? cat.services.pi_ultra : null;
+  if (!catSnap) return;
+  const cur = uiState.piUltraStatus;
+  const curTs = cur && typeof cur.fetched_at === "number" ? cur.fetched_at : -1;
+  const catTs = typeof catSnap.fetched_at === "number" ? catSnap.fetched_at : 0;
+  if (!cur || catTs >= curTs) {
+    syncPiUltraSnapshot(catSnap, { rerenderLauncher: false });
+  }
+}
+
+async function refreshPiUltraStatus(force = false) {
+  if (!piUltraPillEl) return;
+  try {
+    const snap = await getPiUltraStatus(force);
+    syncPiUltraSnapshot(snap, { rerenderLauncher: true });
+  } catch {
+    renderPiUltraPill(null);
   }
 }
 const LINE_IDS = new Set(["all", "kaggle", "darvin", "research"]);
@@ -1949,6 +2013,9 @@ function openLauncherAction(prefill) {
 
 function renderLauncherFromCache() {
   const st = uiState.launcher;
+  if (uiState.piUltraStatus) {
+    st.piUltraStatus = uiState.piUltraStatus;
+  }
   const nowEpoch = Math.floor(Date.now() / 1000);
   renderLauncher(
     appEl,
@@ -2011,6 +2078,7 @@ function renderLauncherFromCache() {
           ]);
           if (reqSeq !== launcherCatalogSeq || parseRoute().view !== "launcher") return;
           st.catalog = cat;
+          mergeCatalogPiUltraSnapshot(cat);
           if (cat && cat.views) syncServerViewsToState(st, cat.views);
           if (cat && Array.isArray(cat.templates)) st.templates = cat.templates;
           if (jobs) st.jobsData = jobs;
@@ -2861,6 +2929,7 @@ async function refreshNow(userInitiated = false) {
   }
   updateNav(route);
   refreshPhanthyQuota(false);
+  refreshPiUltraStatus(Boolean(userInitiated));
 
   try {
     if (route.view === "experiments") {
@@ -2976,6 +3045,7 @@ async function refreshNow(userInitiated = false) {
       if (mySeq !== routeFetchSeq || parseRoute().view !== "launcher") return;
       if (catSeq === launcherCatalogSeq) {
         st.catalog = cat;
+        mergeCatalogPiUltraSnapshot(cat);
         if (cat && cat.views) syncServerViewsToState(st, cat.views);
         if (cat && Array.isArray(cat.templates)) st.templates = cat.templates;
       }
@@ -3018,6 +3088,15 @@ async function refreshNow(userInitiated = false) {
 }
 
 btnRefresh.addEventListener("click", () => refreshNow(true));
+if (piUltraPillEl) {
+  piUltraPillEl.addEventListener("click", () => refreshPiUltraStatus(true));
+  piUltraPillEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      refreshPiUltraStatus(true);
+    }
+  });
+}
 
 btnPause?.addEventListener("click", () => {
   uiState.paused = !uiState.paused;

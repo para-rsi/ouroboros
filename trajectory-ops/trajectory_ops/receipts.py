@@ -1,825 +1,241 @@
-"""Module 2a: Three-repo authoritative receipt adapters (P0-4 / P1-6, hardened post-Codex review).
-
-Fixes implemented:
-- Must-Fix #8 (Kaggle & Darvin anti-forgery):
-  * Recomputes real disk single-file & directory bundle SHA256 using frozen `T/_contracts.py:40-108`
-    algorithm (`recompute_host_artifact_hash`), with strict confinement inside `host_dir` (zero symlinks).
-  * Kaggle: NEVER skips malformed/incomplete submission records; verifies SEAL seats AND winner SHA AND
-    every submission against real disk bytes; any failure forces `authoritative_ok = False`.
-  * Darvin: removed caller-supplied `online_receipt` dict backdoor; requires a real regular file on disk
-    (`online_receipt_path`) whose artifact SHA matches real disk-recomputed `RESULT.seal` bytes AND whose
-    subnet_id/competition matches `JUDGE.json["darvin"]`.
-- Must-Fix #9 (Research authorization gate):
-  * Grants `allow_l2`, `allow_seat_pair`, `allow_primary_rsi_analysis` ONLY when ALL 4 hold:
-    (1) host/root SEAL & RESULT exist and are byte-equal;
-    (2) submission_path is confined within legal run/host roots and real disk SHA == submission_sha256;
-    (3) grader_verified is True AND valid_submission is True (valid_submission=False ALWAYS denied!);
-    (4) submission_sha256 matches real disk-recomputed SEAL artifact SHA.
-"""
-
+"""Three-repo authoritative receipt adapters (Kaggle, Darvin, Research) with disk SHA recomputation."""
 from __future__ import annotations
-
-import hashlib
-import json
-import math
-import os
+import hashlib, json, os, stat
 from pathlib import Path
-import stat
 from typing import Any
+from . import common as _c
 
-from .common import (
-    DEFAULT_STATE_ROOT,
-    assert_confined_to,
-    canonical_json_bytes,
-    extract_darvin_judge_config,
-    infer_lane,
-    read_json_object,
-    sha256_file,
-    validate_single_segment,
-)
+MAX_ARTIFACT_BYTES, MAX_ARTIFACT_FILES = 8 * 1024**3, 16_384
 
-MAX_ARTIFACT_BYTES = 8 * 1024**3
-MAX_ARTIFACT_FILES = 16_384
+def _cmp_rh(run_path: Path, host_dir: Path, fn: str) -> dict[str, Any]:
+    rb, hb = ((run_path / fn).read_bytes() if _c.is_regular_file(run_path / fn) else None), ((host_dir / fn).read_bytes() if _c.is_regular_file(host_dir / fn) else None)
+    return {"byte_equal": rb is not None and hb is not None and rb == hb, "doc": json.loads((hb or rb).decode("utf-8")) if (hb or rb) is not None else None}
 
+def _safe_rel(val: Any) -> str | None:
+    return val if isinstance(val, str) and val and not Path(val).is_absolute() and ".." not in Path(val).parts else None
 
-def _read_bytes_if_regular(path: Path) -> bytes | None:
-    if not path.is_file() or path.is_symlink():
-        return None
-    return path.read_bytes()
-
-
-def _compare_root_host_file(run_path: Path, host_dir: Path, filename: str) -> dict[str, Any]:
-    root_p = run_path / filename
-    host_p = host_dir / filename
-    root_b = _read_bytes_if_regular(root_p)
-    host_b = _read_bytes_if_regular(host_p)
-    return {
-        "filename": filename,
-        "root_exists": root_b is not None,
-        "host_exists": host_b is not None,
-        "byte_equal": root_b is not None and host_b is not None and root_b == host_b,
-        "root_doc": json.loads(root_b.decode("utf-8")) if root_b is not None else None,
-        "host_doc": json.loads(host_b.decode("utf-8")) if host_b is not None else None,
-    }
-
-
-def _artifact_items_confined(path: Path) -> list[Path]:
-    """Read-only replica of frozen `T/_contracts.py:40-64` rejecting symlinks & non-regular files."""
-    path = Path(path)
-    if path.is_symlink():
+def recompute_host_artifact_hash(path: Path) -> str:
+    if (p := Path(path)).is_symlink():
         raise ValueError("symbolic link is outside the artifact contract")
-    items: list[Path] = []
-    size = 0
-    pending = [path]
+    items, size, pending = [], 0, [p]
     while pending:
-        item = pending.pop()
-        info = item.lstat()
-        directory = stat.S_ISDIR(info.st_mode)
-        if not directory and not stat.S_ISREG(info.st_mode):
+        info = (item := pending.pop()).lstat()
+        is_dir = stat.S_ISDIR(info.st_mode)
+        if not is_dir and not stat.S_ISREG(info.st_mode):
             raise ValueError("artifact must contain only regular files and directories")
-        size += 0 if directory else info.st_size
+        size += 0 if is_dir else info.st_size
         items.append(item)
         if size > MAX_ARTIFACT_BYTES:
             raise ValueError("artifact exceeds total byte limit")
-        if directory:
+        if is_dir:
             with os.scandir(item) as entries:
-                for child in entries:
-                    pending.append(Path(child.path))
+                for ch in entries:
+                    pending.append(Path(ch.path))
                     if len(items) + len(pending) > MAX_ARTIFACT_FILES:
                         raise ValueError("artifact exceeds file count limit")
-    return sorted(items)
-
-
-def recompute_host_artifact_hash(path: Path) -> str:
-    """Exact read-only replica of frozen `T/_contracts.py:81-96` single-file/directory bundle SHA256."""
-    path = Path(path)
-    items = _artifact_items_confined(path)
-    if not any(item.is_file() for item in items):
+    items.sort()
+    if not any(i.is_file() for i in items):
         raise ValueError("empty artifact")
-    kind = "directory" if path.is_dir() else "file"
-    inventory = [
-        (
-            item.relative_to(path).as_posix(),
-            "directory" if item.is_dir() else "file",
-            item.stat().st_mode & 0o777,
-            sha256_file(item) if item.is_file() else None,
-        )
-        for item in items
-    ]
-    return hashlib.sha256(
-        kind.encode("utf-8") + b"\0" + json.dumps(inventory, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    inv = [(i.relative_to(p).as_posix(), "directory" if i.is_dir() else "file", i.stat().st_mode & 0o777, _c.sha256_file(i) if i.is_file() else None) for i in items]
+    return hashlib.sha256(("directory" if p.is_dir() else "file").encode() + b"\0" + json.dumps(inv, separators=(",", ":")).encode()).hexdigest()
 
-
-def verify_promoted_identity_on_disk(
-    host_dir: Path,
-    candidate_id: str,
-    identity: dict[str, Any],
-) -> dict[str, Any]:
-    """Recompute real disk artifact_hash + entry_sha256 inside confined `host_dir/promoted/<candidate_id>`."""
+def verify_promoted_identity_on_disk(host_dir: Path, candidate_id: str, identity: dict[str, Any]) -> dict[str, Any]:
     try:
-        validate_single_segment(candidate_id, "candidate_id")
+        _c.validate_single_segment(candidate_id, "candidate_id")
     except ValueError as exc:
         return {"verified": False, "error": str(exc)}
-
-    kind = identity.get("kind")
-    entry = identity.get("entry")
-    expected_bundle_sha = identity.get("sha256")
-    expected_entry_sha = identity.get("entry_sha256")
-    if (
-        kind not in ("file", "directory")
-        or not isinstance(entry, str)
-        or not entry
-        or Path(entry).is_absolute()
-        or ".." in Path(entry).parts
-        or not isinstance(expected_bundle_sha, str)
-        or not isinstance(expected_entry_sha, str)
-    ):
+    kind, entry, exp_b, exp_e = identity.get("kind"), _safe_rel(identity.get("entry")), identity.get("sha256"), identity.get("entry_sha256")
+    if kind not in ("file", "directory") or not entry or not isinstance(exp_b, str) or not isinstance(exp_e, str):
         return {"verified": False, "error": "malformed_identity_object"}
-
-    base_promoted = host_dir / "promoted" / candidate_id
-    stored = base_promoted / entry if kind == "file" else base_promoted
+    base = host_dir / "promoted" / candidate_id
+    stored = base / entry if kind == "file" else base
     try:
-        assert_confined_to(stored, host_dir, allow_missing_leaf=False)
-        entry_file = (stored / entry) if kind == "directory" else stored
-        assert_confined_to(entry_file, host_dir, allow_missing_leaf=False)
-        if not entry_file.is_file() or entry_file.is_symlink():
-            return {"verified": False, "error": "entry_not_regular_file"}
-        actual_kind = "directory" if stored.is_dir() else "file"
-        if actual_kind != kind:
-            return {"verified": False, "error": f"kind_mismatch:{actual_kind}!={kind}"}
-        actual_bundle_sha = recompute_host_artifact_hash(stored)
-        actual_entry_sha = sha256_file(entry_file)
+        _c.assert_confined_to(stored, host_dir, allow_missing_leaf=False)
+        _c.assert_confined_to(ef := (stored / entry) if kind == "directory" else stored, host_dir, allow_missing_leaf=False)
+        if not _c.is_regular_file(ef) or ("directory" if stored.is_dir() else "file") != kind:
+            return {"verified": False, "error": "entry_not_regular_file" if not _c.is_regular_file(ef) else "kind_mismatch"}
+        ab, ae = recompute_host_artifact_hash(stored), _c.sha256_file(ef)
     except Exception as exc:
         return {"verified": False, "error": str(exc)}
-
-    ok = actual_bundle_sha == expected_bundle_sha and actual_entry_sha == expected_entry_sha
-    return {
-        "verified": ok,
-        "kind": kind,
-        "actual_bundle_sha256": actual_bundle_sha,
-        "expected_bundle_sha256": expected_bundle_sha,
-        "actual_entry_sha256": actual_entry_sha,
-        "expected_entry_sha256": expected_entry_sha,
-        "error": None if ok else "disk_bytes_hash_mismatch",
-    }
-
+    ok = ab == exp_b and ae == exp_e
+    return {"verified": ok, "kind": kind, "actual_bundle_sha256": ab, "expected_bundle_sha256": exp_b, "actual_entry_sha256": ae, "expected_entry_sha256": exp_e, "error": None if ok else "disk_bytes_hash_mismatch"}
 
 def _verify_promoted_artifact_sha(host_dir: Path, candidate_id: str, expected_sha: str) -> dict[str, Any]:
-    """Verify `expected_sha` strictly by recomputing real bytes on disk inside confined `host_dir`."""
     try:
-        validate_single_segment(candidate_id, "candidate_id")
+        _c.validate_single_segment(candidate_id, "candidate_id")
     except ValueError as exc:
         return {"verified": False, "error": str(exc), "checked_paths": []}
     if not isinstance(expected_sha, str) or not expected_sha:
         return {"verified": False, "error": "missing_expected_sha", "checked_paths": []}
-
-    eval_path = host_dir / "eval" / f"{candidate_id}.json"
-    checked_paths: list[str] = []
-    if eval_path.is_file() and not eval_path.is_symlink():
+    checked = []
+    if _c.is_regular_file(ep := host_dir / "eval" / f"{candidate_id}.json"):
         try:
-            row = read_json_object(eval_path)
+            row = _c.read_json_object(ep)
             ident = row.get("identity") or {}
-            # 1) Check evidence test_pred.csv real disk bytes
-            test_pred = row.get("test_pred")
-            if isinstance(test_pred, str) and test_pred and not Path(test_pred).is_absolute() and ".." not in Path(test_pred).parts:
-                tp_file = host_dir / test_pred
-                if tp_file.is_file() and not tp_file.is_symlink():
-                    assert_confined_to(tp_file, host_dir, allow_missing_leaf=False)
-                    checked_paths.append(str(tp_file))
-                    if sha256_file(tp_file) == expected_sha:
-                        return {"verified": True, "matched_path": str(tp_file), "match_kind": "evidence_test_pred"}
-
-            # 2) Check promoted entry file real disk bytes
-            entry = ident.get("entry")
-            kind = ident.get("kind")
-            if isinstance(entry, str) and entry and not Path(entry).is_absolute() and ".." not in Path(entry).parts:
-                cand_file = host_dir / "promoted" / candidate_id / entry
-                if cand_file.is_file() and not cand_file.is_symlink():
-                    assert_confined_to(cand_file, host_dir, allow_missing_leaf=False)
-                    checked_paths.append(str(cand_file))
-                    if sha256_file(cand_file) == expected_sha:
-                        return {"verified": True, "matched_path": str(cand_file), "match_kind": "promoted_entry_bytes"}
-
-            # 3) Recompute real disk bundle hash (NEVER trust identity["sha256"] without recomputing!)
-            if kind in ("file", "directory"):
-                stored = (
-                    host_dir / "promoted" / candidate_id / entry
-                    if kind == "file" and isinstance(entry, str) and entry
-                    else host_dir / "promoted" / candidate_id
-                )
-                if stored.exists() and not stored.is_symlink():
-                    assert_confined_to(stored, host_dir, allow_missing_leaf=False)
-                    checked_paths.append(str(stored))
-                    actual_bundle_sha = recompute_host_artifact_hash(stored)
-                    if actual_bundle_sha == expected_sha:
-                        return {
-                            "verified": True,
-                            "matched_path": str(stored),
-                            "match_kind": "recomputed_bundle_hash",
-                        }
+            entry, kind = _safe_rel(ident.get("entry")), ident.get("kind")
+            for mk, p, fn in [("evidence_test_pred", host_dir / tp, _c.sha256_file) for tp in (_safe_rel(row.get("test_pred")),) if tp] + ([("promoted_entry_bytes", host_dir / "promoted" / candidate_id / entry, _c.sha256_file)] if entry else []) + ([("recomputed_bundle_hash", (host_dir / "promoted" / candidate_id / entry) if (kind == "file" and entry) else (host_dir / "promoted" / candidate_id), recompute_host_artifact_hash)] if kind in ("file", "directory") else []):
+                if (_c.is_regular_file(p) if fn is _c.sha256_file else (p.exists() and not p.is_symlink())):
+                    _c.assert_confined_to(p, host_dir, allow_missing_leaf=False)
+                    checked.append(str(p))
+                    if fn(p) == expected_sha:
+                        return {"verified": True, "matched_path": str(p), "match_kind": mk}
         except Exception as exc:
-            return {"verified": False, "error": str(exc), "checked_paths": checked_paths}
+            return {"verified": False, "error": str(exc), "checked_paths": checked}
+    return {"verified": False, "error": "no_recomputed_disk_match", "checked_paths": checked}
 
-    return {"verified": False, "error": "no_recomputed_disk_match", "checked_paths": checked_paths}
-
-
-def inspect_kaggle_receipts(
-    run_id: str,
-    *,
-    state_root: Path = DEFAULT_STATE_ROOT,
-) -> dict[str, Any]:
-    """Validate Kaggle authoritative receipts: byte-equal SEAL/CLOSEOUT/DELIVERY, real disk seat/submission/winner SHA."""
-    validate_single_segment(run_id, "run_id")
-    state_dir = Path(state_root) / run_id
-    run_doc = read_json_object(state_dir / "RUN.json")
-    run_path = Path(run_doc["run_path"])
-    host_dir = state_dir / "host"
-
-    seal_cmp = _compare_root_host_file(run_path, host_dir, "SEAL.json")
-    closeout_cmp = _compare_root_host_file(run_path, host_dir, "FINAL_CLOSEOUT.json")
-    delivery_cmp = _compare_root_host_file(run_path, host_dir, "DELIVERY.json")
-
-    seal_doc = seal_cmp["host_doc"] or seal_cmp["root_doc"]
-    closeout_doc = closeout_cmp["host_doc"] or closeout_cmp["root_doc"]
-    delivery_doc = delivery_cmp["host_doc"] or delivery_cmp["root_doc"]
-
-    nested_seal_ok = bool(delivery_doc and seal_doc and delivery_doc.get("seal") == seal_doc)
-    nested_closeout_ok = bool(delivery_doc and closeout_doc and delivery_doc.get("closeout") == closeout_doc)
-
-    # Recompute real disk bundle & entry hashes for every SEAL seat
-    seats_checked: list[dict[str, Any]] = []
-    if isinstance(seal_doc, dict) and isinstance(seal_doc.get("seats"), dict):
-        for ref_cid, seat_ident in seal_doc["seats"].items():
-            if not isinstance(seat_ident, dict):
-                seats_checked.append({"candidate_id": ref_cid, "verified": False, "error": "malformed_seat_identity"})
-                continue
-            ver = verify_promoted_identity_on_disk(host_dir, str(ref_cid), seat_ident)
-            seats_checked.append({"candidate_id": str(ref_cid), **ver})
-
-    # Verify EVERY submission record in FINAL_CLOSEOUT (NEVER silently skip malformed entries!)
-    submissions_checked: list[dict[str, Any]] = []
-    if isinstance(closeout_doc, dict) and "submissions" in closeout_doc:
-        subs_raw = closeout_doc.get("submissions")
-        if not isinstance(subs_raw, list):
-            submissions_checked.append({"artifact_verified": False, "error": "submissions_not_a_list"})
+def inspect_kaggle_receipts(run_id: str, *, state_root: Path = _c.DEFAULT_STATE_ROOT) -> dict[str, Any]:
+    sdir = Path(state_root) / _c.validate_single_segment(run_id, "run_id")
+    run_path, host_dir = Path(_c.read_json_object(sdir / "RUN.json")["run_path"]), sdir / "host"
+    sc, cc, dc = (_cmp_rh(run_path, host_dir, fn) for fn in ("SEAL.json", "FINAL_CLOSEOUT.json", "DELIVERY.json"))
+    sdoc, cdoc, ddoc = sc["doc"], cc["doc"], dc["doc"]
+    n_seal, n_close = bool(ddoc and sdoc and ddoc.get("seal") == sdoc), bool(ddoc and cdoc and ddoc.get("closeout") == cdoc)
+    seats_checked = [{"candidate_id": str(ref), **(verify_promoted_identity_on_disk(host_dir, str(ref), ident) if isinstance(ident, dict) else {"verified": False, "error": "malformed_seat_identity"})} for ref, ident in ((sdoc.get("seats") or {}).items() if isinstance(sdoc, dict) and isinstance(sdoc.get("seats"), dict) else ())]
+    subs_checked: list[dict[str, Any]] = []
+    if isinstance(cdoc, dict) and "submissions" in cdoc:
+        if not isinstance(subs_raw := cdoc.get("submissions"), list):
+            subs_checked.append({"artifact_verified": False, "error": "submissions_not_a_list"})
         else:
             for idx, sub in enumerate(subs_raw):
-                if not isinstance(sub, dict):
-                    submissions_checked.append(
-                        {"index": idx, "artifact_verified": False, "error": "submission_entry_not_dict"}
-                    )
-                    continue
-                cid = sub.get("candidate_id")
-                asha = sub.get("artifact_sha")
-                sub_id = sub.get("id")
-                if not isinstance(cid, str) or not cid or not isinstance(asha, str) or not asha or not isinstance(sub_id, str) or not sub_id:
-                    submissions_checked.append(
-                        {
-                            "index": idx,
-                            "submission_id": sub_id,
-                            "candidate_id": cid,
-                            "artifact_sha": asha,
-                            "artifact_verified": False,
-                            "error": "missing_required_submission_fields",
-                        }
-                    )
-                    continue
-                ver = _verify_promoted_artifact_sha(host_dir, cid, asha)
-                submissions_checked.append(
-                    {
-                        "index": idx,
-                        "submission_id": sub_id,
-                        "candidate_id": cid,
-                        "action": sub.get("action"),
-                        "phase": sub.get("phase"),
-                        "public_score": sub.get("public_score"),
-                        "artifact_sha": asha,
-                        "artifact_verified": ver["verified"],
-                        "match_kind": ver.get("match_kind"),
-                        "error": ver.get("error"),
-                    }
-                )
-
-    # Verify winner_public_lb artifact SHA (explicit failure MUST set authoritative_ok = False!)
-    winner_id = closeout_doc.get("winner_id") if isinstance(closeout_doc, dict) else None
-    winner_lb = (
-        (closeout_doc.get("winner_public_lb") or {}).get("public_lb_verified")
-        if isinstance(closeout_doc, dict)
-        else None
-    )
-    winner_sha_verified: bool | None = None
-    if isinstance(winner_lb, dict):
-        w_sha = winner_lb.get("artifact_sha")
-        if isinstance(winner_id, str) and winner_id and isinstance(w_sha, str) and w_sha:
-            winner_sha_verified = _verify_promoted_artifact_sha(host_dir, winner_id, w_sha)["verified"]
-        else:
-            winner_sha_verified = False
-    elif isinstance(winner_id, str) and winner_id and isinstance(seal_doc, dict):
-        # Even without public LB, winner_id must exist as a verified SEAL seat when not T0 fallback
-        if not seal_doc.get("is_t0_fallback"):
-            seat_map = {s["candidate_id"]: s["verified"] for s in seats_checked}
-            winner_sha_verified = bool(seat_map.get(winner_id, False))
-
-    # Trajectory receipt is strictly diagnostic_only
-    traj_receipt_path = run_path / "trajectory/FINAL_SELECTION_RECEIPT.json"
-    traj_info: dict[str, Any] = {
-        "exists": traj_receipt_path.is_file(),
-        "authority": "diagnostic_only",
-        "divergences": [],
-    }
-    if traj_receipt_path.is_file() and not traj_receipt_path.is_symlink() and isinstance(seal_doc, dict):
+                if not isinstance(sub, dict) or not all(isinstance(sub.get(k), str) and sub.get(k) for k in ("candidate_id", "artifact_sha", "id")):
+                    subs_checked.append({"index": idx, **({"submission_id": sub.get("id"), "candidate_id": sub.get("candidate_id"), "artifact_sha": sub.get("artifact_sha")} if isinstance(sub, dict) else {}), "artifact_verified": False, "error": "submission_entry_not_dict" if not isinstance(sub, dict) else "missing_required_submission_fields"})
+                else:
+                    ver = _verify_promoted_artifact_sha(host_dir, sub["candidate_id"], sub["artifact_sha"])
+                    subs_checked.append({"index": idx, "submission_id": sub["id"], "candidate_id": sub["candidate_id"], "action": sub.get("action"), "phase": sub.get("phase"), "public_score": sub.get("public_score"), "artifact_sha": sub["artifact_sha"], "artifact_verified": ver["verified"], "match_kind": ver.get("match_kind"), "error": ver.get("error")})
+    wid, wlb = (cdoc.get("winner_id") if isinstance(cdoc, dict) else None), ((cdoc.get("winner_public_lb") or {}).get("public_lb_verified") if isinstance(cdoc, dict) else None)
+    w_ver: bool | None = (_verify_promoted_artifact_sha(host_dir, wid, wlb["artifact_sha"])["verified"] if (isinstance(wid, str) and wid and isinstance(wlb.get("artifact_sha"), str) and wlb["artifact_sha"]) else False) if isinstance(wlb, dict) else (bool({s["candidate_id"]: s["verified"] for s in seats_checked}.get(wid, False)) if isinstance(wid, str) and wid and isinstance(sdoc, dict) and not sdoc.get("is_t0_fallback") else None)
+    tr_p = run_path / "trajectory/FINAL_SELECTION_RECEIPT.json"
+    tr_info: dict[str, Any] = {"exists": tr_p.is_file(), "authority": "diagnostic_only", "divergences": []}
+    if _c.is_regular_file(tr_p) and isinstance(sdoc, dict):
         try:
-            traj_doc = read_json_object(traj_receipt_path)
-            for field in ("refs", "seats", "dev_score", "artifact_sha256s", "reason"):
-                if traj_doc.get(field) != seal_doc.get(field):
-                    traj_info["divergences"].append(
-                        {
-                            "field": field,
-                            "trajectory_value": traj_doc.get(field),
-                            "authoritative_seal_value": seal_doc.get(field),
-                        }
-                    )
+            td = _c.read_json_object(tr_p)
+            tr_info["divergences"] = [{"field": f, "trajectory_value": td.get(f), "authoritative_seal_value": sdoc.get(f)} for f in ("refs", "seats", "dev_score", "artifact_sha256s", "reason") if td.get(f) != sdoc.get(f)]
         except Exception as exc:
-            traj_info["parse_error"] = str(exc)
+            tr_info["parse_error"] = str(exc)
+    auth = bool(sc["byte_equal"] and cc["byte_equal"] and dc["byte_equal"] and n_seal and n_close and all(s["verified"] for s in seats_checked) and all(s["artifact_verified"] for s in subs_checked) and w_ver is not False)
+    return {"repo_kind": "kaggle", "run_id": run_id, "authoritative_ok": auth, "root_host_byte_equal": {"SEAL.json": sc["byte_equal"], "FINAL_CLOSEOUT.json": cc["byte_equal"], "DELIVERY.json": dc["byte_equal"]}, "delivery_nested_binding": {"seal_matches": n_seal, "closeout_matches": n_close}, "seats_checked": seats_checked, "seats_verified_count": sum(1 for s in seats_checked if s["verified"]), "seats_total_count": len(seats_checked), "seal_reason": sdoc.get("reason") if auth else None, "seal_dev_score": sdoc.get("dev_score") if auth else None, "is_t0_fallback": (sdoc.get("is_t0_fallback") is True) if auth else None, "final_action": cdoc.get("final_action") if auth else None, "winner_id": wid, "winner_dev_score": cdoc.get("winner_dev_score") if isinstance(cdoc, dict) else None, "winner_public_lb_score": wlb.get("score") if isinstance(wlb, dict) else None, "winner_sha_verified": w_ver, "submissions_checked": subs_checked, "submissions_verified_count": sum(1 for s in subs_checked if s["artifact_verified"]), "submissions_total_count": len(subs_checked), "trajectory_receipt": tr_info}
 
-    all_three_byte_equal = bool(
-        seal_cmp["byte_equal"] and closeout_cmp["byte_equal"] and delivery_cmp["byte_equal"]
-    )
-    all_seats_verified = all(s["verified"] for s in seats_checked)
-    all_subs_verified = all(s["artifact_verified"] for s in submissions_checked)
-    winner_ok = winner_sha_verified is not False
-    authoritative_ok = bool(
-        all_three_byte_equal
-        and nested_seal_ok
-        and nested_closeout_ok
-        and all_seats_verified
-        and all_subs_verified
-        and winner_ok
-    )
-
-    return {
-        "repo_kind": "kaggle",
-        "run_id": run_id,
-        "authoritative_ok": authoritative_ok,
-        "root_host_byte_equal": {
-            "SEAL.json": seal_cmp["byte_equal"],
-            "FINAL_CLOSEOUT.json": closeout_cmp["byte_equal"],
-            "DELIVERY.json": delivery_cmp["byte_equal"],
-        },
-        "delivery_nested_binding": {
-            "seal_matches": nested_seal_ok,
-            "closeout_matches": nested_closeout_ok,
-        },
-        "seats_checked": seats_checked,
-        "seats_verified_count": sum(1 for s in seats_checked if s["verified"]),
-        "seats_total_count": len(seats_checked),
-        "seal_reason": seal_doc.get("reason") if authoritative_ok else None,
-        "seal_dev_score": seal_doc.get("dev_score") if authoritative_ok else None,
-        "is_t0_fallback": seal_doc.get("is_t0_fallback") is True if authoritative_ok else None,
-        "final_action": closeout_doc.get("final_action") if authoritative_ok else None,
-        "winner_id": winner_id,
-        "winner_dev_score": closeout_doc.get("winner_dev_score") if isinstance(closeout_doc, dict) else None,
-        "winner_public_lb_score": winner_lb.get("score") if isinstance(winner_lb, dict) else None,
-        "winner_sha_verified": winner_sha_verified,
-        "submissions_checked": submissions_checked,
-        "submissions_verified_count": sum(1 for s in submissions_checked if s["artifact_verified"]),
-        "submissions_total_count": len(submissions_checked),
-        "trajectory_receipt": traj_info,
-    }
-
-
-def _extract_session_event_refs(
-    run_id: str,
-    run_path: Path,
-) -> tuple[str | None, dict[tuple[str, str], bytes], list[dict[str, str]]]:
+def _extract_session_event_refs(run_id: str, run_path: Path) -> tuple[str | None, dict[tuple[str, str], bytes], list[dict[str, str]]]:
     from .session_reader import DEFAULT_CHUNK_SIZE, iter_parent_session_chunks
-
-    primary_session_id: str | None = None
-    event_digests: dict[tuple[str, str], bytes] = {}
-    refs: list[dict[str, str]] = []
-    for chunk_items, _bad in iter_parent_session_chunks(
-        run_path,
-        expected_run_id=run_id,
-        chunk_size=DEFAULT_CHUNK_SIZE,
-        max_lines=None,
-    ):
-        for it in chunk_items:
+    psid, digs, refs = None, {}, []
+    for chunk, _ in iter_parent_session_chunks(run_path, expected_run_id=run_id, chunk_size=DEFAULT_CHUNK_SIZE):
+        for it in chunk:
             rec = it.record
             if rec.get("type") == "session" and isinstance(rec.get("id"), str):
-                primary_session_id = rec["id"]
-                continue
-            ev_id = rec.get("id")
-            if isinstance(ev_id, str) and ev_id:
+                psid = rec["id"]
+            elif isinstance(ev_id := rec.get("id"), str) and ev_id:
                 sid = it.session_id or "unknown"
-                if primary_session_id is None and sid != "unknown":
-                    primary_session_id = sid
-                event_digests[(sid, ev_id)] = canonical_json_bytes(rec)
-                refs.append(
-                    {
-                        "segment": run_id,
-                        "session_id": sid,
-                        "event_id": ev_id,
-                    }
-                )
-    return primary_session_id, event_digests, refs
+                psid, digs[(sid, ev_id)] = psid or (sid if sid != "unknown" else None), _c.canonical_json_bytes(rec)
+                refs.append({"segment": run_id, "session_id": sid, "event_id": ev_id})
+    return psid, digs, refs
 
-
-def resolve_resumed_from_chain(
-    terminal_run_id: str,
-    *,
-    state_root: Path = DEFAULT_STATE_ROOT,
-) -> list[str]:
-    """Walk RUN_MANIFEST.json `resumed_from.prior_run_id` backward with single-segment & same-lane checks (Must-Fix #8)."""
-    validate_single_segment(terminal_run_id, "terminal_run_id")
-    state_root = Path(state_root)
-    chain: list[str] = []
-    seen: set[str] = set()
-    cur: str | None = terminal_run_id
-    expected_lane: str | None = None
-
+def resolve_resumed_from_chain(terminal_run_id: str, *, state_root: Path = _c.DEFAULT_STATE_ROOT) -> list[str]:
+    sr, chain, seen, cur, exp_lane = Path(state_root), [], set(), _c.validate_single_segment(terminal_run_id, "terminal_run_id"), None
     while cur and cur not in seen:
         try:
-            validate_single_segment(cur, "segment_run_id")
-        except ValueError:
-            break
-        cur_state = state_root / cur
-        rj = cur_state / "RUN.json"
-        if not rj.is_file() or rj.is_symlink():
-            if cur == terminal_run_id:
-                chain.append(cur)
-            break
-        try:
-            assert_confined_to(rj, state_root, allow_missing_leaf=False)
-            run_doc = read_json_object(rj)
-            jj = cur_state / "JUDGE.json"
-            judge_doc = read_json_object(jj) if (jj.is_file() and not jj.is_symlink()) else {}
-            seg_lane = infer_lane(cur, judge_doc, run_doc)
-            if expected_lane is None:
-                expected_lane = seg_lane
-            elif seg_lane != expected_lane:
-                # Never cross lanes along resumed_from!
+            _c.validate_single_segment(cur, "segment_run_id")
+            if not _c.is_regular_file(rj := sr / cur / "RUN.json"):
+                chain.extend([cur] if cur == terminal_run_id else [])
                 break
+            _c.assert_confined_to(rj, sr, allow_missing_leaf=False)
+            rdoc, jdoc = _c.read_json_object(rj), _c.read_regular_json(sr / cur / "JUDGE.json") or {}
+            sl = _c.infer_lane(cur, jdoc, rdoc)
+            if exp_lane is not None and sl != exp_lane:
+                break
+            exp_lane = sl
             seen.add(cur)
             chain.append(cur)
-            rp = Path(run_doc["run_path"])
-            mp = rp / "RUN_MANIFEST.json"
-            if not mp.is_file() or mp.is_symlink():
+            man = _c.read_regular_json(Path(rdoc["run_path"]) / "RUN_MANIFEST.json") or {}
+            nxt = (man.get("resumed_from") or {}).get("prior_run_id") if isinstance(man.get("resumed_from"), dict) else None
+            if not isinstance(nxt, str) or not nxt:
                 break
-            manifest = read_json_object(mp)
+            cur = _c.validate_single_segment(nxt, "prior_run_id")
         except Exception:
             break
-        resumed = manifest.get("resumed_from")
-        if isinstance(resumed, dict) and isinstance(resumed.get("prior_run_id"), str) and resumed["prior_run_id"]:
-            nxt = resumed["prior_run_id"]
-            try:
-                validate_single_segment(nxt, "prior_run_id")
-            except ValueError:
-                break
-            cur = nxt
-        else:
-            break
-
     chain.reverse()
     return chain
 
-
-def inspect_darvin_receipts(
-    terminal_run_id: str,
-    *,
-    state_root: Path = DEFAULT_STATE_ROOT,
-    segment_run_ids: list[str] | None = None,
-    online_receipt_path: Path | None = None,
-) -> dict[str, Any]:
-    """Validate Darvin logical terminal RESULT.seal, lightweight prior-segment refs (P1-6), and protected online receipt file."""
-    validate_single_segment(terminal_run_id, "terminal_run_id")
-    state_root = Path(state_root)
-    chain = list(segment_run_ids) if segment_run_ids else resolve_resumed_from_chain(terminal_run_id, state_root=state_root)
-    if terminal_run_id not in chain:
-        chain.append(terminal_run_id)
-
-    term_state = state_root / terminal_run_id
-    term_run = read_json_object(term_state / "RUN.json")
-    term_judge = read_json_object(term_state / "JUDGE.json") if (term_state / "JUDGE.json").is_file() else {}
-    darvin_cfg = extract_darvin_judge_config(term_judge)
-    term_run_path = Path(term_run["run_path"])
-    term_host = term_state / "host"
-
-    result_cmp = _compare_root_host_file(term_run_path, term_host, "RESULT.json")
-    result_doc = result_cmp["host_doc"] or result_cmp["root_doc"]
-    has_terminal_result = result_doc is not None
-    seal_doc = result_doc.get("seal") if isinstance(result_doc, dict) else None
-    writer_exited = term_run.get("writer_exited_at") is not None
-    box_stopped = term_run.get("box_stopped") is True
-
-    # Lightweight prior-segment session reference merge (P1-6) with (session_id, event_id) composite key
-    term_sid, term_events, term_refs = _extract_session_event_refs(terminal_run_id, term_run_path)
-    prior_segment_refs: list[dict[str, str]] = []
-    side_branch_refs: list[dict[str, str]] = []
-    content_conflict_refs: list[dict[str, Any]] = []
-    dedup_seen: dict[tuple[str, str], bytes] = dict(term_events)
-
-    for seg_id in chain:
-        if seg_id == terminal_run_id:
+def inspect_darvin_receipts(terminal_run_id: str, *, state_root: Path = _c.DEFAULT_STATE_ROOT, segment_run_ids: list[str] | None = None, online_receipt_path: Path | None = None) -> dict[str, Any]:
+    sr = Path(state_root)
+    ts = sr / _c.validate_single_segment(terminal_run_id, "terminal_run_id")
+    chain = list(dict.fromkeys([*(segment_run_ids or resolve_resumed_from_chain(terminal_run_id, state_root=sr)), terminal_run_id]))
+    trun, tjudge = _c.read_json_object(ts / "RUN.json"), _c.read_regular_json(ts / "JUDGE.json") or {}
+    dcfg, trp, thost = _c.extract_darvin_judge_config(tjudge), Path(trun["run_path"]), ts / "host"
+    rcmp = _cmp_rh(trp, thost, "RESULT.json")
+    rdoc, sdoc = rcmp["doc"], (rcmp["doc"].get("seal") if isinstance(rcmp["doc"], dict) else None)
+    wexit, bstop = trun.get("writer_exited_at") is not None, trun.get("box_stopped") is True
+    tsid, tevs, trefs = _extract_session_event_refs(terminal_run_id, trp)
+    prior_refs, side_refs, conf_refs, dedup = [], [], [], dict(tevs)
+    for seg in chain:
+        if seg == terminal_run_id or not _c.is_regular_file(sr / seg / "RUN.json"):
             continue
-        seg_rj = state_root / seg_id / "RUN.json"
-        if not seg_rj.is_file() or seg_rj.is_symlink():
-            continue
-        seg_run = read_json_object(seg_rj)
-        seg_path = Path(seg_run["run_path"])
-        _sid, ev_map, refs = _extract_session_event_refs(seg_id, seg_path)
+        _, evm, refs = _extract_session_event_refs(seg, Path(_c.read_json_object(sr / seg / "RUN.json")["run_path"]))
         for ref in refs:
-            eid = ref["event_id"]
-            key = (ref["session_id"], eid)
-            ev_bytes = ev_map[key]
-            prior_segment_refs.append(ref)
-            if key in dedup_seen:
-                if dedup_seen[key] != ev_bytes:
-                    content_conflict_refs.append(
-                        {"segment": seg_id, "session_id": ref["session_id"], "event_id": eid, "status": "isolated_conflict"}
-                    )
+            prior_refs.append(ref)
+            if (key := (ref["session_id"], ref["event_id"])) in dedup:
+                if dedup[key] != evm[key]:
+                    conf_refs.append({"segment": seg, "session_id": ref["session_id"], "event_id": ref["event_id"], "status": "isolated_conflict"})
             else:
-                dedup_seen[key] = ev_bytes
-                side_branch_refs.append(ref)
-
-    local_authority_ok = bool(
-        has_terminal_result and result_cmp["byte_equal"] and isinstance(seal_doc, dict) and writer_exited and box_stopped
-    )
-
-    # Must-Fix #7 & #8: Protected online receipt FILE confined inside protected state_dir,
-    # bound to RESULT.seal real disk bytes + subnet/competition + explicit verified candidate_id!
-    online_verified = False
-    online_verified_candidate_id: str | None = None
-    online_verified_artifact_sha: str | None = None
-    online_check_detail: dict[str, Any] = {
-        "receipt_file_provided": online_receipt_path is not None,
-        "online_submitted_in_result": bool(result_doc.get("online_submitted")) if isinstance(result_doc, dict) else False,
-    }
+                dedup[key] = evm[key]
+                side_refs.append(ref)
+    loc_ok, on_ver, on_cid, on_sha = bool(rdoc is not None and rcmp["byte_equal"] and isinstance(sdoc, dict) and wexit and bstop), False, None, None
+    on_det: dict[str, Any] = {"receipt_file_provided": online_receipt_path is not None, "online_submitted_in_result": bool(rdoc.get("online_submitted")) if isinstance(rdoc, dict) else False}
     if online_receipt_path is not None:
         rp = Path(online_receipt_path)
-        confined_ok = False
-        try:
-            assert_confined_to(rp, term_state, allow_missing_leaf=False)
-            confined_ok = True
-        except Exception:
-            confined_ok = False
-
-        if not rp.is_file() or rp.is_symlink():
-            online_check_detail["error"] = "online_receipt_file_missing_or_symlink"
-        elif not confined_ok:
-            online_check_detail["error"] = "online_receipt_outside_protected_state_dir"
-        elif not local_authority_ok or not isinstance(seal_doc, dict):
-            online_check_detail["error"] = "terminal_local_authority_not_verified"
+        if not _c.is_regular_file(rp) or not _c.confined_in_any(rp, (ts,), allow_missing_leaf=False) or not loc_ok or not isinstance(sdoc, dict):
+            on_det["error"] = "online_receipt_file_missing_or_symlink" if not _c.is_regular_file(rp) else ("online_receipt_outside_protected_state_dir" if not _c.confined_in_any(rp, (ts,), allow_missing_leaf=False) else "terminal_local_authority_not_verified")
         else:
             try:
-                rec_doc = read_json_object(rp)
-                cid = rec_doc.get("candidate_id")
-                asha = rec_doc.get("artifact_sha256") or rec_doc.get("artifact_sha")
-                oscore = rec_doc.get("online_score")
-                rec_subnet = rec_doc.get("subnet_id")
-                rec_comp = rec_doc.get("competition")
-                seal_refs = seal_doc.get("refs") if isinstance(seal_doc.get("refs"), list) else []
-                expected_subnet = darvin_cfg.get("subnet_id")
-                expected_comp = darvin_cfg.get("competition")
-
-                subnet_ok = expected_subnet is not None and rec_subnet == expected_subnet
-                comp_ok = expected_comp is not None and rec_comp == expected_comp
-                in_seal_refs = isinstance(cid, str) and cid in seal_refs
-                score_ok = isinstance(oscore, (int, float)) and not isinstance(oscore, bool) and math.isfinite(oscore)
-
-                ver = (
-                    _verify_promoted_artifact_sha(term_host, cid, asha)
-                    if isinstance(cid, str) and isinstance(asha, str)
-                    else {"verified": False, "error": "missing_cid_or_sha"}
-                )
-                online_verified = bool(subnet_ok and comp_ok and in_seal_refs and score_ok and ver["verified"])
-                if online_verified and isinstance(cid, str) and isinstance(asha, str):
-                    online_verified_candidate_id = cid
-                    online_verified_artifact_sha = asha
-                online_check_detail.update(
-                    {
-                        "receipt_path": str(rp),
-                        "candidate_id": cid,
-                        "artifact_sha": asha,
-                        "in_seal_refs": in_seal_refs,
-                        "subnet_matched": subnet_ok,
-                        "competition_matched": comp_ok,
-                        "score_finite": score_ok,
-                        "artifact_verified": ver["verified"],
-                        "match_kind": ver.get("match_kind"),
-                        "online_score": oscore if (score_ok and online_verified) else None,
-                    }
-                )
+                rec = _c.read_json_object(rp)
+                cid, asha, osc = rec.get("candidate_id"), rec.get("artifact_sha256") or rec.get("artifact_sha"), rec.get("online_score")
+                sn_ok, cp_ok = dcfg.get("subnet_id") is not None and rec.get("subnet_id") == dcfg.get("subnet_id"), dcfg.get("competition") is not None and rec.get("competition") == dcfg.get("competition")
+                in_r, sc_ok = isinstance(cid, str) and cid in (sdoc.get("refs") if isinstance(sdoc.get("refs"), list) else []), _c.is_finite_number(osc)
+                ver = _verify_promoted_artifact_sha(thost, cid, asha) if isinstance(cid, str) and isinstance(asha, str) else {"verified": False, "error": "missing_cid_or_sha"}
+                on_ver = bool(sn_ok and cp_ok and in_r and sc_ok and ver["verified"])
+                if on_ver and isinstance(cid, str) and isinstance(asha, str):
+                    on_cid, on_sha = cid, asha
+                on_det.update(receipt_path=str(rp), candidate_id=cid, artifact_sha=asha, in_seal_refs=in_r, subnet_matched=sn_ok, competition_matched=cp_ok, score_finite=sc_ok, artifact_verified=ver["verified"], match_kind=ver.get("match_kind"), online_score=osc if (sc_ok and on_ver) else None)
             except Exception as exc:
-                online_check_detail["error"] = f"online_receipt_parse_error:{exc}"
+                on_det["error"] = f"online_receipt_parse_error:{exc}"
+    return {"repo_kind": "darvin", "terminal_run_id": terminal_run_id, "chain_segments": chain, "local_selection_authority": "RESULT.seal" if rdoc is not None else "unsealed_no_result", "local_authority_ok": loc_ok, "root_host_result_byte_equal": rcmp["byte_equal"], "writer_exited": wexit, "box_stopped": bstop, "seal_refs": sdoc.get("refs") if isinstance(sdoc, dict) else [], "seal_dev_score": sdoc.get("dev_score") if isinstance(sdoc, dict) else None, "online_score_verified": on_ver, "online_verified_candidate_id": on_cid, "online_verified_artifact_sha": on_sha, "online_check": on_det, "session_chain_summary": {"terminal_session_id": tsid, "terminal_event_count": len(trefs), "prior_segment_ref_count": len(prior_refs), "side_branch_count": len(side_refs), "side_branch_refs": side_refs, "content_conflict_count": len(conf_refs), "content_conflict_refs": conf_refs}}
 
-    return {
-        "repo_kind": "darvin",
-        "terminal_run_id": terminal_run_id,
-        "chain_segments": chain,
-        "local_selection_authority": "RESULT.seal" if has_terminal_result else "unsealed_no_result",
-        "local_authority_ok": local_authority_ok,
-        "root_host_result_byte_equal": result_cmp["byte_equal"],
-        "writer_exited": writer_exited,
-        "box_stopped": box_stopped,
-        "seal_refs": seal_doc.get("refs") if isinstance(seal_doc, dict) else [],
-        "seal_dev_score": seal_doc.get("dev_score") if isinstance(seal_doc, dict) else None,
-        "online_score_verified": online_verified,
-        "online_verified_candidate_id": online_verified_candidate_id,
-        "online_verified_artifact_sha": online_verified_artifact_sha,
-        "online_check": online_check_detail,
-        "session_chain_summary": {
-            "terminal_session_id": term_sid,
-            "terminal_event_count": len(term_refs),
-            "prior_segment_ref_count": len(prior_segment_refs),
-            "side_branch_count": len(side_branch_refs),
-            "side_branch_refs": side_branch_refs,
-            "content_conflict_count": len(content_conflict_refs),
-            "content_conflict_refs": content_conflict_refs,
-        },
-    }
-
-
-def _is_confined_to_any(target: Path, allowed_roots: tuple[Path, ...]) -> bool:
-    for root in allowed_roots:
-        try:
-            assert_confined_to(target, root, allow_missing_leaf=False)
-            return True
-        except Exception:
-            continue
-    return False
-
-
-def inspect_research_receipts(
-    run_id: str,
-    *,
-    state_root: Path = DEFAULT_STATE_ROOT,
-) -> dict[str, Any]:
-    """Validate Research SEAL/RESULT & official_grade with strict Must-Fix #9 authorization gate.
-
-    Grants allow_l2=True, allow_seat_pair=True, allow_primary_rsi_analysis=True ONLY when ALL 4 hold:
-      1. Protected host SEAL.json & RESULT.json exist AND match root byte-for-byte;
-      2. submission_path is confined inside state_dir/host or run_path/work AND disk SHA == submission_sha256;
-      3. grader_verified is True AND valid_submission is True;
-      4. submission_sha256 matches real disk-recomputed SEAL artifact SHA.
-    """
-    validate_single_segment(run_id, "run_id")
-    state_dir = Path(state_root) / run_id
-    run_doc = read_json_object(state_dir / "RUN.json")
-    run_path = Path(run_doc["run_path"])
-    host_dir = state_dir / "host"
-
-    seal_cmp = _compare_root_host_file(run_path, host_dir, "SEAL.json")
-    result_cmp = _compare_root_host_file(run_path, host_dir, "RESULT.json")
-    host_receipts_byte_equal = bool(seal_cmp["byte_equal"] and result_cmp["byte_equal"])
-    seal_doc = seal_cmp["host_doc"] or {}
-    result_doc = result_cmp["host_doc"] or {}
-
-    def _unbound_result(usage_scope: str) -> dict[str, Any]:
-        return {
-            "repo_kind": "rsi_research",
-            "run_id": run_id,
-            "status": "unbound",
-            "usage_scope": usage_scope,
-            "allow_l2": False,
-            "allow_seat_pair": False,
-            "allow_primary_rsi_analysis": False,
-            "allow_examiner_diagnostic": False,
-            "root_host_byte_equal": {
-                "SEAL.json": seal_cmp["byte_equal"],
-                "RESULT.json": result_cmp["byte_equal"],
-            },
-        }
-
-    # Must-Fix #9: Require protected host receipts (root-only receipt is NEVER authoritative!)
-    if not host_receipts_byte_equal:
-        return _unbound_result("forbidden_missing_or_mismatched_host_receipts")
-
-    official_grade = seal_doc.get("official_grade") or result_doc.get("official_grade")
-    if not isinstance(official_grade, dict):
-        return _unbound_result("forbidden_missing_official_grade")
-
-    grader_verified = official_grade.get("grader_verified") is True
-    valid_submission = official_grade.get("valid_submission") is True
-    graded_source = str(official_grade.get("graded_source") or "")
-    expected_sha = official_grade.get("submission_sha256")
-    sub_path_raw = official_grade.get("submission_path")
-
-    # Path confinement + real disk byte SHA verification
-    allowed_sub_roots = (host_dir, run_path / "work")
-    actual_sha: str | None = None
-    bytes_verified = False
-    path_confined = False
-    byte_check_error: str | None = None
-    if isinstance(sub_path_raw, str) and sub_path_raw and isinstance(expected_sha, str) and expected_sha:
-        sp = Path(sub_path_raw)
-        if not sp.is_file() or sp.is_symlink():
-            byte_check_error = "submission_file_missing_or_symlink"
-        elif not _is_confined_to_any(sp, allowed_sub_roots):
-            byte_check_error = "submission_path_escapes_allowed_roots"
+def inspect_research_receipts(run_id: str, *, state_root: Path = _c.DEFAULT_STATE_ROOT) -> dict[str, Any]:
+    sdir = Path(state_root) / _c.validate_single_segment(run_id, "run_id")
+    run_path, host_dir = Path(_c.read_json_object(sdir / "RUN.json")["run_path"]), sdir / "host"
+    sc, rc = _cmp_rh(run_path, host_dir, "SEAL.json"), _cmp_rh(run_path, host_dir, "RESULT.json")
+    eq_map = {"SEAL.json": sc["byte_equal"], "RESULT.json": rc["byte_equal"]}
+    _unb = lambda scope: {"repo_kind": "rsi_research", "run_id": run_id, "status": "unbound", "usage_scope": scope, "allow_l2": False, "allow_seat_pair": False, "allow_primary_rsi_analysis": False, "allow_examiner_diagnostic": False, "root_host_byte_equal": eq_map}
+    if not (sc["byte_equal"] and rc["byte_equal"]):
+        return _unb("forbidden_missing_or_mismatched_host_receipts")
+    sdoc, rdoc = sc["doc"] or {}, rc["doc"] or {}
+    if not isinstance(og := sdoc.get("official_grade") or rdoc.get("official_grade"), dict):
+        return _unb("forbidden_missing_official_grade")
+    gver, vsub, exp_sha, sub_raw = og.get("grader_verified") is True, og.get("valid_submission") is True, og.get("submission_sha256"), og.get("submission_path")
+    actual_sha, bver, pconf, berr = None, False, False, None
+    if isinstance(sub_raw, str) and sub_raw and isinstance(exp_sha, str) and exp_sha:
+        sp = Path(sub_raw)
+        if not _c.is_regular_file(sp) or not _c.confined_in_any(sp, (host_dir, run_path / "work"), allow_missing_leaf=False):
+            berr = "submission_file_missing_or_symlink" if not _c.is_regular_file(sp) else "submission_path_escapes_allowed_roots"
         else:
-            path_confined = True
-            actual_sha = sha256_file(sp)
-            bytes_verified = actual_sha == expected_sha
-            if not bytes_verified:
-                byte_check_error = "submission_sha256_mismatch"
+            pconf, actual_sha = True, _c.sha256_file(sp)
+            bver, berr = actual_sha == exp_sha, (None if actual_sha == exp_sha else "submission_sha256_mismatch")
     else:
-        byte_check_error = "missing_submission_path_or_sha256"
+        berr = "missing_submission_path_or_sha256"
+    srefs = sdoc.get("refs") if isinstance(sdoc.get("refs"), list) else []
+    spref, s_sha, s_ver = (srefs[0] if srefs else None), None, False
+    if isinstance(spref, str):
+        am, seat = sdoc.get("artifact_sha256s") or {}, (sdoc.get("seats") or {}).get(spref)
+        s_sha = am.get(spref) if isinstance(am, dict) and isinstance(am.get(spref), str) else (seat.get("entry_sha256") if isinstance(seat, dict) and isinstance(seat.get("entry_sha256"), str) else None)
+        s_ver = _verify_promoted_artifact_sha(host_dir, spref, s_sha)["verified"] if isinstance(s_sha, str) else False
+    matches = bool(s_ver and isinstance(exp_sha, str) and isinstance(s_sha, str) and exp_sha == s_sha)
+    st, flags, scope = ("unbound", (False, False, False, False), "forbidden_unbound") if (not bver or not gver) else ("invalid_submission_rejected", (False, False, False, True), "examiner_diagnostic_only_invalid_submission") if not vsub else ("grade_only", (False, False, False, True), "examiner_restricted_diagnostic_and_sensitivity_only") if not matches else ("verified_matched", (True, True, True, True), "verified_official_grade_bound_to_seal")
+    return {"repo_kind": "rsi_research", "run_id": run_id, "status": st, "usage_scope": scope, "allow_l2": flags[0], "allow_seat_pair": flags[1], "allow_primary_rsi_analysis": flags[2], "allow_examiner_diagnostic": flags[3], "root_host_byte_equal": eq_map, "grader_verified": gver, "valid_submission": vsub, "graded_source": str(og.get("graded_source") or ""), "submission_sha256": exp_sha, "actual_disk_sha256": actual_sha, "submission_path_confined": pconf, "submission_bytes_verified": bver, "byte_check_error": berr, "seal_primary_ref": spref, "seal_artifact_sha256": s_sha, "seal_disk_verified": s_ver, "matches_seal_artifact": matches, "raw_score": og.get("raw_score"), "normalized_score": og.get("normalized_score")}
 
-    # Recompute SEAL primary seat artifact SHA on disk
-    seal_refs = seal_doc.get("refs") if isinstance(seal_doc.get("refs"), list) else []
-    seal_primary_ref = seal_refs[0] if seal_refs else None
-    seal_artifact_sha: str | None = None
-    seal_disk_verified = False
-    if isinstance(seal_primary_ref, str):
-        asha_map = seal_doc.get("artifact_sha256s") or {}
-        if isinstance(asha_map, dict) and isinstance(asha_map.get(seal_primary_ref), str):
-            seal_artifact_sha = asha_map[seal_primary_ref]
-        else:
-            seat = (seal_doc.get("seats") or {}).get(seal_primary_ref)
-            if isinstance(seat, dict) and isinstance(seat.get("entry_sha256"), str):
-                seal_artifact_sha = seat["entry_sha256"]
-        if isinstance(seal_artifact_sha, str):
-            seal_disk_verified = _verify_promoted_artifact_sha(host_dir, seal_primary_ref, seal_artifact_sha)["verified"]
-
-    matches_seal_artifact = bool(
-        seal_disk_verified
-        and isinstance(expected_sha, str)
-        and isinstance(seal_artifact_sha, str)
-        and expected_sha == seal_artifact_sha
-    )
-
-    # Strict Must-Fix #9 authorization matrix:
-    if not bytes_verified or not grader_verified:
-        status = "unbound"
-        allow_l2 = False
-        allow_seat_pair = False
-        allow_primary_rsi_analysis = False
-        allow_examiner_diagnostic = False
-        usage_scope = "forbidden_unbound"
-    elif not valid_submission:
-        # Production runner can set grader_verified=True + submission_sha256 even on invalid_submission!
-        status = "invalid_submission_rejected"
-        allow_l2 = False
-        allow_seat_pair = False
-        allow_primary_rsi_analysis = False
-        allow_examiner_diagnostic = True
-        usage_scope = "examiner_diagnostic_only_invalid_submission"
-    elif not matches_seal_artifact:
-        status = "grade_only"
-        allow_l2 = False
-        allow_seat_pair = False
-        allow_primary_rsi_analysis = False
-        allow_examiner_diagnostic = True
-        usage_scope = "examiner_restricted_diagnostic_and_sensitivity_only"
-    else:
-        status = "verified_matched"
-        allow_l2 = True
-        allow_seat_pair = True
-        allow_primary_rsi_analysis = True
-        allow_examiner_diagnostic = True
-        usage_scope = "verified_official_grade_bound_to_seal"
-
-    return {
-        "repo_kind": "rsi_research",
-        "run_id": run_id,
-        "status": status,
-        "usage_scope": usage_scope,
-        "allow_l2": allow_l2,
-        "allow_seat_pair": allow_seat_pair,
-        "allow_primary_rsi_analysis": allow_primary_rsi_analysis,
-        "allow_examiner_diagnostic": allow_examiner_diagnostic,
-        "root_host_byte_equal": {
-            "SEAL.json": seal_cmp["byte_equal"],
-            "RESULT.json": result_cmp["byte_equal"],
-        },
-        "grader_verified": grader_verified,
-        "valid_submission": valid_submission,
-        "graded_source": graded_source,
-        "submission_sha256": expected_sha,
-        "actual_disk_sha256": actual_sha,
-        "path_confined": path_confined,
-        "bytes_verified": bytes_verified,
-        "byte_check_error": byte_check_error,
-        "seal_primary_ref": seal_primary_ref,
-        "seal_artifact_sha256": seal_artifact_sha,
-        "seal_disk_verified": seal_disk_verified,
-        "matches_seal_artifact": matches_seal_artifact,
-        "raw_score": official_grade.get("raw_score"),
-        "normalized_score": official_grade.get("normalized_score"),
-    }
-
-
-def inspect_run_receipts(run_id: str, *, state_root: Path = DEFAULT_STATE_ROOT) -> dict[str, Any]:
-    validate_single_segment(run_id, "run_id")
-    judge_path = Path(state_root) / run_id / "JUDGE.json"
-    assert_confined_to(judge_path, Path(state_root), allow_missing_leaf=False)
-    judge_doc = read_json_object(judge_path)
-    task = judge_doc.get("task")
+def inspect_run_receipts(run_id: str, *, state_root: Path = _c.DEFAULT_STATE_ROOT, darvin_online_receipt_path: Path | None = None) -> dict[str, Any]:
+    task = str(_c.read_json_object(Path(state_root) / _c.validate_single_segment(run_id, "run_id") / "JUDGE.json").get("task") or "")
     if task == "kaggle":
         return inspect_kaggle_receipts(run_id, state_root=state_root)
     if task == "darvin":
-        return inspect_darvin_receipts(run_id, state_root=state_root)
+        return inspect_darvin_receipts(run_id, state_root=state_root, online_receipt_path=darvin_online_receipt_path)
     if task == "rsi_research":
         return inspect_research_receipts(run_id, state_root=state_root)
-    raise ValueError(f"Unsupported task kind in JUDGE.json for {run_id}: {task!r}")
+    raise ValueError(f"Unsupported task in JUDGE.json for {run_id}: {task!r}")

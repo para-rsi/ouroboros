@@ -1,942 +1,151 @@
-"""Post-run publish state, per-attempt receipts, revocation/unlisting ledger, and read-only asset queries.
-
-Design guarantees (#357 T):
-- Never mutates frozen run artifacts (`RUN.json`, `JUDGE.json`, `SEAL.json`, `LAUNCH_POLICY.json`).
-- Never deletes original run evidence or host promoted artifacts on `save_assets=False` or revocation.
-- Append-only `REVOCATION_LEDGER.jsonl` + atomic `PUBLISH_STATE.json` alongside `u-local/`.
-- Unverified candidates (`pending_calibration`, `keep_t0`, `blocked_unverified`) never masquerade as promoted T0.
-"""
-
+"""Post-run publish state, per-attempt receipts, revocation ledger, generations & asset queries."""
 from __future__ import annotations
-
 from contextlib import contextmanager, nullcontext
-import fcntl
-import json
-import os
+import fcntl, os, secrets, shutil
 from pathlib import Path
-import secrets
-import shutil
-import time
 from typing import Any, Iterator
+from . import common as _c
 
-from .common import (
-    _prepare_lock_parent,
-    assert_confined_to,
-    atomic_write_json,
-    chmod_tree_private,
-    ensure_private_dir,
-    file_lock,
-    publish_lock_path,
-    read_json_object,
-    strict_json_loads,
-    validate_single_segment,
-)
-
+PUBLISH_STATE_SCHEMA, REVOCATION_EVENT_SCHEMA = "post-run-publish-state-v1", "post-run-revocation-event-v1"
+ATTEMPT_RECEIPT_SCHEMA, U_LOCAL_CURRENT_SCHEMA = "post-run-attempt-receipt-v1", "u-local-current-v1"
+CURRENT_POINTER_FILENAME, GENERATIONS_DIRNAME = "CURRENT.json", "generations"
+VALID_REVOKE_TARGETS, UNSUPPORTED_MEMORY_TASKS = frozenset({"all", "tree", "assets", "pending"}), frozenset({"rsi_research", "traffic"})
+_REV_FILES = frozenset({"PUBLISH_STATE.json", "REVOCATION_LEDGER.jsonl"})
 
 @contextmanager
 def readonly_shared_lock(lock_path: Path) -> Iterator[None]:
-    """Strictly read-only LOCK_SH on an existing non-symlink lock file (zero O_RDWR / fchmod)."""
-    lp = Path(lock_path)
-    if not lp.is_file() or lp.is_symlink():
+    if not _c.is_regular_file(lp := Path(lock_path)):
         yield
         return
     with lp.open("rb") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        try: yield
+        finally: fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
-PUBLISH_STATE_SCHEMA = "post-run-publish-state-v1"
-REVOCATION_EVENT_SCHEMA = "post-run-revocation-event-v1"
-ATTEMPT_RECEIPT_SCHEMA = "post-run-attempt-receipt-v1"
-U_LOCAL_CURRENT_SCHEMA = "u-local-current-v1"
-CURRENT_POINTER_FILENAME = "CURRENT.json"
-GENERATIONS_DIRNAME = "generations"
-
-VALID_REVOKE_TARGETS: frozenset[str] = frozenset({"all", "tree", "assets", "pending"})
-UNSUPPORTED_MEMORY_TASKS: frozenset[str] = frozenset({"rsi_research", "traffic"})
-_REVOCATION_STATE_FILES: frozenset[str] = frozenset({"PUBLISH_STATE.json", "REVOCATION_LEDGER.jsonl"})
-
-
-def _utc_now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
-def _default_publish_state() -> dict[str, Any]:
-    return {
-        "schema": PUBLISH_STATE_SCHEMA,
-        "exists": False,
-        "revoked": False,
-        "tree_revoked": False,
-        "assets_revoked": False,
-        "pending_cancelled": False,
-        "revocation_count": 0,
-        "last_revocation": None,
-    }
-
-
-def _invalid_publish_state() -> dict[str, Any]:
-    return {
-        **_default_publish_state(),
-        "exists": True,
-        "revoked": True,
-        "tree_revoked": True,
-        "assets_revoked": True,
-        "invalid_state_file": True,
-    }
-
-
+def _def_state(*, invalid: bool = False) -> dict[str, Any]:
+    return {"schema": PUBLISH_STATE_SCHEMA, "exists": invalid, "revoked": invalid, "tree_revoked": invalid, "assets_revoked": invalid, "pending_cancelled": False, "revocation_count": 0, "last_revocation": None, **({"invalid_state_file": True} if invalid else {})}
 def has_any_revocation(state: dict[str, Any]) -> bool:
-    """Return True if any revocation or invalid state flag is set on a publish-state dict."""
-    return bool(
-        state.get("revoked")
-        or state.get("tree_revoked")
-        or state.get("assets_revoked")
-        or state.get("invalid_state_file")
-    )
-
-
-def publish_state_block_reason(
-    state: dict[str, Any],
-    *,
-    check_tree_revoked: bool = True,
-    check_pending_cancelled: bool = False,
-) -> str | None:
-    """Canonical blocking check on a publish-state dict (returns None if publication/consumption is allowed)."""
-    if state.get("invalid_state_file"):
-        return "invalid_publish_state_file"
-    if check_pending_cancelled and state.get("pending_cancelled"):
-        return "publish_pending_cancelled"
-    if state.get("revoked"):
-        return "revoked"
-    if check_tree_revoked and state.get("tree_revoked"):
-        return "tree_revoked"
-    return None
-
+    return bool(state.get("revoked") or state.get("tree_revoked") or state.get("assets_revoked") or state.get("invalid_state_file"))
+def publish_state_block_reason(state: dict[str, Any], *, check_tree_revoked: bool = True, check_pending_cancelled: bool = False) -> str | None:
+    return next((e for c, e in ((state.get("invalid_state_file"), "invalid_publish_state_file"), (check_pending_cancelled and state.get("pending_cancelled"), "publish_pending_cancelled"), (state.get("revoked"), "revoked"), (check_tree_revoked and state.get("tree_revoked"), "tree_revoked")) if c), None)
 
 def read_publish_state(u_local_dir: Path) -> dict[str, Any]:
-    """Read-only inspection of `<u_local_dir>/PUBLISH_STATE.json` (rejects symlinks)."""
-    udir = Path(u_local_dir)
-    state_path = udir / "PUBLISH_STATE.json"
-    if not udir.is_dir() or udir.is_symlink():
-        return _default_publish_state()
-    if not state_path.exists():
-        return _default_publish_state()
-    if state_path.is_symlink() or not state_path.is_file():
-        return _invalid_publish_state()
-    try:
-        doc = read_json_object(state_path)
-    except Exception:
-        return _invalid_publish_state()
-    if doc.get("schema") != PUBLISH_STATE_SCHEMA:
-        return _invalid_publish_state()
-    tree_rev = bool(doc.get("tree_revoked", False))
-    assets_rev = bool(doc.get("assets_revoked", False))
-    revoked = bool(doc.get("revoked", False)) or (tree_rev and assets_rev)
-    return {
-        "schema": PUBLISH_STATE_SCHEMA,
-        "exists": True,
-        "revoked": revoked,
-        "tree_revoked": tree_rev or revoked,
-        "assets_revoked": assets_rev or revoked,
-        "pending_cancelled": bool(doc.get("pending_cancelled", False)),
-        "revocation_count": int(doc.get("revocation_count") or 0),
-        "last_revocation": doc.get("last_revocation"),
-        "updated_at_utc": doc.get("updated_at_utc"),
-    }
+    if not _c.is_regular_dir(udir := Path(u_local_dir)) or not (sp := udir / "PUBLISH_STATE.json").exists(): return _def_state()
+    if (doc := _c.read_regular_json(sp)) is None or doc.get("schema") != PUBLISH_STATE_SCHEMA: return _def_state(invalid=True)
+    tr, ar = bool(doc.get("tree_revoked", False)), bool(doc.get("assets_revoked", False))
+    rev = bool(doc.get("revoked", False)) or (tr and ar)
+    return {"schema": PUBLISH_STATE_SCHEMA, "exists": True, "revoked": rev, "tree_revoked": tr or rev, "assets_revoked": ar or rev, "pending_cancelled": bool(doc.get("pending_cancelled", False)), "revocation_count": int(doc.get("revocation_count") or 0), "last_revocation": doc.get("last_revocation"), "updated_at_utc": doc.get("updated_at_utc")}
 
-
-def _append_revocation_event_and_state(
-    udir: Path,
-    *,
-    prior: dict[str, Any],
-    target: str,
-    reason: str,
-    attempt_id: str | None,
-    actor: str,
-    new_revoked: bool,
-    new_tree: bool,
-    new_assets: bool,
-    new_pending: bool,
-) -> dict[str, Any]:
-    """Append one REVOCATION_LEDGER.jsonl entry (0600, O_NOFOLLOW, fsync) and atomically update PUBLISH_STATE.json."""
-    now_utc = _utc_now()
-    event = {
-        "schema": REVOCATION_EVENT_SCHEMA,
-        "event_id": f"rev-{secrets.token_hex(6)}",
-        "timestamp_utc": now_utc,
-        "target": target,
-        "reason": reason,
-        "attempt_id": attempt_id,
-        "actor": actor,
-        "prior_tree_revoked": bool(prior.get("tree_revoked", False)),
-        "prior_assets_revoked": bool(prior.get("assets_revoked", False)),
-        "prior_pending_cancelled": bool(prior.get("pending_cancelled", False)),
-    }
-    ledger_path = udir / "REVOCATION_LEDGER.jsonl"
-    if ledger_path.is_symlink():
-        raise ValueError(f"Refusing symlink revocation ledger: {ledger_path}")
-    line = json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
-    fd = os.open(ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
-    except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
-
-    new_state = {
-        "schema": PUBLISH_STATE_SCHEMA,
-        "updated_at_utc": now_utc,
-        "revoked": new_revoked,
-        "tree_revoked": new_tree,
-        "assets_revoked": new_assets,
-        "pending_cancelled": new_pending,
-        "revocation_count": int(prior.get("revocation_count") or 0) + 1,
-        "last_revocation": event,
-    }
-    atomic_write_json(udir / "PUBLISH_STATE.json", new_state, mode=0o600, confined_root=udir)
-    return event
-
-
-def revoke_post_run_publication(
-    u_local_dir: Path,
-    *,
-    target: str = "all",
-    reason: str,
-    attempt_id: str | None = None,
-    actor: str = "operator",
-    confined_root: Path | None = None,
-) -> dict[str, Any]:
-    """Non-destructively revoke or unlist a post-run publication (`tree`, `assets`, `pending`, or `all`).
-
-    Writes append-only `REVOCATION_LEDGER.jsonl` and atomically updates `PUBLISH_STATE.json`.
-    Never modifies frozen run files or deletes original evidence.
-    """
-    if target not in VALID_REVOKE_TARGETS:
-        raise ValueError(f"Unsupported revoke target: {target!r}")
-    if not isinstance(reason, str) or not reason.strip():
-        raise ValueError("Revocation requires a non-empty reason")
-    if attempt_id is not None:
-        validate_single_segment(attempt_id, "attempt_id")
-
-    udir = Path(u_local_dir)
-    if udir.is_symlink() or not udir.is_dir():
-        raise ValueError(f"u_local_dir must be an existing non-symlink directory: {udir}")
-    if confined_root is not None:
-        assert_confined_to(udir, confined_root, allow_missing_leaf=False)
-
-    with file_lock(publish_lock_path(udir), confined_root=confined_root, chmod_parent=False):
-        prior = read_publish_state(udir)
-        tree_rev = bool(prior.get("tree_revoked", False)) or target in ("all", "tree")
-        assets_rev = bool(prior.get("assets_revoked", False)) or target in ("all", "assets")
-        pending_cancelled = bool(prior.get("pending_cancelled", False)) or target in ("all", "pending")
-        revoked = bool(prior.get("revoked", False)) or target == "all" or (tree_rev and assets_rev)
-        event = _append_revocation_event_and_state(
-            udir,
-            prior=prior,
-            target=target,
-            reason=reason.strip(),
-            attempt_id=attempt_id,
-            actor=str(actor or "operator").strip() or "operator",
-            new_revoked=revoked,
-            new_tree=tree_rev,
-            new_assets=assets_rev,
-            new_pending=pending_cancelled,
-        )
-
-    return {
-        "ok": True,
-        "u_local_dir": str(udir),
-        "event": event,
-        "publish_state": read_publish_state(udir),
-    }
-
+def revoke_post_run_publication(u_local_dir: Path, *, target: str = "all", reason: str, attempt_id: str | None = None, actor: str = "operator", confined_root: Path | None = None) -> dict[str, Any]:
+    if target not in VALID_REVOKE_TARGETS or not isinstance(reason, str) or not reason.strip(): raise ValueError(f"Invalid revoke target {target!r} or empty reason")
+    if attempt_id is not None: _c.validate_single_segment(attempt_id, "attempt_id")
+    if not _c.is_regular_dir(udir := Path(u_local_dir)): raise ValueError(f"u_local_dir must be an existing non-symlink directory: {udir}")
+    if confined_root is not None: _c.assert_confined_to(udir, confined_root, allow_missing_leaf=False)
+    with _c.file_lock(_c.publish_lock_path(udir), confined_root=confined_root, chmod_parent=False):
+        prior, now = read_publish_state(udir), _c.utc_now()
+        tr, ar, pc = bool(prior.get("tree_revoked")) or target in ("all", "tree"), bool(prior.get("assets_revoked")) or target in ("all", "assets"), bool(prior.get("pending_cancelled")) or target in ("all", "pending")
+        rev = bool(prior.get("revoked")) or target == "all" or (tr and ar)
+        ev = {"schema": REVOCATION_EVENT_SCHEMA, "event_id": f"rev-{secrets.token_hex(6)}", "timestamp_utc": now, "target": target, "reason": reason.strip(), "attempt_id": attempt_id, "actor": str(actor or "operator").strip() or "operator", "prior_tree_revoked": bool(prior.get("tree_revoked")), "prior_assets_revoked": bool(prior.get("assets_revoked")), "prior_pending_cancelled": bool(prior.get("pending_cancelled"))}
+        _c.append_private_jsonl(udir / "REVOCATION_LEDGER.jsonl", ev, confined_root=udir)
+        _c.atomic_write_json(udir / "PUBLISH_STATE.json", {"schema": PUBLISH_STATE_SCHEMA, "updated_at_utc": now, "revoked": rev, "tree_revoked": tr, "assets_revoked": ar, "pending_cancelled": pc, "revocation_count": int(prior.get("revocation_count") or 0) + 1, "last_revocation": ev}, mode=0o600, confined_root=udir)
+    return {"ok": True, "u_local_dir": str(udir), "event": ev, "publish_state": read_publish_state(udir)}
 
 def resolve_u_local_root_for_artifact(artifact_path: Path) -> Path:
-    """Resolve the owning `u-local` root directory for an artifact path in either generations or legacy flat layout."""
-    p = Path(artifact_path)
-    parent = p.parent
-    if parent.parent.name == GENERATIONS_DIRNAME:
-        return parent.parent.parent
-    return parent
+    p = Path(artifact_path).parent
+    return p.parent.parent if p.parent.name == GENERATIONS_DIRNAME else p
 
+def resolve_u_local_generation(u_local_dir: Path, *, allow_legacy_flat: bool = True) -> dict[str, Any]:
+    _r = lambda ok, lay, pd=None, gid=None, cur=None, err=None: {"ok": ok, "layout": lay, "root_dir": udir, "payload_dir": pd, "generation_id": gid, "current": cur, "error_code": err}
+    if not _c.is_regular_dir(udir := Path(u_local_dir)): return _r(False, "missing", err="u_local_dir_missing_or_symlink")
+    if (cp := udir / CURRENT_POINTER_FILENAME).exists() or cp.is_symlink():
+        if (doc := _c.read_regular_json(cp)) is None or doc.get("schema") != U_LOCAL_CURRENT_SCHEMA:
+            return _r(False, "generations_v1", err="invalid_current_pointer" if doc is None else "invalid_current_pointer_schema")
+        try: gid = _c.validate_single_segment(str(doc.get("generation_id") or ""), "generation_id")
+        except ValueError: return _r(False, "generations_v1", err="invalid_current_generation_id")
+        groot, gdir = udir / GENERATIONS_DIRNAME, udir / GENERATIONS_DIRNAME / gid
+        if err := next((e for b, e in ((doc.get("generation_rel") != f"{GENERATIONS_DIRNAME}/{gid}", "invalid_current_generation_rel"), (not _c.is_regular_dir(groot), "missing_generations_dir"), (not _c.is_regular_dir(gdir), "missing_current_generation_dir")) if b), None):
+            return _r(False, "generations_v1", gid=gid, cur=doc, err=err)
+        try: _c.assert_confined_to(gdir, groot, allow_missing_leaf=False)
+        except Exception: return _r(False, "generations_v1", gid=gid, cur=doc, err="current_generation_dir_escaped")
+        return _r(True, "generations_v1", gdir, gid, doc) if _c.is_regular_file(gdir / "U_REPORT.json") else _r(False, "generations_v1", gid=gid, cur=doc, err="missing_current_u_report")
+    if not allow_legacy_flat: return _r(False, "empty", err="missing_current_pointer")
+    if (uf := udir / "U_REPORT.json").is_symlink(): return _r(False, "legacy_flat", err="invalid_legacy_u_report_symlink")
+    if uf.is_file():
+        udoc = _c.read_regular_json(uf) or {}
+        return _r(True, "legacy_flat", udir, udoc["generation_id"].strip() if isinstance(udoc.get("generation_id"), str) and udoc["generation_id"].strip() else None)
+    return _r(True, "legacy_flat", udir) if any(_c.is_regular_file(udir / n) for n in ("DEV_BRIEF_NEXT.md", "TREE_NEXT.md", "REUSABLE_ASSETS_MANIFEST.json")) else _r(False, "empty", err="no_published_generation")
 
-def resolve_u_local_generation(
-    u_local_dir: Path,
-    *,
-    allow_legacy_flat: bool = True,
-) -> dict[str, Any]:
-    """Authoritative read-only resolver for a `u-local` directory (`CURRENT.json` + immutable generations, or legacy flat).
-
-    Contract (Item #431 v2 §5 / P1-1):
-    - If `<u_local_dir>/CURRENT.json` exists (or is a symlink): MUST be a valid regular JSON pointer to an
-      existing non-symlink `generations/<generation_id>` directory containing `U_REPORT.json`. Any corruption,
-      symlink, traversal, or missing target FAILS CLOSED and NEVER falls back to legacy flat files.
-    - If `CURRENT.json` does NOT exist and `allow_legacy_flat=True`: read-only compatibility with legacy flat
-      files directly under `<u_local_dir>`.
-    """
-    udir = Path(u_local_dir)
-    if udir.is_symlink() or not udir.is_dir():
-        return {
-            "ok": False,
-            "layout": "missing",
-            "root_dir": udir,
-            "payload_dir": None,
-            "generation_id": None,
-            "current": None,
-            "error_code": "u_local_dir_missing_or_symlink",
-        }
-
-    current_p = udir / CURRENT_POINTER_FILENAME
-    if current_p.exists() or current_p.is_symlink():
-        if current_p.is_symlink() or not current_p.is_file():
-            return {
-                "ok": False,
-                "layout": "generations_v1",
-                "root_dir": udir,
-                "payload_dir": None,
-                "generation_id": None,
-                "current": None,
-                "error_code": "invalid_current_pointer",
-            }
-        try:
-            doc = read_json_object(current_p)
-        except Exception:
-            return {
-                "ok": False,
-                "layout": "generations_v1",
-                "root_dir": udir,
-                "payload_dir": None,
-                "generation_id": None,
-                "current": None,
-                "error_code": "invalid_current_pointer",
-            }
-        if doc.get("schema") != U_LOCAL_CURRENT_SCHEMA:
-            return {
-                "ok": False,
-                "layout": "generations_v1",
-                "root_dir": udir,
-                "payload_dir": None,
-                "generation_id": None,
-                "current": None,
-                "error_code": "invalid_current_pointer_schema",
-            }
-        raw_gen_id = doc.get("generation_id")
-        try:
-            gen_id = validate_single_segment(str(raw_gen_id or ""), "generation_id")
-        except ValueError:
-            return {
-                "ok": False,
-                "layout": "generations_v1",
-                "root_dir": udir,
-                "payload_dir": None,
-                "generation_id": None,
-                "current": None,
-                "error_code": "invalid_current_generation_id",
-            }
-        expected_rel = f"{GENERATIONS_DIRNAME}/{gen_id}"
-        if doc.get("generation_rel") != expected_rel:
-            return {
-                "ok": False,
-                "layout": "generations_v1",
-                "root_dir": udir,
-                "payload_dir": None,
-                "generation_id": None,
-                "current": None,
-                "error_code": "invalid_current_generation_rel",
-            }
-        gens_root = udir / GENERATIONS_DIRNAME
-        if gens_root.is_symlink() or not gens_root.is_dir():
-            return {
-                "ok": False,
-                "layout": "generations_v1",
-                "root_dir": udir,
-                "payload_dir": None,
-                "generation_id": gen_id,
-                "current": doc,
-                "error_code": "missing_generations_dir",
-            }
-        gen_dir = gens_root / gen_id
-        if gen_dir.is_symlink() or not gen_dir.is_dir():
-            return {
-                "ok": False,
-                "layout": "generations_v1",
-                "root_dir": udir,
-                "payload_dir": None,
-                "generation_id": gen_id,
-                "current": doc,
-                "error_code": "missing_current_generation_dir",
-            }
-        try:
-            assert_confined_to(gen_dir, gens_root, allow_missing_leaf=False)
-        except Exception:
-            return {
-                "ok": False,
-                "layout": "generations_v1",
-                "root_dir": udir,
-                "payload_dir": None,
-                "generation_id": gen_id,
-                "current": doc,
-                "error_code": "current_generation_dir_escaped",
-            }
-        urep_p = gen_dir / "U_REPORT.json"
-        if urep_p.is_symlink() or not urep_p.is_file():
-            return {
-                "ok": False,
-                "layout": "generations_v1",
-                "root_dir": udir,
-                "payload_dir": None,
-                "generation_id": gen_id,
-                "current": doc,
-                "error_code": "missing_current_u_report",
-            }
-        return {
-            "ok": True,
-            "layout": "generations_v1",
-            "root_dir": udir,
-            "payload_dir": gen_dir,
-            "generation_id": gen_id,
-            "current": doc,
-            "error_code": None,
-        }
-
-    if not allow_legacy_flat:
-        return {
-            "ok": False,
-            "layout": "empty",
-            "root_dir": udir,
-            "payload_dir": None,
-            "generation_id": None,
-            "current": None,
-            "error_code": "missing_current_pointer",
-        }
-
-    urep_flat = udir / "U_REPORT.json"
-    if urep_flat.is_symlink():
-        return {
-            "ok": False,
-            "layout": "legacy_flat",
-            "root_dir": udir,
-            "payload_dir": None,
-            "generation_id": None,
-            "current": None,
-            "error_code": "invalid_legacy_u_report_symlink",
-        }
-    if urep_flat.is_file():
-        gen_id_legacy: str | None = None
-        try:
-            udoc = read_json_object(urep_flat)
-            if isinstance(udoc.get("generation_id"), str) and udoc["generation_id"].strip():
-                gen_id_legacy = udoc["generation_id"].strip()
-        except Exception:
-            pass
-        return {
-            "ok": True,
-            "layout": "legacy_flat",
-            "root_dir": udir,
-            "payload_dir": udir,
-            "generation_id": gen_id_legacy,
-            "current": None,
-            "error_code": None,
-        }
-    for legacy_name in ("DEV_BRIEF_NEXT.md", "TREE_NEXT.md", "REUSABLE_ASSETS_MANIFEST.json"):
-        lp = udir / legacy_name
-        if lp.is_file() and not lp.is_symlink():
-            return {
-                "ok": True,
-                "layout": "legacy_flat",
-                "root_dir": udir,
-                "payload_dir": udir,
-                "generation_id": None,
-                "current": None,
-                "error_code": None,
-            }
-    return {
-        "ok": False,
-        "layout": "empty",
-        "root_dir": udir,
-        "payload_dir": None,
-        "generation_id": None,
-        "current": None,
-        "error_code": "no_published_generation",
-    }
-
-
-def _verify_existing_u_local_identity(
-    target_u_local_dir: Path,
-    *,
-    run_id: str,
-    lane: str,
-) -> None:
-    """Refuse overwriting an unrelated existing directory (MF#13 identity guard across CURRENT.json or legacy flat)."""
-    tdir = Path(target_u_local_dir)
-    if not tdir.exists():
-        return
-    if tdir.is_symlink() or not tdir.is_dir():
-        raise ValueError(f"Refusing non-directory or symlink u_local_dir: {tdir}")
-    current_p = tdir / CURRENT_POINTER_FILENAME
-    if current_p.exists() or current_p.is_symlink():
-        if current_p.is_symlink() or not current_p.is_file():
-            raise ValueError(f"Refusing to publish over invalid CURRENT.json: {current_p}")
-        cdoc = read_json_object(current_p)
-        if cdoc.get("schema") != U_LOCAL_CURRENT_SCHEMA:
-            raise ValueError(f"Refusing to publish over unknown CURRENT.json schema: {cdoc.get('schema')!r}")
-        if cdoc.get("run_id") != run_id or cdoc.get("lane") != lane:
-            raise ValueError(
-                f"Existing CURRENT.json identity mismatch: expected ({run_id!r}, {lane!r}), "
-                f"got ({cdoc.get('run_id')!r}, {cdoc.get('lane')!r})"
-            )
-        return
-    # Allow empty or revocation-only u-local directory (e.g. created before first publish)
-    entries = {child.name for child in tdir.iterdir()}
-    non_state_entries = entries - _REVOCATION_STATE_FILES - {GENERATIONS_DIRNAME}
-    if not non_state_entries:
-        return
-    urep_p = tdir / "U_REPORT.json"
-    if not urep_p.is_file() or urep_p.is_symlink():
-        raise ValueError(f"Refusing to publish into existing directory without U_REPORT.json or CURRENT.json: {tdir}")
-    udoc = read_json_object(urep_p)
-    if udoc.get("run_id") != run_id or udoc.get("lane") != lane:
-        raise ValueError(
-            f"Existing legacy U_REPORT.json identity mismatch: expected ({run_id!r}, {lane!r}), "
-            f"got ({udoc.get('run_id')!r}, {udoc.get('lane')!r})"
-        )
-
-
-def commit_u_local_generation(
-    staging_dir: Path,
-    target_u_local_dir: Path,
-    *,
-    run_id: str,
-    lane: str,
-    generation_id: str,
-    u_report: dict[str, Any],
-    confined_root: Path | None = None,
-    already_locked: bool = False,
-    chmod_parent: bool = False,
-    check_revocation: bool = True,
-) -> Path:
-    """Atomically commit an immutable generation into `<target_u_local_dir>/generations/<generation_id>/` and flip `CURRENT.json`.
-
-    - Never copies or mutates writable revocation state (`PUBLISH_STATE.json` / `REVOCATION_LEDGER.jsonl`) inside generations.
-    - Leaves `<target_u_local_dir>/PUBLISH_STATE.json` and prior `generations/<old_id>/` directories intact and immutable.
-    - Enforces `.u-local.publish.lock` exclusion, single-segment `generation_id`, 0700/0600 permissions, and identity checks.
-    """
-    gen_id = validate_single_segment(generation_id, "generation_id")
-    staging = Path(staging_dir)
-    target = Path(target_u_local_dir)
+def commit_u_local_generation(staging_dir: Path, target_u_local_dir: Path, *, run_id: str, lane: str, generation_id: str, u_report: dict[str, Any], confined_root: Path | None = None, already_locked: bool = False, chmod_parent: bool = False, check_revocation: bool = True) -> Path:
+    gid, staging, target = _c.validate_single_segment(generation_id, "generation_id"), Path(staging_dir), Path(target_u_local_dir)
     if confined_root is not None:
-        assert_confined_to(staging, confined_root, allow_missing_leaf=False)
-        assert_confined_to(target, confined_root, allow_missing_leaf=True)
-    for bad_state in _REVOCATION_STATE_FILES:
-        bad_p = staging / bad_state
-        if bad_p.exists() or bad_p.is_symlink():
-            raise ValueError(f"Immutable generation staging must not contain writable state file: {bad_state}")
-
-    _prepare_lock_parent(target.parent, confined_root=confined_root, chmod_parent=chmod_parent)
-    chmod_tree_private(staging)
-
-    lock_ctx = (
-        nullcontext()
-        if already_locked
-        else file_lock(publish_lock_path(target), confined_root=confined_root, chmod_parent=chmod_parent)
-    )
-    with lock_ctx:
-        _verify_existing_u_local_identity(target, run_id=run_id, lane=lane)
-        if check_revocation:
-            blk = publish_state_block_reason(
-                read_publish_state(target),
-                check_tree_revoked=True,
-                check_pending_cancelled=True,
-            )
-            if blk is not None:
-                raise PermissionError(f"u_local_publish_blocked:{blk}")
-
-        if not target.exists():
-            target.mkdir(mode=0o700, parents=False, exist_ok=False)
-            os.chmod(target, 0o700)
-        gens_root = target / GENERATIONS_DIRNAME
-        if gens_root.is_symlink():
-            raise ValueError(f"Refusing symlink generations dir: {gens_root}")
-        if not gens_root.exists():
-            gens_root.mkdir(mode=0o700, parents=False, exist_ok=False)
-            os.chmod(gens_root, 0o700)
-        elif not gens_root.is_dir():
-            raise ValueError(f"Non-directory generations path: {gens_root}")
-
-        gen_dir = gens_root / gen_id
-        if gen_dir.is_symlink():
-            raise ValueError(f"Refusing symlink generation dir: {gen_dir}")
-        if gen_dir.exists():
-            if not gen_dir.is_dir():
-                raise ValueError(f"Non-directory existing generation target: {gen_dir}")
-            existing_urep_p = gen_dir / "U_REPORT.json"
-            if existing_urep_p.is_symlink() or not existing_urep_p.is_file():
-                raise ValueError(f"Existing generation dir missing U_REPORT.json: {gen_dir}")
-            existing_urep = read_json_object(existing_urep_p)
-            if (
-                existing_urep.get("run_id") != run_id
-                or existing_urep.get("lane") != lane
-                or existing_urep.get("generation_id") != gen_id
-                or (
-                    u_report.get("artifact_manifest_digest")
-                    and existing_urep.get("artifact_manifest_digest") != u_report.get("artifact_manifest_digest")
-                )
-            ):
-                raise ValueError(f"Immutable generation collision mismatch for {gen_id!r}: {gen_dir}")
+        _c.assert_confined_to(staging, confined_root, allow_missing_leaf=False)
+        _c.assert_confined_to(target, confined_root, allow_missing_leaf=True)
+    if any((staging / b).exists() or (staging / b).is_symlink() for b in _REV_FILES): raise ValueError("Immutable generation staging must not contain writable state files")
+    _c._prepare_dir(target.parent, confined_root=confined_root, chmod_parent=chmod_parent)
+    _c.chmod_tree_private(staging)
+    with (nullcontext() if already_locked else _c.file_lock(_c.publish_lock_path(target), confined_root=confined_root, chmod_parent=chmod_parent)):
+        if target.exists():
+            if not _c.is_regular_dir(target): raise ValueError(f"Refusing non-directory or symlink u_local_dir: {target}")
+            if (cp := target / CURRENT_POINTER_FILENAME).exists() or cp.is_symlink():
+                cdoc = _c.read_json_object(cp) if _c.is_regular_file(cp) else {}
+                if cdoc.get("schema") != U_LOCAL_CURRENT_SCHEMA or cdoc.get("run_id") != run_id or cdoc.get("lane") != lane: raise ValueError(f"Existing CURRENT.json identity mismatch on {target}")
+            elif {c.name for c in target.iterdir()} - _REV_FILES - {GENERATIONS_DIRNAME}:
+                udoc = _c.read_json_object(target / "U_REPORT.json") if _c.is_regular_file(target / "U_REPORT.json") else {}
+                if udoc.get("run_id") != run_id or udoc.get("lane") != lane: raise ValueError(f"Existing legacy U_REPORT.json identity mismatch on {target}")
+        if check_revocation and (blk := publish_state_block_reason(read_publish_state(target), check_tree_revoked=True, check_pending_cancelled=True)): raise PermissionError(f"u_local_publish_blocked:{blk}")
+        for d in (target, target / GENERATIONS_DIRNAME):
+            if d.is_symlink() or (d.exists() and not d.is_dir()): raise ValueError(f"Invalid generation parent dir: {d}")
+            if not d.exists():
+                d.mkdir(mode=0o700, parents=False, exist_ok=False)
+                os.chmod(d, 0o700)
+        if (gdir := target / GENERATIONS_DIRNAME / gid).is_symlink(): raise ValueError(f"Refusing symlink generation dir: {gdir}")
+        if gdir.exists():
+            eu = _c.read_json_object(gdir / "U_REPORT.json") if gdir.is_dir() and _c.is_regular_file(gdir / "U_REPORT.json") else {}
+            if eu.get("run_id") != run_id or eu.get("lane") != lane or eu.get("generation_id") != gid or (u_report.get("artifact_manifest_digest") and eu.get("artifact_manifest_digest") != u_report.get("artifact_manifest_digest")): raise ValueError(f"Immutable generation collision mismatch for {gid!r}: {gdir}")
             shutil.rmtree(staging, ignore_errors=True)
-        else:
-            os.rename(staging, gen_dir)
+        else: os.rename(staging, gdir)
+        _c.atomic_write_json(target / CURRENT_POINTER_FILENAME, {"schema": U_LOCAL_CURRENT_SCHEMA, "generation_id": gid, "generation_rel": f"{GENERATIONS_DIRNAME}/{gid}", "run_id": run_id, "lane": lane, "attempt_id": u_report.get("attempt_id"), "artifact_manifest_digest": u_report.get("artifact_manifest_digest"), "status": u_report.get("status"), "updated_at_utc": _c.utc_now()}, mode=0o600, confined_root=target)
+        return gdir
 
-        current_doc = {
-            "schema": U_LOCAL_CURRENT_SCHEMA,
-            "generation_id": gen_id,
-            "generation_rel": f"{GENERATIONS_DIRNAME}/{gen_id}",
-            "run_id": run_id,
-            "lane": lane,
-            "attempt_id": u_report.get("attempt_id"),
-            "artifact_manifest_digest": u_report.get("artifact_manifest_digest"),
-            "status": u_report.get("status"),
-            "updated_at_utc": _utc_now(),
-        }
-        atomic_write_json(target / CURRENT_POINTER_FILENAME, current_doc, mode=0o600, confined_root=target)
-        return gen_dir
-
-
-def inspect_u_local_publication(
-    u_local_dir: Path,
-    *,
-    check_tree_auth: bool = False,
-) -> dict[str, Any]:
-    """Single authoritative read-only view of a `u-local` directory for brief, tree, materials, and assets (P0-3 / P1-1).
-
-    Acquires shared LOCK_SH on `.u-local.publish.lock`, reads the single revocation authority at `<u_local_dir>/PUBLISH_STATE.json`,
-    resolves `<u_local_dir>/CURRENT.json` (fail-closed if corrupt; legacy flat read-only only when absent), and applies uniform
-    revocation semantics across brief / tree / materials / assets matching Runner (`launch_memory.py`).
-    """
-    udir = Path(u_local_dir)
-    if udir.is_symlink() or not udir.is_dir():
-        return {
-            "ok": False,
-            "layout": "missing",
-            "root_dir": str(udir),
-            "payload_dir": None,
-            "generation_id": None,
-            "error_code": "u_local_dir_missing_or_symlink",
-            "publish_state": _default_publish_state(),
-            "parts": {
-                k: {"available": False, "path": None, "reason": "u_local_dir_missing_or_symlink"}
-                for k in ("brief", "tree", "materials", "assets")
-            },
-        }
-
-    with readonly_shared_lock(publish_lock_path(udir)):
-        pub_state = read_publish_state(udir)
-        gen = resolve_u_local_generation(udir, allow_legacy_flat=True)
-        global_rev = bool(pub_state.get("revoked") or pub_state.get("invalid_state_file"))
-        tree_rev = bool(global_rev or pub_state.get("tree_revoked"))
-        assets_rev = bool(global_rev or pub_state.get("assets_revoked"))
-
+def inspect_u_local_publication(u_local_dir: Path, *, check_tree_auth: bool = False) -> dict[str, Any]:
+    if not _c.is_regular_dir(udir := Path(u_local_dir)):
+        return {"ok": False, "layout": "missing", "root_dir": str(udir), "payload_dir": None, "generation_id": None, "error_code": "u_local_dir_missing_or_symlink", "publish_state": _def_state(), "parts": {k: {"available": False, "path": None, "reason": "u_local_dir_missing_or_symlink"} for k in ("brief", "tree", "materials", "assets")}}
+    with readonly_shared_lock(_c.publish_lock_path(udir)):
+        ps, gen = read_publish_state(udir), resolve_u_local_generation(udir, allow_legacy_flat=True)
+        grev = bool(ps.get("revoked") or ps.get("invalid_state_file"))
         if not gen["ok"] or gen["payload_dir"] is None:
             err = str(gen.get("error_code") or "no_published_generation")
-            return {
-                "ok": False,
-                "layout": gen.get("layout"),
-                "root_dir": str(udir),
-                "payload_dir": None,
-                "generation_id": gen.get("generation_id"),
-                "error_code": err,
-                "publish_state": pub_state,
-                "parts": {
-                    k: {"available": False, "path": None, "reason": "revoked" if global_rev else err}
-                    for k in ("brief", "tree", "materials", "assets")
-                },
-            }
-
+            return {"ok": False, "layout": gen.get("layout"), "root_dir": str(udir), "payload_dir": None, "generation_id": gen.get("generation_id"), "error_code": err, "publish_state": ps, "parts": {k: {"available": False, "path": None, "reason": "revoked" if grev else err} for k in ("brief", "tree", "materials", "assets")}}
         pdir = Path(gen["payload_dir"])
-        brief_p = pdir / "DEV_BRIEF_NEXT.md"
-        tree_p = pdir / "TREE_NEXT.md"
-        mat_p = pdir / "readonly_notes_bundle"
-        assets_p = pdir / "REUSABLE_ASSETS_MANIFEST.json"
-        pmeta_p = pdir / "PUBLISH_META.json"
+        bp, tp, mp, ap = pdir / "DEV_BRIEF_NEXT.md", pdir / "TREE_NEXT.md", pdir / "readonly_notes_bundle", pdir / "REUSABLE_ASSETS_MANIFEST.json"
+        b_ok, t_ex, t_auth = (not grev) and _c.is_regular_file(bp) and bp.stat().st_size > 0, _c.is_regular_file(tp) and tp.stat().st_size > 0, (not check_tree_auth or ((_c.read_regular_json(pdir / "PUBLISH_META.json") or {}).get("publish_authorized") is True))
+        t_ok, m_ok, a_ok = (not grev and not ps.get("tree_revoked")) and t_ex and t_auth, (not grev) and _c.is_regular_dir(mp) and any(mp.iterdir()) and not any(c.is_symlink() for c in mp.rglob("*")), (not grev and not ps.get("assets_revoked")) and _c.is_regular_file(ap)
+        return {"ok": not grev, "layout": gen["layout"], "root_dir": str(udir), "payload_dir": str(pdir), "generation_id": gen["generation_id"], "error_code": "revoked" if grev else None, "publish_state": ps, "parts": {"brief": {"available": b_ok, "path": str(bp) if b_ok else None, "reason": None if b_ok else ("revoked" if grev else "missing_brief")}, "tree": {"available": t_ok, "path": str(tp) if t_ok else None, "reason": None if t_ok else ("revoked" if grev else "tree_revoked" if ps.get("tree_revoked") else "missing_tree" if not t_ex else "tree_not_publish_authorized")}, "materials": {"available": m_ok, "path": str(mp) if m_ok else None, "reason": None if m_ok else ("revoked" if grev else "missing_materials")}, "assets": {"available": a_ok, "path": str(ap) if a_ok else None, "reason": None if a_ok else ("revoked" if grev else "assets_revoked" if ps.get("assets_revoked") else "missing_assets")}}}
 
-        brief_ok = (not global_rev) and brief_p.is_file() and (not brief_p.is_symlink()) and brief_p.stat().st_size > 0
-        brief_reason = None if brief_ok else ("revoked" if global_rev else "missing_brief")
+def record_attempt_post_run_receipt(receipt_root: Path, *, run_id: str, attempt_id: str, auto_u_local: dict[str, Any], tree_writeback: dict[str, Any], save_assets: dict[str, Any], notify: dict[str, Any], executor: str = "board_hook", confined_root: Path | None = None) -> Path:
+    _c.validate_single_segment(run_id, "run_id")
+    _c.validate_single_segment(attempt_id, "attempt_id")
+    if confined_root is not None: _c.assert_confined_to(Path(receipt_root), confined_root, allow_missing_leaf=True)
+    rdir = _c.ensure_private_dir(Path(receipt_root) / "POST_RUN_RECEIPTS", confined_root=confined_root)
+    _c.atomic_write_json(out := rdir / f"{attempt_id}.json", {"schema": ATTEMPT_RECEIPT_SCHEMA, "recorded_at_utc": _c.utc_now(), "run_id": run_id, "attempt_id": attempt_id, "executor": str(executor or "board_hook"), "items": {"auto_u_local": dict(auto_u_local), "tree_writeback": dict(tree_writeback), "save_assets": dict(save_assets), "notify": dict(notify)}}, mode=0o600, confined_root=rdir)
+    return out
 
-        tree_auth_ok = True
-        if check_tree_auth:
-            tree_auth_ok = False
-            if pmeta_p.is_file() and not pmeta_p.is_symlink():
-                try:
-                    tree_auth_ok = read_json_object(pmeta_p).get("publish_authorized") is True
-                except Exception:
-                    tree_auth_ok = False
-        tree_exists = tree_p.is_file() and (not tree_p.is_symlink()) and tree_p.stat().st_size > 0
-        tree_ok = (not tree_rev) and tree_exists and tree_auth_ok
-        if tree_ok:
-            tree_reason = None
-        elif global_rev:
-            tree_reason = "revoked"
-        elif pub_state.get("tree_revoked"):
-            tree_reason = "tree_revoked"
-        elif not tree_exists:
-            tree_reason = "missing_tree"
-        else:
-            tree_reason = "tree_not_publish_authorized"
-
-        mat_exists = (
-            mat_p.is_dir()
-            and not mat_p.is_symlink()
-            and any(mat_p.iterdir())
-            and not any(child.is_symlink() for child in mat_p.rglob("*"))
-        )
-        mat_ok = (not global_rev) and mat_exists
-        mat_reason = None if mat_ok else ("revoked" if global_rev else "missing_materials")
-
-        assets_exists = assets_p.is_file() and not assets_p.is_symlink()
-        assets_ok = (not assets_rev) and assets_exists
-        assets_reason = None if assets_ok else ("revoked" if global_rev else ("assets_revoked" if pub_state.get("assets_revoked") else "missing_assets"))
-
-        return {
-            "ok": not global_rev,
-            "layout": gen["layout"],
-            "root_dir": str(udir),
-            "payload_dir": str(pdir),
-            "generation_id": gen["generation_id"],
-            "error_code": "revoked" if global_rev else None,
-            "publish_state": pub_state,
-            "parts": {
-                "brief": {"available": brief_ok, "path": str(brief_p) if brief_ok else None, "reason": brief_reason},
-                "tree": {"available": tree_ok, "path": str(tree_p) if tree_ok else None, "reason": tree_reason},
-                "materials": {"available": mat_ok, "path": str(mat_p) if mat_ok else None, "reason": mat_reason},
-                "assets": {"available": assets_ok, "path": str(assets_p) if assets_ok else None, "reason": assets_reason},
-            },
-        }
-
-
-def record_attempt_post_run_receipt(
-    receipt_root: Path,
-    *,
-    run_id: str,
-    attempt_id: str,
-    auto_u_local: dict[str, Any],
-    tree_writeback: dict[str, Any],
-    save_assets: dict[str, Any],
-    notify: dict[str, Any],
-    executor: str = "board_hook",
-    confined_root: Path | None = None,
-) -> Path:
-    """Write a per-attempt itemized post-run receipt without modifying any frozen run file."""
-    validate_single_segment(run_id, "run_id")
-    validate_single_segment(attempt_id, "attempt_id")
-    root = Path(receipt_root)
-    if confined_root is not None:
-        assert_confined_to(root, confined_root, allow_missing_leaf=True)
-    receipts_dir = root / "POST_RUN_RECEIPTS"
-    ensure_private_dir(receipts_dir, confined_root=confined_root)
-    out_path = receipts_dir / f"{attempt_id}.json"
-    doc = {
-        "schema": ATTEMPT_RECEIPT_SCHEMA,
-        "recorded_at_utc": _utc_now(),
-        "run_id": run_id,
-        "attempt_id": attempt_id,
-        "executor": str(executor or "board_hook"),
-        "items": {
-            "auto_u_local": dict(auto_u_local),
-            "tree_writeback": dict(tree_writeback),
-            "save_assets": dict(save_assets),
-            "notify": dict(notify),
-        },
-    }
-    atomic_write_json(out_path, doc, mode=0o600, confined_root=receipts_dir)
-    return out_path
-
-
-def list_selectable_reusable_assets(
-    u_local_dir: Path,
-    *,
-    expected_lane: str = "live",
-    expected_ruler_id: str | None = None,
-) -> dict[str, Any]:
-    """Read-only inspection of selectable reusable assets from a published U-Local directory.
-
-    Enforces:
-    - Live lane only (research_dev / rsi_research / traffic never selectable for live).
-    - Respects `save_assets_enabled=False` and `PUBLISH_STATE.json` revocations.
-    - Cross-checks `T0_PROMOTION.json` so unverified candidates never masquerade as promoted T0.
-    """
-    udir = Path(u_local_dir)
-    if not udir.is_dir() or udir.is_symlink():
-        return {
-            "selectable": False,
-            "reason": "u_local_dir_missing_or_symlink",
-            "assets": [],
-            "publish_state": _default_publish_state(),
-        }
-
-    with readonly_shared_lock(publish_lock_path(udir)):
-        pub_state = read_publish_state(udir)
-        if pub_state.get("assets_revoked") or pub_state.get("revoked"):
-            return {
-                "selectable": False,
-                "reason": "assets_revoked",
-                "assets": [],
-                "publish_state": pub_state,
-            }
-
-        gen = resolve_u_local_generation(udir, allow_legacy_flat=True)
-        if not gen["ok"] or gen["payload_dir"] is None:
-            return {
-                "selectable": False,
-                "reason": str(gen.get("error_code") or "no_published_generation"),
-                "assets": [],
-                "publish_state": pub_state,
-            }
+def list_selectable_reusable_assets(u_local_dir: Path, *, expected_lane: str = "live", expected_ruler_id: str | None = None) -> dict[str, Any]:
+    _no = lambda r, ps: {"selectable": False, "reason": r, "assets": [], "publish_state": ps}
+    if not _c.is_regular_dir(udir := Path(u_local_dir)): return _no("u_local_dir_missing_or_symlink", _def_state())
+    with readonly_shared_lock(_c.publish_lock_path(udir)):
+        ps, gen = read_publish_state(udir), resolve_u_local_generation(udir, allow_legacy_flat=True)
+        if ps.get("assets_revoked") or ps.get("revoked"): return _no("assets_revoked", ps)
+        if not gen["ok"] or gen["payload_dir"] is None: return _no(str(gen.get("error_code") or "no_published_generation"), ps)
         pdir = Path(gen["payload_dir"])
-
-        manifest_p = pdir / "REUSABLE_ASSETS_MANIFEST.json"
-        if not manifest_p.is_file() or manifest_p.is_symlink():
-            return {
-                "selectable": False,
-                "reason": "missing_reusable_assets_manifest",
-                "assets": [],
-                "publish_state": pub_state,
-            }
-        try:
-            manifest = read_json_object(manifest_p)
-        except Exception:
-            return {
-                "selectable": False,
-                "reason": "invalid_reusable_assets_manifest",
-                "assets": [],
-                "publish_state": pub_state,
-            }
-
-        lane = str(manifest.get("lane") or "")
-        task = str(manifest.get("task") or "")
-        if lane != expected_lane or lane != "live" or task in UNSUPPORTED_MEMORY_TASKS:
-            return {
-                "selectable": False,
-                "reason": "unsupported_lane_or_task",
-                "assets": [],
-                "publish_state": pub_state,
-            }
-        if manifest.get("allow_live_export") is not True:
-            return {
-                "selectable": False,
-                "reason": "live_export_disallowed",
-                "assets": [],
-                "publish_state": pub_state,
-            }
-        if manifest.get("save_assets_enabled") is not True or manifest.get("selectable_for_next_run") is not True:
-            return {
-                "selectable": False,
-                "reason": str(manifest.get("disabled_reason") or "save_assets_disabled"),
-                "assets": [],
-                "publish_state": pub_state,
-            }
-        urep_p = pdir / "U_REPORT.json"
-        if urep_p.is_symlink():
-            return {
-                "selectable": False,
-                "reason": "invalid_u_report",
-                "assets": [],
-                "publish_state": pub_state,
-            }
-        if urep_p.is_file():
-            try:
-                urep_doc = read_json_object(urep_p)
-            except Exception:
-                return {
-                    "selectable": False,
-                    "reason": "invalid_u_report",
-                    "assets": [],
-                    "publish_state": pub_state,
-                }
-            if urep_doc.get("save_assets_enabled") is not True or urep_doc.get("selectable_for_next_run") is not True:
-                return {
-                    "selectable": False,
-                    "reason": "report_assets_not_authorized",
-                    "assets": [],
-                    "publish_state": pub_state,
-                }
-
-        manifest_ruler = manifest.get("semantic_ruler_id")
-        if expected_ruler_id is not None:
-            if not isinstance(manifest_ruler, str) or not manifest_ruler.strip():
-                return {
-                    "selectable": False,
-                    "reason": "ruler_missing",
-                    "assets": [],
-                    "publish_state": pub_state,
-                }
-            if manifest_ruler.strip() != expected_ruler_id:
-                return {
-                    "selectable": False,
-                    "reason": "ruler_mismatch",
-                    "assets": [],
-                    "publish_state": pub_state,
-                }
-
-        # Cross-verify promotion state against T0_PROMOTION.json (never let unverified masquerade as promoted!)
-        promo_action = "unknown"
-        promoted_cid: str | None = None
-        t0p_path = pdir / "T0_PROMOTION.json"
-        if t0p_path.is_file() and not t0p_path.is_symlink():
-            try:
-                t0p = read_json_object(t0p_path)
-                promo_action = str(t0p.get("action") or "unknown")
-                pc = t0p.get("promoted_candidate")
-                if promo_action == "promote" and isinstance(pc, dict) and isinstance(pc.get("candidate_id"), str):
-                    promoted_cid = pc["candidate_id"]
-            except Exception:
-                promo_action = "unreadable"
-
-        raw_assets = manifest.get("assets")
-        if not isinstance(raw_assets, list):
-            return {
-                "selectable": False,
-                "reason": "invalid_assets_list",
-                "assets": [],
-                "publish_state": pub_state,
-            }
-
-        projected: list[dict[str, Any]] = []
-        for row in raw_assets:
-            if not isinstance(row, dict):
-                continue
-            cid = str(row.get("candidate_id") or "")
-            if not cid:
-                continue
-            is_promoted = bool(promo_action == "promote" and promoted_cid is not None and cid == promoted_cid)
-            projected.append(
-                {
-                    **row,
-                    "is_promoted_t0": is_promoted,
-                    "promotion_verified": is_promoted,
-                    "promotion_action": promo_action,
-                    "selection_role": "promoted_t0" if is_promoted else "verified_candidate_only",
-                    "manifest_role": "candidate_index_only",
-                }
-            )
-
-        return {
-            "selectable": True,
-            "reason": "ok",
-            "run_id": manifest.get("run_id"),
-            "generation_id": gen.get("generation_id"),
-            "layout": gen.get("layout"),
-            "semantic_ruler_id": manifest_ruler,
-            "manifest_role": "candidate_index_only",
-            "save_assets_enabled": True,
-            "assets": projected,
-            "publish_state": pub_state,
-        }
+        if not _c.is_regular_file(mp := pdir / "REUSABLE_ASSETS_MANIFEST.json") or (man := _c.read_regular_json(mp)) is None:
+            return _no("missing_reusable_assets_manifest" if not _c.is_regular_file(mp) else "invalid_reusable_assets_manifest", ps)
+        up, ud, mr = pdir / "U_REPORT.json", _c.read_regular_json(pdir / "U_REPORT.json") if _c.is_regular_file(pdir / "U_REPORT.json") else None, man.get("semantic_ruler_id")
+        if rsn := next((r for b, r in ((str(man.get("lane") or "") != expected_lane or str(man.get("lane") or "") != "live" or str(man.get("task") or "") in UNSUPPORTED_MEMORY_TASKS, "unsupported_lane_or_task"), (man.get("allow_live_export") is not True, "live_export_disallowed"), (man.get("save_assets_enabled") is not True or man.get("selectable_for_next_run") is not True, str(man.get("disabled_reason") or "save_assets_disabled")), (up.is_symlink() or (up.is_file() and ud is None), "invalid_u_report"), (isinstance(ud, dict) and (ud.get("save_assets_enabled") is not True or ud.get("selectable_for_next_run") is not True), "report_assets_not_authorized"), (expected_ruler_id is not None and (not isinstance(mr, str) or not mr.strip()), "ruler_missing"), (expected_ruler_id is not None and isinstance(mr, str) and mr.strip() != expected_ruler_id, "ruler_mismatch"), (not isinstance(man.get("assets"), list), "invalid_assets_list")) if b), None):
+            return _no(rsn, ps)
+        t0p = _c.read_regular_json(pdir / "T0_PROMOTION.json")
+        p_act = str(t0p.get("action") or "unknown") if isinstance(t0p, dict) else ("unreadable" if (pdir / "T0_PROMOTION.json").is_file() else "unknown")
+        pc = t0p.get("promoted_candidate") if isinstance(t0p, dict) else None
+        pcid = pc["candidate_id"] if (p_act == "promote" and isinstance(pc, dict) and isinstance(pc.get("candidate_id"), str)) else None
+        proj = [{**r, "is_promoted_t0": (isp := bool(p_act == "promote" and pcid and str(r.get("candidate_id") or "") == pcid)), "promotion_verified": isp, "promotion_action": p_act, "selection_role": "promoted_t0" if isp else "verified_candidate_only", "manifest_role": "candidate_index_only"} for r in man["assets"] if isinstance(r, dict) and str(r.get("candidate_id") or "")]
+        return {"selectable": True, "reason": "ok", "run_id": man.get("run_id"), "generation_id": gen.get("generation_id"), "layout": gen.get("layout"), "semantic_ruler_id": mr, "manifest_role": "candidate_index_only", "save_assets_enabled": True, "assets": proj, "publish_state": ps}

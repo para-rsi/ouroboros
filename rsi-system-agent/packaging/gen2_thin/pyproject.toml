@@ -5,19 +5,20 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gen2-thin"
 version = "0.1.7"
-description = "Pure-plumbing Gen 2 Docker, frozen Pi 1.8.0 executor, SQLite WAL budget, ModelRelay, telemetry export, and U-Local base"
+description = "Pure-plumbing Gen 2 Docker, frozen Pi 1.10.0 executor, SQLite WAL budget, ModelRelay, telemetry export, and U-Local base"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.scripts]
 gen2-thin-cli = "gen2_thin.cli:main"
+ouroboros-core-cli = "ouroboros_core.cli:main"
 
 [tool.setuptools]
-packages = ["gen2_thin"]
-package-dir = { gen2_thin = "../../integrations/gen2_thin" }
+packages = ["ouroboros_core", "gen2_thin"]
+package-dir = { ouroboros_core = "../../integrations/ouroboros_core", gen2_thin = "../../integrations/gen2_thin" }
 
 [tool.setuptools.exclude-package-data]
-gen2_thin = ["platform.py"]
+ouroboros_core = ["platform.py"]
 
 [tool.setuptools.package-data]
-gen2_thin = ["pi_extensions/*.ts", "pi_extensions/*.mjs"]
+ouroboros_core = ["pi_extensions/*.ts", "pi_extensions/*.mjs"]

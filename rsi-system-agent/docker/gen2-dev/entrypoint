@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 mkdir -p /scratch/home /tmp /var/tmp "$TMPDIR" "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$PIP_CACHE_DIR"
+PI_RUNTIME_DIR="${RSI_PI_RUNTIME_DIR:-/mnt/zt/disk4/runtimes/pi-1.10.0}"
 if [ "${GEN2_MODEL_ONLY:-0}" = "1" ]; then
-    export PATH="/mnt/zt/disk4/runtimes/pi-1.8.0/bin:$PATH"
+    export PATH="$PI_RUNTIME_DIR/bin:$PATH"
     export PI_CODING_AGENT_DIR=/scratch/pi
     export PI_OFFLINE=1
     if [ -f /inputs/gen2/models.json ]; then
@@ -36,7 +37,7 @@ else
         export PATH="$CUDA_HOME/bin:$PATH"
     fi
 fi
-export PATH="/scratch/venv/bin:/mnt/zt/disk4/runtimes/pi-1.8.0/bin:$PATH"
+export PATH="/scratch/venv/bin:$PI_RUNTIME_DIR/bin:$PATH"
 export VIRTUAL_ENV=/scratch/venv
 export PI_CODING_AGENT_DIR=/scratch/pi
 export PI_OFFLINE=1

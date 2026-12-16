@@ -1,5 +1,6 @@
 import { experimentLink } from "./experiments.js?v=20261213-336-337";
 import {
+  classifyPiUltraStatus,
   defaultQuotaReserve,
   escapeHtml,
   extractGen2Scores,
@@ -151,6 +152,7 @@ export function syncServerViewsToState(st, serverViews) {
 export function createInitialLauncherState() {
   return {
     catalog: null,
+    piUltraStatus: null,
     jobsData: null,
     alertsData: { unread_count: 0, alerts: [] },
     templates: [],
@@ -678,6 +680,37 @@ function resolveEffectiveDeliveryMode(target, sp, selectedSources, rawMode) {
   return { mode: "best_selected", dirInfo, forcedManual: false };
 }
 
+function getModelEffortConstraints(st, rawModel) {
+  const raw = String(rawModel || "").trim();
+  if (!raw) return null;
+  const prCat = st && st.catalog && st.catalog.pool_routing_catalog;
+  const aliases = (prCat && prCat.model_aliases) || {};
+  const canon = aliases[raw.toLowerCase()] || raw;
+  const spec = prCat && prCat.model_specs && prCat.model_specs[canon];
+  if (spec && Array.isArray(spec.reasoning_efforts) && spec.reasoning_efforts.length) {
+    if (!spec.reasoning_efforts.includes("none")) {
+      return {
+        efforts: spec.reasoning_efforts,
+        defaultEffort: spec.default_reasoning_effort || spec.reasoning_efforts[0],
+      };
+    }
+    return null;
+  }
+  if (canon.toLowerCase() === "deepseek-v4.1-flash-1214") {
+    return { efforts: ["low", "high", "max"], defaultEffort: "low" };
+  }
+  return null;
+}
+
+function normalizeEffortForModel(st, rawModel, effort) {
+  const cons = getModelEffortConstraints(st, rawModel);
+  if (!cons) return effort;
+  const low = String(effort || "").trim().toLowerCase();
+  if (cons.efforts.includes(low)) return low;
+  if (low === "xhigh" && cons.efforts.includes("high")) return "high";
+  return cons.defaultEffort || "low";
+}
+
 function getParamOptions(st, param, target) {
   if (!target) return param.options || [];
   const caps = target.capabilities || {};
@@ -698,25 +731,51 @@ function getParamOptions(st, param, target) {
     }
     return baseOpts;
   }
-  if (target.line === "darvin" && ["dr_default_provider", "dr_allowed_providers"].includes(param.key))
-    return (param.options || []).filter(o => o.value !== "gemini_chat");
+  if (["dr_default_provider", "dr_allowed_providers"].includes(param.key)) {
+    const supported = target.capabilities?.supported_dr_providers;
+    if (Array.isArray(supported) && supported.length) {
+      return (param.options || []).filter((o) => supported.includes(o.value));
+    }
+    if (target.line === "darvin") {
+      return (param.options || []).filter((o) => o.value !== "gemini_chat" && o.value !== "gpt_researcher");
+    }
+  }
   if (param.key === "subagent_model") {
     const primary = getEffectiveValue(st, target, {key: "model"});
     const allowed = target.line === "kaggle" ? getSelectedStartpoint(st, target)?.allowed_models
-      : primary === "gpt-6.3-astra" ? ["phanrouter-deepseek-v4.1-flash-1017", "phanrouter-PR-O-6.2-sol"] : null;
-    return (param.options || []).map(o => {
+      : primary === "gpt-6.3-astra"
+        ? ["phanrouter-deepseek-v4.1-flash-1017", "phanrouter-PR-O-6.2-sol"]
+        : null;
+    const baseOpts = target.line === "darvin"
+      ? (param.options || []).filter((o) => o.value !== "deepseek-v4.1-flash-1214" && o.value !== "phanrouter-deepseek-v4.1-flash-1214")
+      : (param.options || []);
+    return baseOpts.map(o => {
       const why = allowed?.length && !allowed.includes(o.value) ? "契约未授权"
         : o.value === primary && (target.line === "darvin" || getEffectiveValue(st, target, {key:"subagent_upstream"}) === "gateway")
           ? "独立网关不能与主控同名" : "";
       return why ? {...o, disabled: true, label: o.label + " · " + why} : o;
     });
   }
+  if (param.key === "thinking" || param.key === "subagent_thinking") {
+    const activeModel = getEffectiveValue(st, target, {
+      key: param.key === "thinking" ? "model" : "subagent_model",
+      default: "",
+    });
+    const cons = getModelEffortConstraints(st, activeModel);
+    if (cons) {
+      return cons.efforts.map((e) => ({ value: e, label: e }));
+    }
+    return param.options || [];
+  }
   if (param.key === "model") {
     const eligible = getSelectedStartpoint(st, target)?.astra63 &&
       getEffectiveStartMode(st, target) !== "resume" &&
       getEffectiveValue(st, target, { key: "quota_policy", default: "pause" }) === "pause" &&
       getEffectiveValue(st, target, { key: "auth_mode", default: "gateway" }) === "subscription";
-    const options = (param.options || []).map(o => o.value !== "gpt-6.3-astra" || eligible ? o : {
+    const baseModelOpts = target.line === "darvin"
+      ? (param.options || []).filter((o) => o.value !== "deepseek-v4.1-flash-1214" && o.value !== "phanrouter-deepseek-v4.1-flash-1214")
+      : (param.options || []);
+    const options = baseModelOpts.map(o => o.value !== "gpt-6.3-astra" || eligible ? o : {
       ...o, label:"gpt-6.3-astra · 需已绑定的订阅新轮和 pause 策略", disabled:true
     });
     const sp = getSelectedStartpoint(st, target);
@@ -1069,7 +1128,7 @@ export function validateGpuBorrowMinFree(st, target) {
 }
 
 function normalizeLauncherTemplateValue(key, value) {
-  const normalizeProvider = (name) => name === "chatgpt" ? "chatgpt_dr" : name === "gemini" ? "gemini_dr" : name;
+  const normalizeProvider = (name) => name === "chatgpt" ? "chatgpt_dr" : name === "gemini" ? "gemini_dr" : (name === "gptr" || name === "gpt-researcher") ? "gpt_researcher" : name;
   if (key === "dr_default_provider") return normalizeProvider(value);
   if (Array.isArray(value)) return key === "dr_allowed_providers" ? value.map(normalizeProvider) : [...value];
   return value;
@@ -1280,13 +1339,22 @@ function getEffectiveValue(st, target, param) {
     }
   }
   const defVal = getDefaultValue(st, target, param);
+  let resolvedVal;
   if (st.mode === "manual") {
-    if (Object.prototype.hasOwnProperty.call(st.overrides, param.key)) return st.overrides[param.key];
-    if (Object.prototype.hasOwnProperty.call(st.values, param.key)) return st.values[param.key];
-    return defVal;
+    if (Object.prototype.hasOwnProperty.call(st.overrides, param.key)) resolvedVal = st.overrides[param.key];
+    else if (Object.prototype.hasOwnProperty.call(st.values, param.key)) resolvedVal = st.values[param.key];
+    else resolvedVal = defVal;
+  } else {
+    resolvedVal = Object.prototype.hasOwnProperty.call(st.overrides, param.key) ? st.overrides[param.key] : defVal;
   }
-  if (Object.prototype.hasOwnProperty.call(st.overrides, param.key)) return st.overrides[param.key];
-  return defVal;
+  if (param.key === "thinking" || param.key === "subagent_thinking") {
+    const activeModel = getEffectiveValue(st, target, {
+      key: param.key === "thinking" ? "model" : "subagent_model",
+      default: "",
+    });
+    return normalizeEffortForModel(st, activeModel, resolvedVal);
+  }
+  return resolvedVal;
 }
 
 function normCompareVal(val, param) {
@@ -1561,7 +1629,7 @@ function renderAlertsStrip(alertsData, nowEpoch) {
     </div>`;
 }
 
-function renderServiceStrip(services) {
+function renderServiceStrip(services, piUltraStatus = null) {
   if (!services) return "";
   const items = [
     {
@@ -1596,12 +1664,28 @@ function renderServiceStrip(services) {
         "不可用",
     },
   ];
+  const livePiUltra =
+    piUltraStatus && typeof piUltraStatus === "object"
+      ? piUltraStatus
+      : services.pi_ultra && typeof services.pi_ultra === "object"
+      ? services.pi_ultra
+      : null;
+  if (livePiUltra) {
+    const piInfo = classifyPiUltraStatus(livePiUltra);
+    items.push({
+      svc: "pi-ultra",
+      label: "Pi Google AI Ultra",
+      cls: piInfo.level === "ok" ? "is-ok" : piInfo.level === "crit" ? "is-crit" : "is-warn",
+      txt: piInfo.shortText,
+      title: piInfo.tooltip,
+    });
+  }
   return `
     <div class="ln-svc-strip mono">
       ${items
         .map(
           (it) => `
-        <span class="ln-svc-pill ${it.ok ? "is-ok" : "is-warn"}">
+        <span class="ln-svc-pill ${it.cls || (it.ok ? "is-ok" : "is-warn")}"${it.svc ? ` data-svc="${escapeHtml(it.svc)}"` : ""}${it.title ? ` title="${escapeHtml(it.title)}"` : ""}>
           <i class="ln-dot"></i>
           <span>${escapeHtml(it.label)}</span>
           <strong>${escapeHtml(it.txt)}</strong>
@@ -1865,7 +1949,10 @@ function renderParamField(st, target, param) {
   const editable = st.mode === "manual" || st.unlockedInDefault.has(param.key) || overridden || directlyEditable;
   const opts = getParamOptions(st, param, target);
   const effValForRender =
-    (param.key === "subagent_route_mode" || param.key === "judge_route_mode") &&
+    (param.key === "subagent_route_mode" ||
+      param.key === "judge_route_mode" ||
+      param.key === "thinking" ||
+      param.key === "subagent_thinking") &&
     opts.length &&
     !opts.some((o) => o.value === eff)
       ? opts[0].value
@@ -4787,6 +4874,19 @@ function bindDelegatedLauncherEvents(container) {
         syncResumeGpuBorrowValues(st, target);
       }
 
+      if (key === "model" || key === "subagent_model") {
+        const thinkKey = key === "model" ? "thinking" : "subagent_thinking";
+        const cons = getModelEffortConstraints(st, val);
+        if (cons && (target.supported_params || []).includes(thinkKey)) {
+          const curThink = getEffectiveValue(st, target, { key: thinkKey, default: cons.defaultEffort });
+          const safeThink = normalizeEffortForModel(st, val, curThink);
+          st.values[thinkKey] = safeThink;
+          if (Object.prototype.hasOwnProperty.call(st.overrides, thinkKey)) {
+            st.overrides[thinkKey] = safeThink;
+          }
+        }
+      }
+
       if (target.line === "darvin" && (key === "model" || key === "auth_mode") &&
           (getEffectiveValue(st, target, {key:"auth_mode"}) !== "subscription" ||
            getEffectiveValue(st, target, {key:"model"}) !== "gpt-6.3-astra")) {
@@ -5009,7 +5109,7 @@ export function renderLauncher(container, st, handlers, nowEpoch) {
         </div>
         ${renderAuthBar(st.auth)}
         ${renderAlertsStrip(st.alertsData, nowEpoch)}
-        ${renderServiceStrip(st.catalog.services)}
+        ${renderServiceStrip(st.catalog.services, st.piUltraStatus)}
         ${
           st.toast
             ? `<div class="ln-toast is-${escapeHtml(st.toast.kind || "ok")} mono">

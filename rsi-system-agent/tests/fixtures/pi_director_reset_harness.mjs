@@ -1,6 +1,6 @@
 #!/mnt/zt/disk4/runtimes/node-v24.21.0/bin/node
 /**
- * #357 P Offline Acceptance Harness for Real Pi 1.8.0 + Gen 2 Director SDK Driver
+ * #357 P Offline Acceptance Harness for Real Pi 1.10.0 + Gen 2 Director SDK Driver
  *
  * Exercises the real `integrations/gen2_thin/pi_extensions/director.mjs` subprocess
  * and real Gen 2 extensions (`async-runtime.ts`, `async-subagent.ts`,
@@ -24,7 +24,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "../..");
-const EXT_DIR = path.join(REPO_ROOT, "integrations", "gen2_thin", "pi_extensions");
+const EXT_DIR = path.join(REPO_ROOT, "integrations", "ouroboros_core", "pi_extensions");
 
 const DIRECTOR_MJS = path.join(EXT_DIR, "director.mjs");
 const EXT_ASYNC_RUNTIME = path.join(EXT_DIR, "async-runtime.ts");
@@ -35,10 +35,11 @@ const EXT_OUTPUT_TRUNCATION = path.join(EXT_DIR, "output-truncation.ts");
 const NODE_BIN = fs.existsSync("/mnt/zt/disk4/runtimes/node-v24.21.0/bin/node")
 	? "/mnt/zt/disk4/runtimes/node-v24.21.0/bin/node"
 	: process.execPath;
-const PI_BIN = process.env.GEN2_PI_CLI_BIN || "/mnt/zt/disk4/runtimes/pi-1.8.0/bin/pi";
+const PI_RUNTIME_DIR = (process.env.RSI_PI_RUNTIME_DIR || "").trim() || "/mnt/zt/disk4/runtimes/pi-1.10.0";
+const PI_BIN = process.env.GEN2_PI_CLI_BIN || `${PI_RUNTIME_DIR}/bin/pi`;
 const PI_DIST_DIR =
 	process.env.GEN2_PI_DIST_DIR ||
-	"/mnt/zt/disk4/runtimes/pi-1.8.0/node_modules/@earendil-works/pi-coding-agent/dist";
+	`${PI_RUNTIME_DIR}/node_modules/@earendil-works/pi-coding-agent/dist`;
 
 // ============================================================================
 // Local Synthetic OpenAI-Completions SSE Server
@@ -1494,7 +1495,7 @@ async function main() {
 		startedAt,
 		finishedAt: new Date().toISOString(),
 		nodeVersion: process.version,
-		piVersion: "1.8.0",
+		piVersion: JSON.parse(fs.readFileSync(path.join(PI_DIST_DIR, "../package.json"), "utf-8")).version,
 		directorPath: DIRECTOR_MJS,
 		allPassed,
 		results,

@@ -776,6 +776,14 @@ button, input, select { font-family: inherit; color: inherit; }
   white-space: nowrap;
   flex: none;
 }
+.topbar-pills {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 100%;
+}
 .phanthy-quota-pill {
   margin-left: auto;
   display: inline-flex;
@@ -791,6 +799,12 @@ button, input, select { font-family: inherit; color: inherit; }
   white-space: nowrap;
   flex: none;
   max-width: 100%;
+}
+.topbar-pills .phanthy-quota-pill {
+  margin-left: 0;
+}
+.pi-ultra-pill {
+  cursor: pointer;
 }
 .phanthy-quota-pill .pq-dot {
   width: 6px;
@@ -6843,6 +6857,13 @@ tr.champ-row { background: color-mix(in srgb, var(--rb-ok-bright) 5%, transparen
 }
 .ln-svc-pill.is-ok .ln-dot {
   background: var(--rb-ok-bright);
+}
+.ln-svc-pill.is-crit {
+  border-color: var(--rb-crit, #ef4444);
+  color: var(--rb-crit, #ef4444);
+}
+.ln-svc-pill.is-crit .ln-dot {
+  background: var(--rb-crit-bright, var(--rb-crit, #ef4444));
 }
 .ln-toast {
   margin-top: 10px;

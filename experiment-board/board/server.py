@@ -1,63 +1,57 @@
-"""Read-only HTTP server exposing JSON REST APIs and static ESM frontend."""
+"""HTTP server exposing JSON REST APIs and static ESM frontend."""
 
 from __future__ import annotations
 
-import gzip
-import hmac
-import ipaddress
-import json
-import mimetypes
-import socket
-import urllib.parse
+import contextlib, gzip, hmac, ipaddress, json, mimetypes, socket, urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from board.bundle_inspector import inspect_launcher_bundle, read_launcher_bundle_file
 from board.cache import BoardStateStore
-from board.experiments import ExperimentIndex
 from board.config import BoardConfig, is_loopback_host, load_operator_token
+from board.ouroboros import inspect_launcher_bundle, read_launcher_bundle_file
+from board.ledger import ExperimentIndex
+from board.pi_ultra import PiUltraStatusService
 from board.quota import PhanthyQuotaService
 
-_EXTRA_MIME = {
-    ".html": "text/html; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".mjs": "application/javascript; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-    ".svg": "image/svg+xml",
-    ".png": "image/png",
-    ".ico": "image/x-icon",
-}
+_MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".mjs": "application/javascript; charset=utf-8", ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
+_LARGE_POST = {"/api/launcher/preflight", "/api/launcher/start", "/api/launcher/views", "/api/launcher/templates"}
+_LAUNCHER_POST = {"/api/launcher/views": ("save_view", "save_view_failed"), "/api/launcher/views/delete": ("delete_view", "delete_view_failed"), "/api/launcher/templates": ("save_template", "save_template_failed"), "/api/launcher/templates/delete": ("delete_template", "delete_template_failed"), "/api/launcher/alerts/read": ("mark_alerts_read", "alerts_read_failed")}
+_ALLOWED_POST = set(_LAUNCHER_POST) | {"/api/launcher/preflight", "/api/harvest/submit", "/api/launcher/start", "/api/launcher/note", "/api/launcher/stop", "/api/launcher/context-reset", "/api/launcher/auth/verify", "/api/overview/running-ai-summary"}
+_GET_DIRECT = {"/health": "get_health", "/api/health": "get_health", "/api/lines": "get_lines", "/api/mlebench": "get_mlebench", "/api/harvest/jobs": "get_harvest_jobs"}
+_GET_LAUNCHER = {"/api/launcher/plans": "get_plans", "/api/launcher/views": "get_views", "/api/launcher/templates": "get_templates", "/api/launcher/alerts": "get_alerts"}
+_SEC_HEADERS = (("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Content-Security-Policy", "frame-ancestors 'none'"))
+
+
+_q1 = lambda query, *keys, default="": next((query[k][0] for k in keys if query.get(k)), default)
+_qflag = lambda query, key: _q1(query, key, default="0").strip().lower() in {"1", "true", "yes"}
+_opt_bool = lambda raw: True if (v := (raw or "").strip().lower()) in {"1", "true", "yes", "on"} else (False if v in {"0", "false", "no", "off"} else None)
+_err_status = lambda err: HTTPStatus.BAD_REQUEST if (err.startswith("invalid_") or err == "binary_file_not_readable") else (HTTPStatus.FORBIDDEN if err == "forbidden_path" else (HTTPStatus.NOT_FOUND if err.endswith("_not_found") else HTTPStatus.INTERNAL_SERVER_ERROR))
+
+
+def _norm_host(raw: str, default_port: int = 80) -> Optional[Tuple[str, int]]:
+    if not (s := (raw or "").strip()) or any(c in s for c in ("/", "\\", "@", " ")):
+        return None
+    with contextlib.suppress(ValueError):
+        p = urllib.parse.urlsplit(f"http://{s}")
+        return (p.hostname.lower(), p.port if p.port is not None else default_port) if p.hostname else None
+    return None
 
 
 class ExperimentBoardHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+    daemon_threads, allow_reuse_address = True, True
 
-    def __init__(
-        self,
-        server_address: Tuple[str, int],
-        store: BoardStateStore,
-        web_dir: Path,
-    ) -> None:
-        self.store = store
-        self.experiments = ExperimentIndex(store=store)
-        self.phanthy_quota = PhanthyQuotaService()
-        if hasattr(store, "_launcher") and store._launcher is not None:
+    def __init__(self, server_address: Tuple[str, int], store: BoardStateStore, web_dir: Path) -> None:
+        self.store, self.experiments, self.phanthy_quota, self.pi_ultra_status, self.web_dir = store, ExperimentIndex(store=store), PhanthyQuotaService(), PiUltraStatusService(), web_dir.resolve()
+        if getattr(store, "_launcher", None) is not None:
             store._launcher.phanthy_quota_provider = lambda: self.phanthy_quota
-        self.web_dir = web_dir.resolve()
-        raw_host = str(server_address[0] if server_address else "")
-        clean_host = raw_host.strip("[]")
-        self.bind_host = clean_host
-        self.loopback_only = is_loopback_host(clean_host)
-        try:
-            if clean_host and ipaddress.ip_address(clean_host).version == 6:
-                self.address_family = socket.AF_INET6
-                server_address = (clean_host, int(server_address[1]))
-        except ValueError:
-            pass
+            store._launcher.pi_ultra_status_provider = lambda: self.pi_ultra_status
+        host = str(server_address[0] if server_address else "").strip("[]")
+        self.bind_host, self.loopback_only = host, is_loopback_host(host)
+        with contextlib.suppress(ValueError):
+            if host and ipaddress.ip_address(host).version == 6:
+                self.address_family, server_address = socket.AF_INET6, (host, int(server_address[1]))
         super().__init__(server_address, ExperimentBoardHandler)
 
 
@@ -65,875 +59,286 @@ class ExperimentBoardHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        # Keep systemd journal concise; errors still surface via stderr when needed.
         return
 
-    def _client_accepts_gzip(self) -> bool:
+    def _accepts_gzip(self) -> bool:
         raw = (self.headers.get("Accept-Encoding") or "").lower()
-        if "gzip" not in raw:
-            return False
-        for part in raw.split(","):
-            tokens = [t.strip() for t in part.split(";") if t.strip()]
-            if not tokens or tokens[0] != "gzip":
-                continue
-            q_zero = False
-            for param in tokens[1:]:
-                clean_p = param.replace(" ", "")
-                if clean_p.startswith("q="):
-                    try:
-                        if float(clean_p[2:]) <= 0.0:
-                            q_zero = True
-                    except ValueError:
-                        pass
-            if not q_zero:
-                return True
+        for part in (raw.split(",") if "gzip" in raw else ()):
+            if (toks := [t.strip() for t in part.split(";") if t.strip()]) and toks[0] == "gzip":
+                try:
+                    if all(float(p.replace(" ", "")[2:]) > 0.0 for p in toks[1:] if p.replace(" ", "").startswith("q=")):
+                        return True
+                except ValueError:
+                    return True
         return False
 
-    def _send_bytes(
-        self,
-        status: int,
-        body: bytes,
-        content_type: str,
-        head_only: bool = False,
-        no_store: bool = False,
-    ) -> None:
-        use_gzip = (
-            len(body) >= 1024
-            and content_type.startswith(("application/json", "application/javascript", "text/", "image/svg+xml"))
-            and self._client_accepts_gzip()
-        )
-        wire_body = gzip.compress(body, compresslevel=5) if use_gzip else body
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        if use_gzip:
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Content-Length", str(len(wire_body)))
+    def _send(self, st: int, body: bytes, ctype: str, head: bool = False, no_store: bool = False) -> None:
+        gz = len(body) >= 1024 and ctype.startswith(("application/json", "application/javascript", "text/", "image/svg+xml")) and self._accepts_gzip()
+        wire = gzip.compress(body, compresslevel=5) if gz else body
+        self.send_response(st)
+        hdrs = [("Content-Type", ctype)]
+        if gz:
+            hdrs += [("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")]
+        hdrs += [("Content-Length", str(len(wire))), ("Cache-Control", "no-store, max-age=0" if no_store else "no-cache")]
         if no_store:
-            self.send_header("Cache-Control", "no-store, max-age=0")
-            self.send_header("Pragma", "no-cache")
-        else:
-            self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            hdrs.append(("Pragma", "no-cache"))
+        hdrs += list(_SEC_HEADERS)
+        for hk, hv in hdrs:
+            self.send_header(hk, hv)
         self.end_headers()
-        if not head_only and wire_body:
-            self.wfile.write(wire_body)
+        if not head and wire:
+            self.wfile.write(wire)
 
-    @staticmethod
-    def _parse_opt_bool_query(raw: str) -> Optional[bool]:
-        val = (raw or "").strip().lower()
-        if val in {"1", "true", "yes", "on"}:
+    def _json(self, st: int, data: Dict[str, Any], head: bool = False, no_store: bool = False) -> None:
+        self._send(st, json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8"), "application/json; charset=utf-8", head=head, no_store=no_store)
+
+    def _send_res(self, res: Any, err: Optional[str], st: int, fb: str, head: bool = False) -> None:
+        self._json(st, {"ok": False, "error": err or fb} if (err or res is None) else res, head=head)
+
+    def _auth_state(self) -> Dict[str, bool]:
+        cfg = self.server.store.config  # type: ignore[attr-defined]
+        exp = load_operator_token(getattr(cfg, "operator_token", None), getattr(cfg, "operator_token_file", None))
+        ip = str(self.client_address[0] or "") if isinstance(self.client_address, tuple) and self.client_address else ""
+        if getattr(self.server, "loopback_only", False) and is_loopback_host(ip):
+            return {"auth_required": False, "loopback_only": True, "configured": bool(exp), "unlocked": True}
+        prov = (self.headers.get("X-RSI-Operator-Token") or "").strip()
+        return {"auth_required": True, "loopback_only": False, "configured": bool(exp), "unlocked": bool(exp and prov and hmac.compare_digest(prov.encode(), exp.encode()))}
+
+    def _check_host(self, head: bool = False) -> bool:
+        if not getattr(self.server, "loopback_only", False):
             return True
-        if val in {"0", "false", "no", "off"}:
-            return False
-        return None
-
-    @staticmethod
-    def _parse_memory_query(raw: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        txt = (raw or "").strip()
-        if not txt:
-            return None, None
-        try:
-            doc = json.loads(txt)
-        except ValueError:
-            return None, "invalid_memory_query"
-        if not isinstance(doc, dict):
-            return None, "invalid_memory_query"
-        return doc, None
-
-    @staticmethod
-    def _refresh_gen2_runs_from_store(store: Any) -> list[Dict[str, Any]]:
-        if hasattr(store, "_lock") and hasattr(store, "_refresh_gen2_locked") and hasattr(store, "_clock"):
-            now = store._clock()
-            with store._lock:
-                return list(store._refresh_gen2_locked(now))
-        return []
-
-    def _send_bundle_error(self, err: str, *, head_only: bool = False) -> None:
-        if err.startswith("invalid_") or err == "binary_file_not_readable":
-            status = HTTPStatus.BAD_REQUEST
-        elif err == "forbidden_path":
-            status = HTTPStatus.FORBIDDEN
-        elif err.endswith("_not_found"):
-            status = HTTPStatus.NOT_FOUND
-        else:
-            status = HTTPStatus.INTERNAL_SERVER_ERROR
-        self._send_json(status, {"error": err}, head_only=head_only)
-
-    def _send_json(self, status: int, payload: Dict[str, Any], head_only: bool = False) -> None:
-        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8", head_only=head_only)
-
-    def _resolve_operator_token(self) -> Optional[str]:
-        store: BoardStateStore = self.server.store  # type: ignore[attr-defined]
-        cfg = store.config
-        return load_operator_token(
-            getattr(cfg, "operator_token", None),
-            getattr(cfg, "operator_token_file", None),
-        )
-
-    def _is_peer_loopback(self) -> bool:
-        peer_ip = ""
-        if isinstance(self.client_address, tuple) and self.client_address:
-            peer_ip = str(self.client_address[0] or "")
-        return is_loopback_host(peer_ip)
-
-    def _get_operator_auth_state(self) -> Dict[str, bool]:
-        loopback_only = bool(getattr(self.server, "loopback_only", False))
-        expected = self._resolve_operator_token()
-        configured = bool(expected)
-        if loopback_only and self._is_peer_loopback():
-            return {
-                "auth_required": False,
-                "loopback_only": True,
-                "configured": configured,
-                "unlocked": True,
-            }
-        provided = (self.headers.get("X-RSI-Operator-Token") or "").strip()
-        token_ok = bool(
-            expected
-            and provided
-            and hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
-        )
-        return {
-            "auth_required": True,
-            "loopback_only": False,
-            "configured": configured,
-            "unlocked": token_ok,
-        }
-
-    def _check_operator_auth(self) -> Tuple[bool, bool]:
-        st = self._get_operator_auth_state()
-        return st["configured"], st["unlocked"]
-
-    @staticmethod
-    def _normalize_host_port(host_header: str, default_port: int) -> Optional[Tuple[str, int]]:
-        raw = (host_header or "").strip()
-        if not raw or "/" in raw or "\\" in raw or "@" in raw or " " in raw:
-            return None
-        try:
-            parsed = urllib.parse.urlsplit(f"http://{raw}")
-            hostname = (parsed.hostname or "").lower()
-            if not hostname:
-                return None
-            port = parsed.port if parsed.port is not None else default_port
-            return hostname, port
-        except ValueError:
-            return None
-
-    def _validate_loopback_host_header(self) -> Optional[Tuple[int, str]]:
-        """In loopback-only mode, reject any non-local Host header to block DNS rebinding."""
-        if not bool(getattr(self.server, "loopback_only", False)):
-            return None
-        raw_host = (self.headers.get("Host") or "").strip()
-        if not raw_host:
-            return HTTPStatus.FORBIDDEN, "invalid_host_header"
-        server_port = int(getattr(self.server, "server_port", 0) or 0)
-        host_norm = self._normalize_host_port(raw_host, 80)
-        if host_norm is None:
-            return HTTPStatus.FORBIDDEN, "invalid_host_header"
-        hostname, port = host_norm
-        if hostname not in {"127.0.0.1", "localhost", "::1"}:
-            return HTTPStatus.FORBIDDEN, "invalid_host_header"
-        if server_port > 0 and port != server_port:
-            return HTTPStatus.FORBIDDEN, "invalid_host_header"
-        return None
-
-    def _enforce_operator_read_auth(self, head_only: bool = False) -> bool:
-        """Require operator token for protected launcher GET endpoints when non-loopback."""
-        auth_state = self._get_operator_auth_state()
-        if not auth_state["auth_required"]:
+        hn, port = _norm_host(self.headers.get("Host") or ""), int(getattr(self.server, "server_port", 0) or 0)
+        if hn and hn[0] in {"127.0.0.1", "localhost", "::1"} and (port <= 0 or hn[1] == port):
             return True
-        if not auth_state["configured"]:
-            self._send_json(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                {"ok": False, "error": "operator_auth_not_configured"},
-                head_only=head_only,
-            )
-            return False
-        if not auth_state["unlocked"]:
-            self._send_json(
-                HTTPStatus.UNAUTHORIZED,
-                {"ok": False, "error": "operator_auth_required"},
-                head_only=head_only,
-            )
-            return False
-        return True
+        self.close_connection = True
+        self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "invalid_host_header"}, head=head)
+        return False
 
-    def _validate_same_origin(self) -> Optional[Tuple[int, str]]:
-        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sec_fetch and sec_fetch not in {"same-origin", "none"}:
-            return HTTPStatus.FORBIDDEN, "cross_site_forbidden"
-
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin:
-            if origin.lower() == "null":
-                return HTTPStatus.FORBIDDEN, "origin_forbidden"
-            try:
-                parsed = urllib.parse.urlsplit(origin)
-                origin_port = parsed.port if parsed.port is not None else 80
-            except ValueError:
-                return HTTPStatus.FORBIDDEN, "origin_invalid"
-            if parsed.scheme != "http" or not parsed.hostname or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-                return HTTPStatus.FORBIDDEN, "origin_mismatch"
-            host_norm = self._normalize_host_port(self.headers.get("Host") or "", 80)
-            if host_norm is None:
-                return HTTPStatus.FORBIDDEN, "host_mismatch"
-            if (parsed.hostname.lower(), origin_port) != host_norm:
-                return HTTPStatus.FORBIDDEN, "origin_mismatch"
+    def _require_auth(self, close: bool = False, head: bool = False) -> Optional[Dict[str, bool]]:
+        st = self._auth_state()
+        if not st["auth_required"] or (st["configured"] and st["unlocked"]):
+            return st
+        if close:
+            self.close_connection = True
+        self._json(HTTPStatus.SERVICE_UNAVAILABLE if not st["configured"] else HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "operator_auth_not_configured" if not st["configured"] else "operator_auth_required"}, head=head)
         return None
 
-    def _validate_json_content_type(self) -> Optional[Tuple[int, str]]:
-        raw_ct = (self.headers.get("Content-Type") or "").strip()
-        if not raw_ct:
+    def _check_post_headers(self) -> Optional[Tuple[int, str]]:
+        parts = [p.strip() for p in (self.headers.get("Content-Type") or "").strip().split(";")]
+        if not parts or parts[0].lower() != "application/json":
             return HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"
-        parts = [p.strip() for p in raw_ct.split(";")]
-        media = parts[0].lower()
-        if media != "application/json":
-            return HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"
-        for param in parts[1:]:
-            if not param:
-                continue
+        for param in (x for x in parts[1:] if x):
             if "=" not in param:
                 return HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"
             k, _, v = param.partition("=")
             if k.strip().lower() == "charset" and v.strip().strip('"').lower() not in {"utf-8", "utf8"}:
                 return HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported_charset"
-        return None
-
-    def _send_store_result(
-        self,
-        res: Any,
-        err: Optional[str],
-        status_code: int,
-        fallback_err: str,
-        *,
-        head_only: bool = False,
-    ) -> None:
-        if err or res is None:
-            self._send_json(status_code, {"ok": False, "error": err or fallback_err}, head_only=head_only)
-            return
-        self._send_json(status_code, res, head_only=head_only)
-
-    def _parse_launcher_bundle_query(
-        self, query: Dict[str, list[str]]
-    ) -> Tuple[Optional[Dict[str, Any]], Optional[Any], Optional[str]]:
-        mem_spec, mem_q_err = self._parse_memory_query((query.get("memory") or [""])[0])
-        if mem_q_err:
-            return None, None, mem_q_err
-        params: Dict[str, Any] = {
-            "target_id": (query.get("target_id") or [""])[0].strip(),
-            "startpoint_id": (query.get("startpoint_id") or [""])[0].strip() or None,
-            "default_skills": self._parse_opt_bool_query((query.get("default_skills") or [""])[0]),
-            "tree_enabled": self._parse_opt_bool_query((query.get("tree_enabled") or [""])[0]),
-            "tree_source_id": (query.get("tree_source_id") or [""])[0].strip() or None,
-            "isolate_cache": self._parse_opt_bool_query((query.get("isolate_cache") or [""])[0]),
-            "dev_brief_id": (query.get("dev_brief_id") or [""])[0].strip() or None,
-        }
-        return params, mem_spec, None
-
-    def _serve_run_detail(self, store: BoardStateStore, run_id: str, *, head_only: bool) -> None:
-        if not run_id:
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-            return
-        detail = store.get_run_detail(run_id)
-        if detail is None:
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-            return
-        self._send_json(HTTPStatus.OK, detail, head_only=head_only)
-
-    def _serve_run_logs(
-        self, store: BoardStateStore, run_id: str, query: Dict[str, list[str]], *, head_only: bool
-    ) -> None:
-        if not run_id:
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-            return
-        source = (query.get("source") or ["events"])[0]
-        tail_raw = (query.get("tail") or ["120"])[0]
+        if (sec := (self.headers.get("Sec-Fetch-Site") or "").strip().lower()) and sec not in {"same-origin", "none"}:
+            return HTTPStatus.FORBIDDEN, "cross_site_forbidden"
+        if not (origin := (self.headers.get("Origin") or "").strip()):
+            return None
+        if origin.lower() == "null":
+            return HTTPStatus.FORBIDDEN, "origin_forbidden"
         try:
-            tail = int(tail_raw)
+            p = urllib.parse.urlsplit(origin)
+            oport = p.port if p.port is not None else 80
         except ValueError:
-            tail = 120
-        data, err = store.get_run_logs(run_id=run_id, source=source, tail=tail)
-        if err == "run_not_found":
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-            return
-        if err == "invalid_log_source":
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_log_source"}, head_only=head_only)
-            return
-        self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
+            return HTTPStatus.FORBIDDEN, "origin_invalid"
+        if p.scheme != "http" or not p.hostname or p.path not in {"", "/"} or p.query or p.fragment:
+            return HTTPStatus.FORBIDDEN, "origin_mismatch"
+        hn = _norm_host(self.headers.get("Host") or "")
+        return (HTTPStatus.FORBIDDEN, "host_mismatch") if hn is None else ((HTTPStatus.FORBIDDEN, "origin_mismatch") if (p.hostname.lower(), oport) != hn else None)
 
-    def _handle_api(self, path: str, query: Dict[str, list[str]], head_only: bool) -> None:
+    def _serve_logs(self, store: BoardStateStore, rid: str, query: Dict[str, list[str]], head: bool) -> None:
+        if not rid:
+            return self._json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head=head)
+        tail = 120
+        with contextlib.suppress(ValueError):
+            tail = int(_q1(query, "tail", default="120"))
+        data, err = store.get_run_logs(run_id=rid, source=_q1(query, "source", default="events"), tail=tail)
+        self._json(_err_status(err), {"error": err}, head=head) if err else self._json(HTTPStatus.OK, data or {}, head=head)
+
+    def _handle_api(self, path: str, query: Dict[str, list[str]], head: bool) -> None:
         store: BoardStateStore = self.server.store  # type: ignore[attr-defined]
-
-        if path in ("/health", "/api/health"):
-            self._send_json(HTTPStatus.OK, store.get_health(), head_only=head_only)
-            return
-
+        if path in _GET_DIRECT:
+            return self._json(HTTPStatus.OK, getattr(store, _GET_DIRECT[path])(), head=head)
         if path in ("/api/experiments", "/api/experiments/detail"):
-            code, payload = self.server.experiments.query(store.config, path.endswith("/detail"), query)
-            self._send_json(code, payload, head_only=head_only)
-            return
-
+            return self._json(*self.server.experiments.query(store.config, path.endswith("/detail"), query), head=head)  # type: ignore[attr-defined]
         if path == "/api/overview":
-            window = (query.get("window") or ["7d"])[0]
-            sum_comp = (query.get("summary_comp") or [""])[0].strip()
-            if sum_comp:
-                sum_ref = (query.get("summary_refresh") or ["0"])[0].strip().lower() in {"1", "true", "yes"}
-                store.get_competition_summary(sum_comp, refresh=sum_ref)
-            self._send_json(HTTPStatus.OK, store.get_overview(window=window), head_only=head_only)
-            return
-
-        if path == "/api/compare":
-            window = (query.get("window") or ["all"])[0]
-            self._send_json(HTTPStatus.OK, store.get_compare(window=window), head_only=head_only)
-            return
-
-        if path == "/api/evolution":
-            window = (query.get("window") or ["all"])[0]
-            self._send_json(HTTPStatus.OK, store.get_evolution(window=window), head_only=head_only)
-            return
-
-        if path == "/api/lines":
-            self._send_json(HTTPStatus.OK, store.get_lines(), head_only=head_only)
-            return
-
-        if path == "/api/gen2/notes":
-            run_id = (query.get("run_id") or query.get("id") or [""])[0].strip()
-            data, err = store.get_gen2_notes(run_id)
-            if err == "invalid_run_id":
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": err}, head_only=head_only)
-                return
-            if err == "forbidden_path":
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": err}, head_only=head_only)
-                return
-            if err in {"run_not_found", "notes_not_found"}:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": err}, head_only=head_only)
-                return
-            if err:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": err}, head_only=head_only)
-                return
-            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
-            return
-
-        if path == "/api/gen2/bundle":
-            run_id = (query.get("run_id") or query.get("id") or [""])[0].strip()
-            data, err = store.get_gen2_bundle(run_id)
-            if err:
-                self._send_bundle_error(err, head_only=head_only)
-                return
-            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
-            return
-
-        if path == "/api/gen2/bundle/file":
-            run_id = (query.get("run_id") or query.get("id") or [""])[0].strip()
-            section_id = (query.get("section") or [""])[0].strip()
-            rel_path = (query.get("path") or [""])[0].strip()
-            data, err = store.get_gen2_bundle_file(run_id, section_id, rel_path)
-            if err:
-                self._send_bundle_error(err, head_only=head_only)
-                return
-            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
-            return
-
-        if path == "/api/mlebench":
-            self._send_json(HTTPStatus.OK, store.get_mlebench(), head_only=head_only)
-            return
-
+            if comp := _q1(query, "summary_comp").strip():
+                store.get_competition_summary(comp, refresh=_qflag(query, "summary_refresh"))
+            return self._json(HTTPStatus.OK, store.get_overview(window=_q1(query, "window", default="7d")), head=head)
+        if path in ("/api/compare", "/api/evolution"):
+            return self._json(HTTPStatus.OK, (store.get_compare if path == "/api/compare" else store.get_evolution)(window=_q1(query, "window", default="all")), head=head)
+        if path in ("/api/gen2/notes", "/api/gen2/bundle", "/api/gen2/bundle/file"):
+            rid = _q1(query, "run_id", "id").strip()
+            data, err = store.get_gen2_notes(rid) if path.endswith("/notes") else (store.get_gen2_bundle_file(rid, _q1(query, "section").strip(), _q1(query, "path").strip()) if path.endswith("/file") else store.get_gen2_bundle(rid))
+            return self._json(_err_status(err), {"error": err}, head=head) if err else self._json(HTTPStatus.OK, data or {}, head=head)
         if path == "/api/bench-ledger":
-            benchmark = (query.get("benchmark") or [""])[0].strip() or None
-            purity = (query.get("purity") or [""])[0].strip() or None
-            campaign = (query.get("campaign") or [""])[0].strip() or None
-            q_val = (query.get("q") or [""])[0].strip() or None
-            self._send_json(
-                HTTPStatus.OK,
-                store.get_bench_ledger(
-                    benchmark=benchmark,
-                    purity=purity,
-                    campaign=campaign,
-                    q=q_val,
-                ),
-                head_only=head_only,
-            )
-            return
-
-        if path == "/api/harvest/jobs":
-            self._send_json(HTTPStatus.OK, store.get_harvest_jobs(), head_only=head_only)
-            return
-
+            return self._json(HTTPStatus.OK, store.get_bench_ledger(**{k: _q1(query, k).strip() or None for k in ("benchmark", "purity", "campaign", "q")}), head=head)
         if path == "/api/quota/phanthy":
-            force_raw = (query.get("force") or ["0"])[0].strip().lower()
-            force_refresh = force_raw in {"1", "true", "yes"}
-            svc: PhanthyQuotaService = getattr(self.server, "phanthy_quota", None) or PhanthyQuotaService()
-            snap = svc.get_snapshot(force_refresh=force_refresh)
-            body = json.dumps(snap, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            self._send_bytes(
-                HTTPStatus.OK,
-                body,
-                "application/json; charset=utf-8",
-                head_only=head_only,
-                no_store=True,
-            )
-            return
-
+            return self._json(HTTPStatus.OK, (getattr(self.server, "phanthy_quota", None) or PhanthyQuotaService()).get_snapshot(force_refresh=_qflag(query, "force")), head=head, no_store=True)
+        if path == "/api/status/pi-ultra":
+            return self._json(HTTPStatus.OK, (getattr(self.server, "pi_ultra_status", None) or PiUltraStatusService()).get_snapshot(force_refresh=_qflag(query, "force")), head=head, no_store=True)
         if path == "/api/launcher/auth":
-            self._send_json(
-                HTTPStatus.OK,
-                self._get_operator_auth_state(),
-                head_only=head_only,
-            )
-            return
-
-        if path == "/api/launcher/catalog":
-            if not self._enforce_operator_read_auth(head_only=head_only):
+            return self._json(HTTPStatus.OK, self._auth_state(), head=head)
+        if path in ("/api/launcher/catalog", "/api/launcher/jobs", "/api/launcher/context-reset", "/api/launcher/bundle", "/api/launcher/bundle/file", *_GET_LAUNCHER):
+            if self._require_auth(head=head) is None:
                 return
-            refresh_raw = (query.get("refresh") or ["0"])[0].strip().lower()
-            refresh_machines = refresh_raw in {"1", "true", "yes"}
-            self._send_json(
-                HTTPStatus.OK,
-                store.get_launcher_catalog(refresh_machines=refresh_machines),
-                head_only=head_only,
-            )
-            return
-
-        if path in ("/api/launcher/bundle", "/api/launcher/bundle/file"):
-            if not self._enforce_operator_read_auth(head_only=head_only):
-                return
-            params, mem_spec, mem_q_err = self._parse_launcher_bundle_query(query)
-            if mem_q_err or params is None:
-                self._send_bundle_error(mem_q_err or "invalid_memory_spec", head_only=head_only)
-                return
-            is_file = path.endswith("/file")
-            if is_file:
-                params["section_id"] = (query.get("section") or [""])[0].strip()
-                params["rel_path"] = (query.get("path") or [""])[0].strip()
-            if mem_spec is not None and hasattr(store, "_launcher"):
-                gen2_runs = self._refresh_gen2_runs_from_store(store)
-                fn = read_launcher_bundle_file if is_file else inspect_launcher_bundle
-                data, err = fn(
-                    store._launcher,
-                    gen2_runs=gen2_runs,
-                    default_skills_dir=getattr(store.config, "default_skills_dir", None),
-                    memory_spec=mem_spec,
-                    **params,
-                )
-            else:
-                fn_store = store.get_launcher_bundle_file if is_file else store.get_launcher_bundle
-                data, err = fn_store(**params)
-            if err:
-                self._send_bundle_error(err, head_only=head_only)
-                return
-            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
-            return
-
-        if path == "/api/launcher/context-reset":
-            if not self._enforce_operator_read_auth(head_only=head_only):
-                return
-            run_id = (query.get("run_id") or query.get("id") or [""])[0].strip()
-            gen2_runs = self._refresh_gen2_runs_from_store(store)
-            res, err, status_code = store._launcher.context_reset(
-                run_id=run_id,
-                action="status",
-                gen2_runs=gen2_runs,
-            )
-            self._send_store_result(res, err, status_code, "context_reset_status_failed", head_only=head_only)
-            return
-
-        if path == "/api/launcher/jobs":
-            if not self._enforce_operator_read_auth(head_only=head_only):
-                return
-            self._send_json(HTTPStatus.OK, store.get_launcher_jobs(), head_only=head_only)
-            return
-
-        if path == "/api/launcher/plans":
-            if not self._enforce_operator_read_auth(head_only=head_only):
-                return
-            self._send_json(HTTPStatus.OK, store.get_launcher_plans(), head_only=head_only)
-            return
-
-        if path == "/api/launcher/views":
-            if not self._enforce_operator_read_auth(head_only=head_only):
-                return
-            self._send_json(HTTPStatus.OK, store.get_launcher_views(), head_only=head_only)
-            return
-
-        if path == "/api/launcher/templates":
-            if not self._enforce_operator_read_auth(head_only=head_only):
-                return
-            self._send_json(HTTPStatus.OK, store.get_launcher_templates(), head_only=head_only)
-            return
-
-        if path == "/api/launcher/alerts":
-            if not self._enforce_operator_read_auth(head_only=head_only):
-                return
-            self._send_json(HTTPStatus.OK, store.get_launcher_alerts(), head_only=head_only)
-            return
-
+            if path == "/api/launcher/catalog":
+                return self._json(HTTPStatus.OK, store.get_launcher_catalog(refresh_machines=_qflag(query, "refresh")), head=head)
+            if path == "/api/launcher/jobs":
+                return self._json(HTTPStatus.OK, store.get_launcher_jobs(), head=head)
+            if path in _GET_LAUNCHER:
+                return self._json(HTTPStatus.OK, getattr(store._launcher, _GET_LAUNCHER[path])(), head=head)
+            if path == "/api/launcher/context-reset":
+                return self._send_res(*store._launcher.context_reset(run_id=_q1(query, "run_id", "id").strip(), action="status", gen2_runs=store.get_gen2_runs_snapshot()), "context_reset_status_failed", head=head)
+            return self._handle_launcher_bundle(store, path.endswith("/file"), query, head)
         if path == "/api/run/research":
-            run_id = (query.get("id") or [""])[0].strip()
-            filename = (query.get("file") or [""])[0].strip()
-            if not run_id:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head_only=head_only)
-                return
-            data, err = store.get_run_research_report(run_id=run_id, filename=filename)
-            if err == "run_not_found" or err == "report_not_found":
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": err}, head_only=head_only)
-                return
-            if err == "invalid_research_filename":
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": err}, head_only=head_only)
-                return
-            if err:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": err}, head_only=head_only)
-                return
-            self._send_json(HTTPStatus.OK, data or {}, head_only=head_only)
-            return
-
+            rid = _q1(query, "id").strip()
+            data, err = store.get_run_research_report(run_id=rid, filename=_q1(query, "file").strip()) if rid else (None, "run_not_found")
+            return self._json(_err_status(err), {"error": err}, head=head) if err else self._json(HTTPStatus.OK, data or {}, head=head)
         if path == "/api/summary":
-            comp = (query.get("competition") or [""])[0].strip()
-            if not comp:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing_competition"}, head_only=head_only)
-                return
-            refresh_raw = (query.get("refresh") or ["0"])[0].strip().lower()
-            force = refresh_raw in {"1", "true", "yes"}
-            item = store.get_competition_summary(comp, refresh=force)
-            if item is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "competition_not_found"}, head_only=head_only)
-                return
-            self._send_json(HTTPStatus.OK, item, head_only=head_only)
-            return
-
+            if not (comp := _q1(query, "competition").strip()):
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": "missing_competition"}, head=head)
+            item = store.get_competition_summary(comp, refresh=_qflag(query, "refresh"))
+            return self._json(HTTPStatus.OK, item, head=head) if item is not None else self._json(HTTPStatus.NOT_FOUND, {"error": "competition_not_found"}, head=head)
         if path == "/api/run":
-            self._serve_run_detail(store, (query.get("id") or [""])[0].strip(), head_only=head_only)
-            return
-
+            det = store.get_run_detail(_q1(query, "id").strip())
+            return self._json(HTTPStatus.OK, det, head=head) if det is not None else self._json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head=head)
         if path == "/api/run/logs":
-            self._serve_run_logs(store, (query.get("id") or [""])[0].strip(), query, head_only=head_only)
-            return
-
+            return self._serve_logs(store, _q1(query, "id").strip(), query, head)
         if path.startswith("/api/runs/"):
-            rest = path[len("/api/runs/") :]
+            rest = path[len("/api/runs/"):]
             if rest.endswith("/ai-summary"):
-                raw_id = rest[: -len("/ai-summary")]
-                run_id = urllib.parse.unquote(raw_id)
-                if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id or "\x00" in run_id:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_run_id"}, head_only=head_only)
-                    return
-                data, err, status_code = store.get_run_ai_summary(run_id)
-                if err or data is None:
-                    self._send_json(status_code, {"error": err or "run_not_found"}, head_only=head_only)
-                    return
-                self._send_json(status_code, data, head_only=head_only)
-                return
-
+                rid = urllib.parse.unquote(rest[:-len("/ai-summary")])
+                if not rid or any(c in rid for c in ("/", "\\", "..", "\x00")):
+                    return self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_run_id"}, head=head)
+                data, err, st = store.get_run_ai_summary(rid)
+                return self._json(st, {"error": err or "run_not_found"} if (err or data is None) else data, head=head)
             if rest.endswith("/logs"):
-                raw_id = rest[: -len("/logs")]
-                run_id = urllib.parse.unquote(raw_id).strip("/")
-                self._serve_run_logs(store, "" if "/" in run_id else run_id, query, head_only=head_only)
-                return
+                rid = urllib.parse.unquote(rest[:-len("/logs")]).strip("/")
+                return self._serve_logs(store, "" if "/" in rid else rid, query, head)
+            rid = urllib.parse.unquote(rest).strip("/")
+            det = store.get_run_detail(rid) if (rid and "/" not in rid) else None
+            return self._json(HTTPStatus.OK, det, head=head) if det is not None else self._json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"}, head=head)
+        self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"}, head=head)
 
-            run_id = urllib.parse.unquote(rest).strip("/")
-            self._serve_run_detail(store, "" if "/" in run_id else run_id, head_only=head_only)
-            return
+    def _handle_launcher_bundle(self, store: BoardStateStore, is_file: bool, query: Dict[str, list[str]], head: bool) -> None:
+        raw_mem, mem_spec = _q1(query, "memory").strip(), None
+        if raw_mem:
+            with contextlib.suppress(ValueError):
+                mem_spec = json.loads(raw_mem)
+            if not isinstance(mem_spec, dict):
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_memory_query"}, head=head)
+        params: Dict[str, Any] = {"target_id": _q1(query, "target_id").strip(), "startpoint_id": _q1(query, "startpoint_id").strip() or None, "default_skills": _opt_bool(_q1(query, "default_skills")), "tree_enabled": _opt_bool(_q1(query, "tree_enabled")), "tree_source_id": _q1(query, "tree_source_id").strip() or None, "isolate_cache": _opt_bool(_q1(query, "isolate_cache")), "dev_brief_id": _q1(query, "dev_brief_id").strip() or None, **({"section_id": _q1(query, "section").strip(), "rel_path": _q1(query, "path").strip()} if is_file else {})}
+        data, err = (read_launcher_bundle_file if is_file else inspect_launcher_bundle)(store._launcher, gen2_runs=store.get_gen2_runs_snapshot(), default_skills_dir=getattr(store.config, "default_skills_dir", None), memory_spec=mem_spec, **params)
+        self._json(_err_status(err), {"error": err}, head=head) if err else self._json(HTTPStatus.OK, data or {}, head=head)
 
-        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"}, head_only=head_only)
-
-    def _serve_static(self, raw_path: str, head_only: bool) -> None:
-        web_root: Path = self.server.web_dir  # type: ignore[attr-defined]
-        rel = urllib.parse.unquote(raw_path)
-        if rel in {"/", "/web", "/web/"}:
-            rel_path = "index.html"
-        elif rel.startswith("/web/"):
-            rel_path = rel[len("/web/") :]
-        else:
-            rel_path = rel.lstrip("/")
-
-        if not rel_path:
-            rel_path = "index.html"
-
-        # Reject any obvious backslash or null-byte tricks before resolve()
-        if "\\" in rel_path or "\x00" in rel_path:
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden"}, head_only=head_only)
-            return
-
-        candidate = (web_root / rel_path).resolve()
+    def _serve_static(self, raw_path: str, head: bool) -> None:
+        root, rel = self.server.web_dir, urllib.parse.unquote(raw_path)  # type: ignore[attr-defined]
+        rel_path = "index.html" if rel in {"/", "/web", "/web/"} else ((rel[5:] if rel.startswith("/web/") else rel.lstrip("/")) or "index.html")
+        if "\\" in rel_path or "\x00" in rel_path or not (cand := (root / rel_path).resolve()).is_relative_to(root):
+            return self._json(HTTPStatus.FORBIDDEN, {"error": "forbidden"}, head=head)
+        if not cand.is_file():
+            return self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"}, head=head)
         try:
-            candidate.relative_to(web_root)
-        except ValueError:
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden"}, head_only=head_only)
-            return
-
-        if not candidate.is_file():
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"}, head_only=head_only)
-            return
-
-        suffix = candidate.suffix.lower()
-        ctype = _EXTRA_MIME.get(suffix) or mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
-        try:
-            body = candidate.read_bytes()
+            body = cand.read_bytes()
         except OSError:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "read_error"}, head_only=head_only)
-            return
-        no_store_static = suffix in {".html", ".js", ".mjs", ".css"}
-        self._send_bytes(HTTPStatus.OK, body, ctype, head_only=head_only, no_store=no_store_static)
+            return self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "read_error"}, head=head)
+        suf = cand.suffix.lower()
+        self._send(HTTPStatus.OK, body, _MIME.get(suf) or mimetypes.guess_type(str(cand))[0] or "application/octet-stream", head=head, no_store=suf in {".html", ".js", ".mjs", ".css"})
 
-    def _dispatch(self, head_only: bool = False) -> None:
-        host_err = self._validate_loopback_host_header()
-        if host_err is not None:
-            self.close_connection = True
-            self._send_json(host_err[0], {"ok": False, "error": host_err[1]}, head_only=head_only)
-            return
-        parsed = urllib.parse.urlsplit(self.path)
-        path = parsed.path or "/"
-        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
-
-        if path == "/health" or path.startswith("/api/"):
-            self._handle_api(path, query, head_only=head_only)
-            return
-        self._serve_static(path, head_only=head_only)
+    def _dispatch(self, head: bool = False) -> None:
+        if self._check_host(head=head):
+            p = urllib.parse.urlsplit(self.path)
+            path = p.path or "/"
+            self._handle_api(path, urllib.parse.parse_qs(p.query, keep_blank_values=False), head) if (path == "/health" or path.startswith("/api/")) else self._serve_static(path, head)
 
     def do_GET(self) -> None:
-        self._dispatch(head_only=False)
+        self._dispatch(head=False)
 
     def do_HEAD(self) -> None:
-        self._dispatch(head_only=True)
+        self._dispatch(head=True)
 
     def _reject_write(self) -> None:
         self.close_connection = True
-        self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method_not_allowed"})
+        self._json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method_not_allowed"})
 
-    def _read_json_body(self, max_bytes: int = 16384) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, str]]]:
-        raw_len = self.headers.get("Content-Length") or "0"
+    do_PUT = do_DELETE = do_PATCH = _reject_write
+
+    def _read_json(self, max_bytes: int) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, str]]]:
         try:
-            length = int(raw_len)
+            length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
-            self.close_connection = True
             return None, (HTTPStatus.BAD_REQUEST, "invalid_content_length")
         if length < 0 or length > max_bytes:
-            self.close_connection = True
             return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "payload_too_large")
         try:
-            raw_body = self.rfile.read(length) if length > 0 else b"{}"
-            if len(raw_body) != length and length > 0:
-                self.close_connection = True
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            if length > 0 and len(raw) != length:
                 return None, (HTTPStatus.BAD_REQUEST, "incomplete_body")
-            body = json.loads(raw_body.decode("utf-8"))
+            body = json.loads(raw.decode("utf-8"))
         except (socket.timeout, TimeoutError):
-            self.close_connection = True
             return None, (HTTPStatus.REQUEST_TIMEOUT, "request_timeout")
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            self.close_connection = True
             return None, (HTTPStatus.BAD_REQUEST, "invalid_json")
-        if not isinstance(body, dict):
-            self.close_connection = True
-            return None, (HTTPStatus.BAD_REQUEST, "invalid_json")
-        return body, None
+        return (body, None) if isinstance(body, dict) else (None, (HTTPStatus.BAD_REQUEST, "invalid_json"))
 
     def do_POST(self) -> None:
-        host_err = self._validate_loopback_host_header()
-        if host_err is not None:
-            self.close_connection = True
-            self._send_json(host_err[0], {"ok": False, "error": host_err[1]})
+        if not self._check_host():
             return
-        parsed = urllib.parse.urlsplit(self.path)
-        path = parsed.path or "/"
-        allowed_post = {
-            "/api/harvest/submit",
-            "/api/launcher/preflight",
-            "/api/launcher/start",
-            "/api/launcher/note",
-            "/api/launcher/stop",
-            "/api/launcher/context-reset",
-            "/api/launcher/auth/verify",
-            "/api/launcher/views",
-            "/api/launcher/views/delete",
-            "/api/launcher/templates",
-            "/api/launcher/templates/delete",
-            "/api/launcher/alerts/read",
-            "/api/overview/running-ai-summary",
-        }
-        is_run_ai_summary_post = path.startswith("/api/runs/") and path.endswith("/ai-summary")
-        if path not in allowed_post and not is_run_ai_summary_post:
-            self._reject_write()
-            return
-
-        # Enforce read timeout on all write requests
-        try:
+        path = urllib.parse.urlsplit(self.path).path or "/"
+        is_run_ai = path.startswith("/api/runs/") and path.endswith("/ai-summary")
+        if path not in _ALLOWED_POST and not is_run_ai:
+            return self._reject_write()
+        with contextlib.suppress(OSError):
             self.connection.settimeout(15.0)
-        except OSError:
-            pass
-
-        # 1. Strict Content-Type: application/json
-        ct_err = self._validate_json_content_type()
-        if ct_err is not None:
+        if (hdr_err := self._check_post_headers()) is not None:
             self.close_connection = True
-            self._send_json(ct_err[0], {"ok": False, "error": ct_err[1]})
+            return self._json(hdr_err[0], {"ok": False, "error": hdr_err[1]})
+        if (auth := self._require_auth(close=True)) is None:
             return
-
-        # 2. Strict Same-Origin / Sec-Fetch-Site check
-        origin_err = self._validate_same_origin()
-        if origin_err is not None:
+        body, rerr = self._read_json(65536 if path in _LARGE_POST else 16384)
+        if rerr is not None or body is None:
             self.close_connection = True
-            self._send_json(origin_err[0], {"ok": False, "error": origin_err[1]})
-            return
-
-        # 3. Loopback-exempt vs fail-closed operator token authentication
-        auth_state = self._get_operator_auth_state()
-        if auth_state["auth_required"]:
-            if not auth_state["configured"]:
-                self.close_connection = True
-                self._send_json(
-                    HTTPStatus.SERVICE_UNAVAILABLE,
-                    {"ok": False, "error": "operator_auth_not_configured"},
-                )
-                return
-            if not auth_state["unlocked"]:
-                self.close_connection = True
-                self._send_json(
-                    HTTPStatus.UNAUTHORIZED,
-                    {"ok": False, "error": "operator_auth_required"},
-                )
-                return
-
+            st, code = rerr or (HTTPStatus.BAD_REQUEST, "invalid_json")
+            return self._json(st, {"ok": False, "error": code})
         store: BoardStateStore = self.server.store  # type: ignore[attr-defined]
-        max_bytes = 65536 if path in {
-            "/api/launcher/preflight",
-            "/api/launcher/start",
-            "/api/launcher/views",
-            "/api/launcher/templates",
-        } else 16384
-        body, read_err = self._read_json_body(max_bytes=max_bytes)
-        if read_err is not None or body is None:
-            status_code, err_code = read_err or (HTTPStatus.BAD_REQUEST, "invalid_json")
-            self.close_connection = True
-            self._send_json(status_code, {"ok": False, "error": err_code})
-            return
-
         if path == "/api/overview/running-ai-summary":
-            try:
-                self.connection.settimeout(90.0)
-            except OSError:
-                pass
-            res, err, status_code = store.generate_overview_running_ai_summary(
-                refresh=bool(body.get("refresh", False)),
-            )
-            self._send_store_result(res, err, status_code, "ai_summary_upstream_failed")
-            return
-
-        if is_run_ai_summary_post:
-            raw_id = path[len("/api/runs/") : -len("/ai-summary")]
-            run_id = urllib.parse.unquote(raw_id)
-            if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id or "\x00" in run_id:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_run_id"})
-                return
-            try:
-                self.connection.settimeout(90.0)
-            except OSError:
-                pass
-            res, err, status_code = store.generate_run_ai_summary(
-                run_id,
-                refresh=bool(body.get("refresh", False)),
-            )
-            self._send_store_result(res, err, status_code, "ai_summary_upstream_failed")
-            return
-
-        if path == "/api/launcher/auth/verify":
-            self._send_json(HTTPStatus.OK, {"ok": True, **auth_state})
-            return
-
-        simple_post_dispatch = {
-            "/api/launcher/views": (store.save_launcher_view, "save_view_failed"),
-            "/api/launcher/views/delete": (store.delete_launcher_view, "delete_view_failed"),
-            "/api/launcher/templates": (store.save_launcher_template, "save_template_failed"),
-            "/api/launcher/templates/delete": (store.delete_launcher_template, "delete_template_failed"),
-            "/api/launcher/alerts/read": (store.mark_launcher_alerts_read, "alerts_read_failed"),
-            "/api/launcher/preflight": (store.preflight_launcher, "preflight_failed"),
-        }
-        if path in simple_post_dispatch:
-            fn, fallback_err = simple_post_dispatch[path]
-            res, err, status_code = fn(body)
-            self._send_store_result(res, err, status_code, fallback_err)
-            return
-
-        if path == "/api/harvest/submit":
-            job, err, status_code = store.submit_harvest(
-                competition=str(body.get("competition") or ""),
-                run_id=str(body.get("run_id") or ""),
-                candidate_id=str(body.get("candidate_id") or "") or None,
-                retry=bool(body.get("retry")),
-            )
-            if err:
-                resp: Dict[str, Any] = {"ok": False, "error": err}
-                if job is not None:
-                    resp["job"] = job
-                self._send_json(status_code, resp)
-                return
-            self._send_json(status_code, {"ok": True, "job": job})
-            return
-
-        if path == "/api/launcher/start":
-            res, err, status_code = store.start_launcher(body)
-            if err:
-                resp = {"ok": False, "error": err}
-                if isinstance(res, dict):
-                    if "preflight" in res:
-                        resp["preflight"] = res["preflight"]
-                    else:
-                        resp["job"] = res
-                self._send_json(status_code, resp)
-                return
-            self._send_json(status_code, {"ok": True, "job": res})
-            return
-
-        if path == "/api/launcher/note":
-            # Server strictly derives sender="owner"; client-supplied sender is ignored.
-            res, err, status_code = store.send_launcher_note(
-                run_id=str(body.get("run_id") or ""),
-                text=str(body.get("text") or ""),
-                sender="owner",
-            )
-            self._send_store_result(res, err, status_code, "note_failed")
-            return
-
-        if path == "/api/launcher/context-reset":
-            action_raw = str(body.get("action") or "").strip().lower()
-            if action_raw not in ("request", "cancel"):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_context_reset_action"})
-                return
-            gen2_runs = self._refresh_gen2_runs_from_store(store)
-            res, err, status_code = store._launcher.context_reset(
-                run_id=str(body.get("run_id") or ""),
-                action=action_raw,
-                request_id=str(body.get("request_id") or "") or None,
-                gen2_runs=gen2_runs,
-            )
-            self._send_store_result(res, err, status_code, "context_reset_failed")
-            return
-
-        if path == "/api/launcher/stop":
-            res, err, status_code = store.stop_launcher_run(
-                run_id=str(body.get("run_id") or ""),
-                confirm=body.get("confirm") is True,
-                reason=str(body.get("reason") or "owner_board_stop"),
-            )
-            self._send_store_result(res, err, status_code, "stop_failed")
-            return
-
-    def do_PUT(self) -> None:
-        self._reject_write()
-
-    def do_DELETE(self) -> None:
-        self._reject_write()
-
-    def do_PATCH(self) -> None:
-        self._reject_write()
+            with contextlib.suppress(OSError):
+                self.connection.settimeout(150.0)
+            self._send_res(*store.generate_overview_running_ai_summary(refresh=bool(body.get("refresh", False))), "ai_summary_upstream_failed")
+        elif is_run_ai:
+            rid = urllib.parse.unquote(path[len("/api/runs/"): -len("/ai-summary")])
+            if not rid or any(c in rid for c in ("/", "\\", "..", "\x00")):
+                return self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_run_id"})
+            with contextlib.suppress(OSError):
+                self.connection.settimeout(150.0)
+            self._send_res(*store.generate_run_ai_summary(rid, refresh=bool(body.get("refresh", False))), "ai_summary_upstream_failed")
+        elif path == "/api/launcher/auth/verify":
+            self._json(HTTPStatus.OK, {"ok": True, **auth})
+        elif path == "/api/launcher/preflight":
+            self._send_res(*store.preflight_launcher(body), "preflight_failed")
+        elif path in _LAUNCHER_POST:
+            method, fb = _LAUNCHER_POST[path]
+            self._send_res(*getattr(store._launcher, method)(body), fb)
+        elif path == "/api/harvest/submit":
+            job, err, st = store.submit_harvest(competition=str(body.get("competition") or ""), run_id=str(body.get("run_id") or ""), candidate_id=str(body.get("candidate_id") or "") or None, retry=bool(body.get("retry")))
+            self._json(st, {"ok": not err, **({"error": err} if err else {}), **({"job": job} if job is not None else {})})
+        elif path == "/api/launcher/start":
+            res, err, st = store.start_launcher(body)
+            self._json(st, {"ok": False, "error": err, **({("preflight" if "preflight" in res else "job"): (res["preflight"] if "preflight" in res else res)} if isinstance(res, dict) else {})} if err else {"ok": True, "job": res})
+        elif path == "/api/launcher/note":
+            self._send_res(*store.send_launcher_note(run_id=str(body.get("run_id") or ""), text=str(body.get("text") or ""), sender="owner"), "note_failed")
+        elif path == "/api/launcher/context-reset":
+            if (action := str(body.get("action") or "").strip().lower()) not in ("request", "cancel"):
+                return self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_context_reset_action"})
+            self._send_res(*store._launcher.context_reset(run_id=str(body.get("run_id") or ""), action=action, request_id=str(body.get("request_id") or "") or None, gen2_runs=store.get_gen2_runs_snapshot()), "context_reset_failed")
+        elif path == "/api/launcher/stop":
+            self._send_res(*store.stop_launcher_run(run_id=str(body.get("run_id") or ""), confirm=body.get("confirm") is True, reason=str(body.get("reason") or "owner_board_stop")), "stop_failed")
 
 
-def create_server(
-    config: Optional[BoardConfig] = None,
-    store: Optional[BoardStateStore] = None,
-) -> ExperimentBoardHTTPServer:
+def create_server(config: Optional[BoardConfig] = None, store: Optional[BoardStateStore] = None) -> ExperimentBoardHTTPServer:
     cfg = config or BoardConfig.from_env()
-    st = store or BoardStateStore(cfg)
-    return ExperimentBoardHTTPServer((cfg.host, cfg.port), st, cfg.web_dir)
+    return ExperimentBoardHTTPServer((cfg.host, cfg.port), store or BoardStateStore(cfg), cfg.web_dir)

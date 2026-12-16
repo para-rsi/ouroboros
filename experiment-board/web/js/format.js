@@ -1127,3 +1127,124 @@ export function classifyPhanthyQuota(snap) {
   }
   return { state: "ok", ...base, remaining: s.total_remaining_credits, error: null };
 }
+
+export function classifyPiUltraStatus(snap) {
+  const s = snap && typeof snap === "object" ? snap : null;
+  const relogin =
+    (s && typeof s.relogin_command === "string" && s.relogin_command.trim()) ||
+    "/mnt/zt/disk4/runtimes/pi-1.10.0/bin/pi auth login google-ai-ultra --no-browser";
+  if (!s) {
+    return {
+      state: "offline",
+      level: "offline",
+      ready: false,
+      fallbackActive: false,
+      remainingDays: null,
+      elapsedDays: null,
+      shortText: "状态未知",
+      detailText: "",
+      reloginCommand: relogin,
+      tooltip: "Pi Google AI Ultra 登录状态读取失败。",
+    };
+  }
+  const rawState = typeof s.state === "string" ? s.state.trim().toLowerCase() : "";
+  const isExpiredState = rawState === "expired_or_unlinked" || rawState === "expired";
+  const isProbeError = rawState === "probe_error";
+  const ready = s.ready === true && !isExpiredState && !isProbeError;
+  const rem = isFiniteNumber(s.remaining_days) ? Math.max(0, s.remaining_days) : null;
+  const elapsed = isFiniteNumber(s.elapsed_days) ? Math.max(0, s.elapsed_days) : null;
+  const alert = s.active_fallback_alert && typeof s.active_fallback_alert === "object" ? s.active_fallback_alert : null;
+  const fallbackActive = Boolean(s.fallback_active || alert);
+  const probeStale = Boolean(s.probe_stale);
+  const remLabel = rem !== null ? `${rem >= 1 ? rem.toFixed(1).replace(/\.0$/, "") : rem.toFixed(1)}天` : "";
+  const alertLine = alert
+    ? `临时借用 AGY 告警：${alert.reason || "pi_ultra_unavailable"}${alert.run_id ? ` (run=${alert.run_id})` : ""}${alert.ts_iso ? ` @ ${alert.ts_iso}` : ""}`
+    : "";
+  const staleLine = probeStale
+    ? `最近探针超时/异常（${s.last_probe_error || s.check_reason || "probe_timeout"}），已保留上次确认状态。`
+    : "";
+
+  if (isProbeError && !ready) {
+    return {
+      state: "probe_error",
+      level: fallbackActive ? "warn" : "offline",
+      ready: false,
+      fallbackActive,
+      remainingDays: rem,
+      elapsedDays: elapsed,
+      shortText: "探针超时",
+      detailText: "稍后重试",
+      reloginCommand: relogin,
+      tooltip: [
+        `Pi Google AI Ultra 探针临时超时或异常（${s.check_reason || "probe_error"}），不会误判为未登录或切入 AGY。`,
+        alertLine,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    };
+  }
+
+  if (!ready || isExpiredState) {
+    const reason = s.check_reason ? ` (${s.check_reason})` : "";
+    return {
+      state: rawState === "expired" ? "expired" : "expired_or_unlinked",
+      level: fallbackActive ? "crit" : "warn",
+      ready: false,
+      fallbackActive,
+      remainingDays: 0,
+      elapsedDays: elapsed,
+      shortText: fallbackActive ? "已过期 · 借用 AGY" : "未登录 / 已过期",
+      detailText: fallbackActive ? "请续登" : "Gemini 将兜底 AGY",
+      reloginCommand: relogin,
+      tooltip: [
+        `Pi Google AI Ultra 未登录或已过 7 天有效期${reason}。`,
+        alertLine || "Gemini 4 Neon 只读顾问将临时兜底 GPU16 agy，续登后自动免重启切回 Pi Ultra。",
+        `续登命令：${relogin}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    };
+  }
+
+  if (rawState === "expiring_soon" || (elapsed !== null && elapsed >= 6.0)) {
+    return {
+      state: "expiring_soon",
+      level: fallbackActive ? "crit" : "warn",
+      ready: true,
+      fallbackActive,
+      remainingDays: rem,
+      elapsedDays: elapsed,
+      shortText: remLabel ? `剩 ${remLabel} · 需续登` : "满 6 天将过期",
+      detailText: fallbackActive ? "临时借用 AGY" : "建议提前续登",
+      reloginCommand: relogin,
+      tooltip: [
+        `Pi Google AI Ultra 有效但已满 6 天（剩 ${remLabel || "<1天"} / 7 天窗口），建议提前续登防静默过期。`,
+        alertLine,
+        staleLine,
+        `续登命令：${relogin}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    };
+  }
+
+  return {
+    state: "ok",
+    level: fallbackActive ? "warn" : "ok",
+    ready: true,
+    fallbackActive,
+    remainingDays: rem,
+    elapsedDays: elapsed,
+    shortText: remLabel ? `有效 · 剩 ${remLabel}` : "有效",
+    detailText: fallbackActive ? "近期借用 AGY" : "Gemini 4 Neon",
+    reloginCommand: relogin,
+    tooltip: [
+      `Pi Google AI Ultra 有效（剩 ${remLabel || "≤7天"} / 7 天窗口，Gemini 4 Neon 独立月配额优先）。`,
+      alertLine,
+      staleLine,
+      s.first_seen_at_iso ? `当前 DPoP 公钥首次登录：${s.first_seen_at_iso}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  };
+}

@@ -14,44 +14,30 @@ from board.server import create_server
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="RSI Experiment Board read-only web server")
-    parser.add_argument("--host", help="Bind host (overrides RSI_BOARD_HOST)")
-    parser.add_argument("--port", type=int, help="Bind port (overrides RSI_BOARD_PORT)")
-    parser.add_argument("--roots", help="Comma-separated scan roots (overrides RSI_BOARD_ROOTS)")
-    parser.add_argument("--cockpit-url", help="Cockpit API base URL (overrides RSI_BOARD_COCKPIT_URL)")
-    return parser.parse_args(argv)
+    p = argparse.ArgumentParser(description="RSI Experiment Board web server")
+    p.add_argument("--host")
+    p.add_argument("--port", type=int)
+    p.add_argument("--roots")
+    p.add_argument("--cockpit-url")
+    return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = BoardConfig.from_env()
-    updates = {}
-    if args.host:
-        updates["host"] = args.host
-    if args.port is not None:
-        updates["port"] = args.port
-    if args.roots:
-        updates["roots"] = [r.strip() for r in args.roots.split(",") if r.strip()]
-    if args.cockpit_url:
-        updates["cockpit_url"] = args.cockpit_url.rstrip("/")
-    if updates:
-        cfg = dataclasses.replace(cfg, **updates)
-
+    upd = {
+        **({"host": args.host} if args.host else {}),
+        **({"port": args.port} if args.port is not None else {}),
+        **({"roots": [r.strip() for r in args.roots.split(",") if r.strip()]} if args.roots else {}),
+        **({"cockpit_url": args.cockpit_url.rstrip("/")} if args.cockpit_url else {}),
+    }
+    cfg = dataclasses.replace(cfg, **upd) if upd else cfg
     server = create_server(cfg)
-
-    def _shutdown_handler(signum: int, _frame: object) -> None:
-        sys.stderr.write(f"Received signal {signum}, shutting down...\n")
-        threading.Thread(target=server.shutdown, daemon=True).start()
-
-    signal.signal(signal.SIGTERM, _shutdown_handler)
-    signal.signal(signal.SIGINT, _shutdown_handler)
-
-    bind_host, bind_port = server.server_address[:2]
-    print(
-        f"RSI Experiment Board listening on http://{bind_host}:{bind_port} "
-        f"(roots={','.join(cfg.roots)}, cockpit={cfg.cockpit_url})",
-        flush=True,
-    )
+    stop = lambda sig, _f: (sys.stderr.write(f"Received signal {sig}, shutting down...\n"), threading.Thread(target=server.shutdown, daemon=True).start())
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+    host, port = server.server_address[:2]
+    print(f"RSI Experiment Board listening on http://{host}:{port} (roots={','.join(cfg.roots)})", flush=True)
     try:
         server.serve_forever(poll_interval=0.5)
     finally:

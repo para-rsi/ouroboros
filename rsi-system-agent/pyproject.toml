@@ -15,17 +15,20 @@ research = ["kaggle==2.2.4", "six>=1.16", "playwright>=1.48", "huggingface-hub>=
 [tool.setuptools]
 py-modules = ["scripts.adversarial_split_check", "scripts.pre_deadline_selection_audit"]
 packages = [
+    "ouroboros_harness",
     "gen2_harness",
+    "integrations.ouroboros_ops",
+    "integrations.ouroboros_core",
     "integrations.gen2_ops",
     "integrations.gen2_thin",
     "rsi_ml",
 ]
-package-dir = {gen2_harness = "integrations/gen2_harness", rsi_ml = "integrations/kaggle_delivery/rsi_ml"}
+package-dir = {ouroboros_harness = "integrations/ouroboros_harness", gen2_harness = "integrations/gen2_harness", rsi_ml = "integrations/kaggle_delivery/rsi_ml"}
 
 [tool.setuptools.package-data]
-gen2_harness = ["namespace.sh"]
-"integrations.gen2_ops" = ["README.md"]
-"integrations.gen2_thin" = ["pi_extensions/*.ts", "pi_extensions/*.mjs"]
+ouroboros_harness = ["namespace.sh"]
+"integrations.ouroboros_ops" = ["README.md"]
+"integrations.ouroboros_core" = ["pi_extensions/*.ts", "pi_extensions/*.mjs"]
 
 [tool.pytest.ini_options]
 pythonpath = [".", "integrations", "integrations/kaggle_delivery"]

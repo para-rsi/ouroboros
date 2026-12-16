@@ -28,7 +28,7 @@ function aiHealthTone(health) {
 
 function aiErrorMessage(code) {
   const c = String(code || "");
-  if (c === "ai_summary_timeout") return "轻量模型响应超时（≤25s），请稍后重试。";
+  if (c === "ai_summary_timeout") return "轻量模型响应超时（≤45s），请稍后重试。";
   if (c === "ai_summary_upstream_failed") return "主/备轻量模型暂不可用，请稍后重试。";
   if (c === "run_not_found") return "未找到该实验目录。";
   if (c === "invalid_run_id") return "非法实验 ID。";
